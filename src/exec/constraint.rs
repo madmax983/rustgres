@@ -17,6 +17,8 @@ pub(crate) struct TableMeta {
     /// v0.85: domain name per column, parallel to `columns`
     /// (`Some(d)` iff the column was declared with domain type `d`).
     pub(crate) domain_types: Vec<Option<String>>,
+    /// v2.50: enum type name per column, parallel to `columns`.
+    pub(crate) enum_types: Vec<Option<String>>,
     /// v1.93: declared bit typmod per column, parallel to `columns`.
     pub(crate) bit_typmods: Vec<Option<(i32, bool)>>,
     /// v0.85: iff `domain_types[i]` is `Some` and the column was
@@ -40,6 +42,7 @@ impl TableMeta {
             columns: t.columns.clone(),
             composite_types: t.composite_types.clone(),
             domain_types: t.domain_types.clone(),
+            enum_types: t.enum_types.clone(),
             bit_typmods: t.bit_typmods.clone(),
             domain_elem: t.domain_elem.clone(),
             not_null: t.not_null.clone(),
@@ -705,6 +708,29 @@ pub(crate) fn check_row_constraints(
             super::json::sj_check_bit_len(bs.bitlen, *n, *varying)?;
         }
     }
+    // v2.50: enum label validation (PG19 enum_in at assignment) — on
+    // the finished value at the same choke point. An enum-typed
+    // column accepts only labels of its type (22P02) that are safe
+    // to use in this transaction (55P03); array columns validate per
+    // element. Domain-over-enum columns are covered by the domain
+    // loop below (their base validation routes through enum_in).
+    for (i, ename) in meta.enum_types.iter().enumerate() {
+        if let Some(ename) = ename {
+            match values.get(i) {
+                Some(Value::Text(s)) | Some(Value::BpChar(s)) => {
+                    enum_validate_label(&eng.db, own, ename, s)?;
+                }
+                Some(Value::Array(av)) => {
+                    for e in &av.elems {
+                        if let Value::Text(s) | Value::BpChar(s) = e {
+                            enum_validate_label(&eng.db, own, ename, s)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // v0.85: domain CHECK constraints (PG19 coerce_to_domain) — on the
     // finished value, before the table's own CHECK constraints.
     for (i, dname) in meta.domain_types.iter().enumerate() {
@@ -845,6 +871,152 @@ pub(crate) fn fk_ref_cols(parent_meta: &TableMeta, fk: &FkDef) -> Result<Vec<Str
     } else {
         Ok(fk.ref_cols.clone())
     }
+}
+
+/// v2.50: PG19 RI validation function-privilege rule (ri_triggers.c
+/// RI_Initial_Check + the per-row fallback in RI_FKey_check_ins /
+/// ri_FastPathCheck). The bulk initial check runs as the CURRENT
+/// role; it punts to per-row checks — which run AS THE REFERENCED
+/// TABLE'S OWNER — when the current role lacks SELECT on the key
+/// columns of either table, or when RLS is enabled on either table
+/// and the current role does not own that table (and has no
+/// bypassrls). Whichever role runs the check, the functions it
+/// invokes are EXECUTE-checked for THAT role: the equality
+/// operator's function (from the referenced unique index's btree
+/// opclass, OPERATOR 3) and any implicit cast function coercing an
+/// FK column type to the referenced type. A denial is 42501
+/// "permission denied for function <name>".
+///
+/// This check was unreachable before v2.50 in the foreign_key
+/// suite's ACL section: CREATE TYPE ... AS ENUM was a syntax error,
+/// so the whole block aborted and every statement "passed" by
+/// erroring. With real enums the block runs, and the ADD FOREIGN
+/// KEY statements must produce the real 42501s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ri_validate_function_privs(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    cur_role: &str,
+    child: &Table,
+    fk: &FkDef,
+    parent: &Table,
+) -> Result<(), ExecError> {
+    if crate::storage::is_superuser_snap(&eng.db, cur_role, snap, own) {
+        return Ok(());
+    }
+    let parent_meta = TableMeta::of(parent);
+    let ref_cols = fk_ref_cols(&parent_meta, fk)?;
+    let closure = crate::storage::role_closure(&eng.db, cur_role, snap, own);
+    let sel_on = |t: &Table, col: &str| -> bool {
+        crate::storage::table_privs_in(&eng.db, cur_role, t, &closure, snap, own)
+            & crate::storage::PRIV_SELECT
+            != 0
+            || crate::storage::column_privs_in(&eng.db, cur_role, t, col, &closure, snap, own)
+                & crate::storage::PRIV_SELECT
+                != 0
+    };
+    let bypass = crate::storage::role_bypassrls_snap(&eng.db, cur_role, snap, own);
+    let rls_punt = !bypass
+        && ((parent.rls_enabled && parent.owner != cur_role)
+            || (child.rls_enabled && child.owner != cur_role));
+    let perm_punt =
+        !ref_cols.iter().all(|c| sel_on(parent, c)) || !fk.cols.iter().all(|c| sel_on(child, c));
+    let checker: &str = if rls_punt || perm_punt {
+        parent.owner.as_str()
+    } else {
+        cur_role
+    };
+    if crate::storage::is_superuser_snap(&eng.db, checker, snap, own) {
+        return Ok(());
+    }
+    let check_fn = |fname: &str| -> Result<(), ExecError> {
+        let bare = fname.rsplit('.').next().unwrap_or(fname);
+        let privs = super::function_privs_for(&eng.db, checker, bare, snap, own);
+        if privs & crate::storage::PRIV_USAGE == 0 {
+            return Err(exec_err(
+                "42501",
+                format!("permission denied for function {}", bare),
+            ));
+        }
+        Ok(())
+    };
+    // The type name an RI comparison sees for one column: its named
+    // type when it has one (enum / domain / composite), else the
+    // builtin pg type name.
+    let col_type_name = |t: &Table, pos: usize| -> String {
+        for slot in [&t.enum_types, &t.domain_types, &t.composite_types] {
+            if let Some(Some(n)) = slot.get(pos) {
+                return n.rsplit('.').next().unwrap_or(n).to_ascii_lowercase();
+            }
+        }
+        t.columns[pos].1.pg_typname().to_string()
+    };
+    let indexes = eng
+        .db
+        .visible_indexes_for(&fk.ref_table, snap, &[own], session);
+    for (ci, cc) in fk.cols.iter().enumerate() {
+        let rc = &ref_cols[ci];
+        let (Some(child_pos), Some(parent_pos)) = (child.column_index(cc), parent.column_index(rc))
+        else {
+            continue;
+        };
+        // (1) The equality operator's function, via the backing
+        // unique index's per-column btree opclass (OPERATOR 3).
+        // Only user-defined operators are in the registry; builtin
+        // equality functions carry default PUBLIC EXECUTE.
+        for ix in &indexes {
+            if !ix.def.unique {
+                continue;
+            }
+            let Some(ipos) = ix.def.col_names.iter().position(|n| n == rc) else {
+                continue;
+            };
+            let Some(Some(ocname)) = ix.def.opclasses.get(ipos) else {
+                continue;
+            };
+            let Some(oc) = super::opclass::find_opclass(&eng.db, ocname, "btree") else {
+                continue;
+            };
+            let Some(opname) = &oc.btree_eq_operator else {
+                continue;
+            };
+            let bare_op = opname.rsplit('.').next().unwrap_or(opname);
+            for defs in eng.db.operators.values() {
+                for d in defs {
+                    if d.name.rsplit('.').next().unwrap_or(&d.name) == bare_op {
+                        check_fn(&d.procedure)?;
+                    }
+                }
+            }
+        }
+        // (2) An implicit cast function coercing the FK column's
+        // type to the referenced column's type.
+        let src_name = col_type_name(child, child_pos);
+        let dst_ty = parent.columns[parent_pos].1.clone();
+        let dst_name = col_type_name(parent, parent_pos);
+        if src_name != dst_name {
+            for ((s, d), cdef) in eng.db.casts.iter() {
+                if cdef.context != crate::sql::CastContext::Implicit {
+                    continue;
+                }
+                let s_bare = s.rsplit('.').next().unwrap_or(s).to_ascii_lowercase();
+                let d_match = d
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(d)
+                    .eq_ignore_ascii_case(&dst_name)
+                    || crate::sql::coltype_by_name(d).ok().as_ref() == Some(&dst_ty);
+                if s_bare == src_name && d_match {
+                    if let Some(f) = &cdef.function {
+                        check_fn(f)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// v2.06: does a visible row carrying `key` in the FK's referenced

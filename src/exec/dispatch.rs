@@ -698,8 +698,11 @@ pub(crate) fn execute_inner(
             like_base,
             composite,
             range,
+            enum_labels,
         } => {
-            if let Some((subty, sub_named, multi_name)) = range {
+            if let Some(labels) = enum_labels {
+                exec_create_enum_type(eng, ctx, name, labels)
+            } else if let Some((subty, sub_named, multi_name)) = range {
                 exec_create_range_type(
                     eng,
                     ctx,
@@ -723,7 +726,8 @@ pub(crate) fn execute_inner(
             dst,
             method,
             context,
-        } => exec_create_cast(eng, ctx, src, dst, *method, *context),
+            function,
+        } => exec_create_cast(eng, ctx, src, dst, *method, *context, function.as_deref()),
         Stmt::DropCast {
             src,
             dst,
@@ -995,6 +999,7 @@ pub(crate) fn execute_inner(
             eq_operator,
             eq_leftarg,
             eq_rightarg,
+            btree_eq_operator,
             hash_function,
             hash_arg_types,
         } => exec_create_operator_class(
@@ -1008,6 +1013,7 @@ pub(crate) fn execute_inner(
             eq_operator.as_deref(),
             eq_leftarg.as_deref(),
             eq_rightarg.as_deref(),
+            btree_eq_operator.as_deref(),
             hash_function.as_deref(),
             hash_arg_types,
         ),

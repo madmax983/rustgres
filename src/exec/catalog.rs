@@ -5582,6 +5582,187 @@ pub(crate) fn pg_collation_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
     (schema, out)
 }
 
+/// v2.50: pg_enum (PG19 column order), synthesized from the type
+/// registry's enum definitions. Row OIDs are the catalog name hash
+/// of `type:label` (this engine does not allocate real pg_enum OIDs;
+/// nothing in the corpus compares them).
+pub(crate) fn pg_enum_schema() -> Vec<QCol> {
+    [
+        ("oid", ColType::Int),
+        ("enumtypid", ColType::Int),
+        ("enumsortorder", ColType::Float4),
+        ("enumlabel", ColType::Name),
+    ]
+    .into_iter()
+    .map(|(n, ty)| qcol("pg_enum", n, ty))
+    .collect()
+}
+
+pub(crate) fn pg_enum_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
+    let schema = pg_enum_schema();
+    let mut names: Vec<&String> = db.types.keys().collect();
+    names.sort();
+    let mut out: Vec<QRow> = Vec::new();
+    for name in names {
+        let Some(labels) = db.types[name].enum_labels.as_ref() else {
+            continue;
+        };
+        let typid = name_oid(name) as i64;
+        for (label, order) in labels {
+            out.push(QRow {
+                cells: Row::new(vec![
+                    Value::Int(name_oid(&format!("{}:{}", name, label)) as i64),
+                    Value::Int(typid),
+                    Value::Float4(*order),
+                    Value::text(label.clone()),
+                ]),
+                prov: Vec::new(),
+            });
+        }
+    }
+    (schema, out)
+}
+
+/// v2.50: pg_type (PG19 column order), synthesized from the type
+/// registry: one row per user-defined type (shell / composite /
+/// domain / range / enum). Builtin types are not synthesized — this
+/// engine's other catalogs hardcode the builtin rows they need, and
+/// the corpus's pg_type uses against builtins were already failing
+/// (42P01) before this catalog existed. typtype follows PG19:
+/// 'b' base/shell, 'c' composite, 'd' domain, 'e' enum, 'r' range.
+pub(crate) fn pg_type_schema() -> Vec<QCol> {
+    [
+        ("oid", ColType::Int),
+        ("typname", ColType::Name),
+        ("typnamespace", ColType::Int),
+        ("typowner", ColType::Int),
+        ("typlen", ColType::SmallInt),
+        ("typbyval", ColType::Bool),
+        ("typtype", ColType::SingleChar),
+        ("typcategory", ColType::SingleChar),
+        ("typispreferred", ColType::Bool),
+        ("typisdefined", ColType::Bool),
+        ("typdelim", ColType::SingleChar),
+        ("typrelid", ColType::Int),
+        ("typelem", ColType::Int),
+        ("typarray", ColType::Int),
+        ("typinput", ColType::Int),
+        ("typoutput", ColType::Int),
+        ("typreceive", ColType::Int),
+        ("typsend", ColType::Int),
+        ("typmodin", ColType::Int),
+        ("typmodout", ColType::Int),
+        ("typanalyze", ColType::Int),
+        ("typalign", ColType::SingleChar),
+        ("typstorage", ColType::SingleChar),
+        ("typnotnull", ColType::Bool),
+        ("typbasetype", ColType::Int),
+        ("typtypmod", ColType::Int),
+        ("typndims", ColType::Int),
+        ("typcollation", ColType::Int),
+        ("typdefaultbin", ColType::Text),
+        ("typdefault", ColType::Text),
+        ("typacl", ColType::Text),
+    ]
+    .into_iter()
+    .map(|(n, ty)| qcol("pg_type", n, ty))
+    .collect()
+}
+
+pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
+    let schema = pg_type_schema();
+    let mut names: Vec<&String> = db.types.keys().collect();
+    names.sort();
+    let mut out: Vec<QRow> = Vec::new();
+    for name in names {
+        let st = &db.types[name];
+        let oid = name_oid(name) as i64;
+        let owner = db
+            .type_owners
+            .get(name)
+            .map(|o| role_oid_pub(o) as i64)
+            .unwrap_or_else(|| role_oid_pub(&db.db_owner) as i64);
+        let (typtype, typlen, typbyval, typalign, typstorage, typnotnull, typbasetype): (
+            u8,
+            i64,
+            bool,
+            u8,
+            u8,
+            bool,
+            i64,
+        ) = if st.enum_labels.is_some() {
+            (b'e', 4, true, b'i', b'p', false, 0)
+        } else if let Some(dom) = &st.domain {
+            let basetype = match &dom.base_named {
+                Some(bn) => name_oid(bn) as i64,
+                None => dom.base.oid() as i64,
+            };
+            let base_is_enum = dom
+                .base_named
+                .as_deref()
+                .and_then(|bn| db.find_type(bn))
+                .is_some_and(|b| b.enum_labels.is_some());
+            (
+                b'd',
+                if base_is_enum { 4 } else { -1 },
+                base_is_enum,
+                b'i',
+                b'p',
+                dom.not_null,
+                basetype,
+            )
+        } else if st.composite.is_some() {
+            (b'c', -1, false, b'd', b'x', false, 0)
+        } else if st.range.is_some() {
+            (b'r', -1, false, b'i', b'x', false, 0)
+        } else {
+            (b'b', 0, false, b'i', b'p', false, 0)
+        };
+        let is_defined = st.like_base.is_some()
+            || st.composite.is_some()
+            || st.domain.is_some()
+            || st.range.is_some()
+            || st.enum_labels.is_some();
+        out.push(QRow {
+            cells: Row::new(vec![
+                Value::Int(oid),
+                Value::text(name.clone()),
+                Value::Int(2200),
+                Value::Int(owner),
+                Value::SmallInt(typlen as i16),
+                Value::Bool(typbyval),
+                Value::SingleChar(typtype),
+                Value::SingleChar(b'U'),
+                Value::Bool(false),
+                Value::Bool(is_defined),
+                Value::SingleChar(b','),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(name_oid(&format!("_{}", name)) as i64),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::SingleChar(typalign),
+                Value::SingleChar(typstorage),
+                Value::Bool(typnotnull),
+                Value::Int(typbasetype),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]),
+            prov: Vec::new(),
+        });
+    }
+    (schema, out)
+}
+
 /// v1.96: pg_database (PG19 catalogs.sgml column order) — this
 /// engine hosts exactly one database, named "postgres" (matching
 /// current_catalog()/current_database()).

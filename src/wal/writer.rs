@@ -56,7 +56,10 @@ pub(crate) const CHKPT_MAGIC: &[u8; 8] = b"RGSCHK16";
 /// v2.44: version 36 adds the per-index exclusion flag +
 /// exclusion operators to index images. v35 checkpoints are
 /// refused; remove the data directory to start fresh.
-pub(crate) const CHKPT_VERSION: u32 = 37;
+/// v2.50: version 38 adds per-table `enum_types` to table images
+/// and per-type `enum_labels` to type images. v37 checkpoints are
+/// refused; remove the data directory to start fresh.
+pub(crate) const CHKPT_VERSION: u32 = 38;
 /// WAL file header: magic + base_lsn (u64, big-endian). Every frame's
 /// logical sequence number is base_lsn + (physical offset - HEADER_LEN).
 /// v0.13: `RGSWAL07` — DeleteRows now carries old row values, plus new
@@ -126,7 +129,11 @@ pub(crate) const CHKPT_VERSION: u32 = 37;
 /// the field decodes as false.
 /// v2.12: `RGSWAL31` — CreateFunction records carry `arg_modes`
 /// (trailing list). Older logs still read; modes decode as all-IN.
-pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL39";
+/// v2.50: `RGSWAL40` — `CreateType` carries the enum definition
+/// (trailing); `CreateTable`/`AlterTable` carry per-column
+/// `enum_types` (trailing); new ColType tag 46 (enum). Older logs
+/// (down to MIN_READABLE) still read; the fields decode as absent.
+pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL40";
 /// v1.80: the format version number in [`WAL_MAGIC`].
 /// v2.14: version 33 — CreateView records carry view triggers
 /// (trailing string). Older logs still read; triggers decode empty.
@@ -139,7 +146,8 @@ pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL39";
 /// v2.44: version 38 — CreateIndex records carry the exclusion
 /// flag + per-key exclusion operators (trailing). Older logs still
 /// read; they decode as a plain index.
-pub(crate) const WAL_VERSION: u32 = 39;
+/// v2.50: version 40 — see WAL_MAGIC above.
+pub(crate) const WAL_VERSION: u32 = 40;
 /// v1.80: oldest WAL format this build can replay.
 pub(crate) const MIN_READABLE_WAL_VERSION: u32 = 20;
 pub(crate) const WAL_HEADER_LEN: u64 = 16;
@@ -518,6 +526,8 @@ impl Wal {
                 body.bool_list(&t.domain_elem);
                 // v1.93: declared bit typmods per column.
                 body.bit_typmod_list(&t.bit_typmods);
+                // v2.50 (CHKPT 38): enum type use per column.
+                body.opt_str_list(&t.enum_types);
                 let mut toast_keys: Vec<u32> = t.toast_info.keys().copied().collect();
                 toast_keys.sort_unstable();
                 body.u32(toast_keys.len() as u32);
@@ -899,6 +909,18 @@ impl Wal {
                     img.u8(1);
                     img.u8(e.code());
                     img.u8(*multi as u8);
+                }
+                None => img.u8(0),
+            }
+            // v2.50 (CHKPT 38): enum definition.
+            match &st.enum_labels {
+                Some(labels) => {
+                    img.u8(1);
+                    img.u32(labels.len() as u32);
+                    for (label, order) in labels {
+                        img.str(label);
+                        img.f32(*order);
+                    }
                 }
                 None => img.u8(0),
             }
@@ -1314,6 +1336,8 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
         }
         // v1.93: declared bit typmods per column.
         let bit_typmods = d.bit_typmod_list_d().map_err(|e| bad(&e))?;
+        // v2.50 (CHKPT 38): enum type use per column.
+        let enum_types = d.opt_str_list_d().map_err(|e| bad(&e))?;
         let n_toast_info = d.u32().map_err(|e| bad(&e))? as usize;
         let mut toast_info = std::collections::HashMap::new();
         for _ in 0..n_toast_info {
@@ -1390,6 +1414,9 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
         __t.domain_elem = domain_elem;
         // v1.93: declared bit typmods.
         __t.bit_typmods = bit_typmods;
+        // v2.50: enum type use.
+        __t.enum_types = enum_types;
+        __t.enum_types.resize(__t.columns.len(), None);
         match crate::sql::decode_constraints(&constraints) {
             Ok(dc) => {
                 __t.not_null = dc.not_null;
@@ -1868,6 +1895,17 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
         } else {
             None
         };
+        // v2.50 (CHKPT 38): enum definition.
+        let enum_labels = if d.u8().map_err(|e| bad(&e))? != 0 {
+            let n = d.u32().map_err(|e| bad(&e))? as usize;
+            let mut labels = Vec::with_capacity(n);
+            for _ in 0..n {
+                labels.push((d.str().map_err(|e| bad(&e))?, d.f32().map_err(|e| bad(&e))?));
+            }
+            Some(labels)
+        } else {
+            None
+        };
         eng.db.types.insert(
             name,
             crate::storage::ShellType {
@@ -1875,6 +1913,7 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
                 composite,
                 domain,
                 range,
+                enum_labels,
             },
         );
     }

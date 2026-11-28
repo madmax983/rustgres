@@ -272,9 +272,51 @@ pub(crate) fn bound_literal(e: &Expr) -> Option<Literal> {
     }
 }
 
+/// v2.50: coerce one partition-bound literal to a key column's type.
+/// Named composite key columns parse the text literal through
+/// record_in (exactly like a cast — previously the raw text fell into
+/// the record/text mismatch and failed 42804); enum key columns
+/// validate the label (22P02, like enum_in); domain-over-enum columns
+/// (Composite marker + enum name in the composite slot) validate too.
+fn coerce_part_bound_literal(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    l: &Literal,
+    ty: &ColType,
+    parent: &Table,
+    col_idx: usize,
+    col_name: &str,
+) -> Result<Value, ExecError> {
+    if let Literal::Text(s) = l {
+        if *ty == ColType::Enum {
+            if let Some(tname) = parent.enum_types.get(col_idx).cloned().flatten() {
+                enum_validate_label(&eng.db, ctx.own, &tname, s)?;
+                return Ok(Value::text(s.clone()));
+            }
+        }
+        if *ty == ColType::Composite {
+            if let Some(tname) = parent.composite_types.get(col_idx).cloned().flatten() {
+                if let Some(st) = eng.db.find_type(&tname) {
+                    if let Some(fields) = &st.composite {
+                        let vals = parse_record_literal(s, &tname, fields, &eng.db.types)?;
+                        let rec: Vec<(String, Value)> =
+                            fields.iter().map(|(n, _, _)| n.clone()).zip(vals).collect();
+                        return Ok(Value::Record(rec));
+                    }
+                    if st.enum_labels.is_some() {
+                        enum_validate_label(&eng.db, ctx.own, &tname, s)?;
+                        return Ok(Value::text(s.clone()));
+                    }
+                }
+            }
+        }
+    }
+    coerce_literal(l, ty, col_name)
+}
+
 pub(crate) fn convert_part_bound(
-    _eng: &Engine,
-    _ctx: &StmtCtx,
+    eng: &Engine,
+    ctx: &StmtCtx,
     bound: &PartBoundDef,
     parent: &Table,
     pinfo: &PartitionInfo,
@@ -305,7 +347,21 @@ pub(crate) fn convert_part_bound(
                         // are single-column in the corpus; multi-column
                         // list keys aren't supported by PG anyway).
                         let ty = key_types.first().copied().unwrap_or(ColType::Int);
-                        values.push(coerce_literal(&l, &ty, &parent.columns[0].0)?);
+                        let col_idx = pinfo
+                            .key
+                            .first()
+                            .filter(|k| k.expr.is_none())
+                            .map(|k| k.col)
+                            .unwrap_or(0);
+                        values.push(coerce_part_bound_literal(
+                            eng,
+                            ctx,
+                            &l,
+                            &ty,
+                            parent,
+                            col_idx,
+                            &parent.columns[0].0,
+                        )?);
                     }
                     None => {
                         return Err(exec_err(
@@ -333,10 +389,34 @@ pub(crate) fn convert_part_bound(
             let mut lo = Vec::with_capacity(n);
             let mut hi = Vec::with_capacity(n);
             for (i, b) in lower.iter().enumerate() {
-                lo.push(convert_range_bound(b, &key_types[i], &parent.columns)?);
+                let col_idx = if pinfo.key[i].expr.is_none() {
+                    pinfo.key[i].col
+                } else {
+                    0
+                };
+                lo.push(convert_range_bound(
+                    eng,
+                    ctx,
+                    b,
+                    &key_types[i],
+                    parent,
+                    col_idx,
+                )?);
             }
             for (i, b) in upper.iter().enumerate() {
-                hi.push(convert_range_bound(b, &key_types[i], &parent.columns)?);
+                let col_idx = if pinfo.key[i].expr.is_none() {
+                    pinfo.key[i].col
+                } else {
+                    0
+                };
+                hi.push(convert_range_bound(
+                    eng,
+                    ctx,
+                    b,
+                    &key_types[i],
+                    parent,
+                    col_idx,
+                )?);
             }
             // PG19: every bound following MINVALUE must also be MINVALUE;
             // every bound following MAXVALUE must also be MAXVALUE.
@@ -381,15 +461,26 @@ pub(crate) fn convert_part_bound(
 }
 
 pub(crate) fn convert_range_bound(
+    eng: &Engine,
+    ctx: &StmtCtx,
     b: &RangeBoundDef,
     ty: &ColType,
-    columns: &[(String, ColType)],
+    parent: &Table,
+    col_idx: usize,
 ) -> Result<RangeBound, ExecError> {
     match b {
         RangeBoundDef::Min => Ok(RangeBound::Min),
         RangeBoundDef::Max => Ok(RangeBound::Max),
         RangeBoundDef::Val(e) => match bound_literal(e) {
-            Some(l) => Ok(RangeBound::Val(coerce_literal(&l, ty, &columns[0].0)?)),
+            Some(l) => Ok(RangeBound::Val(coerce_part_bound_literal(
+                eng,
+                ctx,
+                &l,
+                ty,
+                parent,
+                col_idx,
+                &parent.columns[col_idx].0,
+            )?)),
             None => Err(exec_err(
                 "42601",
                 "partition bound must be a literal".to_string(),
@@ -5296,6 +5387,8 @@ pub(crate) fn expand_like_clauses(
             // along with the column (PG copies the whole rowtype).
             def.composite_types
                 .push(src.composite_types.get(i).cloned().unwrap_or(None));
+            def.enum_types
+                .push(src.enum_types.get(i).cloned().unwrap_or(None));
             def.domain_types
                 .push(src.domain_types.get(i).cloned().unwrap_or(None));
             // v1.93: the declared bit typmod rides along too.
@@ -5439,6 +5532,8 @@ pub(crate) fn create_table_from_def(
     for c in like_def.collations.iter().flatten() {
         crate::exec::collate::validate_collation_name(&eng.db, c)?;
     }
+    // v2.50: enum slots may be short on defs built by older paths.
+    like_def.enum_types.resize(like_def.columns.len(), None);
     // v0.81: validate named composite columns — each `ColType::Composite`
     // must name a defined composite type (42704 otherwise, like PG).
     // v0.85: a named type that resolves to a domain rewrites the column
@@ -5462,6 +5557,14 @@ pub(crate) fn create_table_from_def(
             let st = tname.as_deref().and_then(|n| eng.db.find_type(n)).cloned();
             match st {
                 Some(st) if st.composite.is_some() => {}
+                // v2.50: an enum type column stores as ColType::Enum
+                // with the type name in enum_types (the composite slot
+                // is cleared so composite paths don't claim it).
+                Some(st) if st.enum_labels.is_some() => {
+                    like_def.columns[i].1 = ColType::Enum;
+                    like_def.enum_types[i] = tname.clone();
+                    like_def.composite_types[i] = None;
+                }
                 // v1.88: a user-defined range type column stores as the
                 // range/multirange ColType; the type name stays in
                 // composite_types (like composites) so casts and
@@ -5524,7 +5627,13 @@ pub(crate) fn create_table_from_def(
             let tname: Option<String> = like_def.composite_types.get(i).and_then(|o| o.clone());
             let st = tname.as_deref().and_then(|n| eng.db.find_type(n)).cloned();
             if let Some(st) = st {
-                if let Some(dom) = st.domain.clone() {
+                if st.enum_labels.is_some() {
+                    // v2.50: `e[]` — array of enum; elements ride as
+                    // text labels, the type name in enum_types.
+                    like_def.columns[i].1 = ColType::Array(ArrayElem::Text);
+                    like_def.enum_types[i] = tname;
+                    like_def.composite_types[i] = None;
+                } else if let Some(dom) = st.domain.clone() {
                     like_def.columns[i].1 = ColType::Array(ArrayElem::of(&dom.base));
                     like_def.composite_types[i] = dom.base_named.clone();
                     like_def.domain_types[i] = tname;
@@ -5787,6 +5896,9 @@ pub(crate) fn create_table_from_def(
                     .composite_types
                     .push(parent.composite_types.get(i).cloned().unwrap_or(None));
                 merged
+                    .enum_types
+                    .push(parent.enum_types.get(i).cloned().unwrap_or(None));
+                merged
                     .domain_types
                     .push(parent.domain_types.get(i).cloned().unwrap_or(None));
                 // v1.93: inherit the declared bit typmod too.
@@ -5995,6 +6107,9 @@ pub(crate) fn create_table_from_def(
             merged
                 .composite_types
                 .push(like_def.composite_types.get(i).cloned().unwrap_or(None));
+            merged
+                .enum_types
+                .push(like_def.enum_types.get(i).cloned().unwrap_or(None));
             // v0.85: domain type use for the new column.
             merged
                 .domain_types
@@ -6215,6 +6330,7 @@ pub(crate) fn create_table_from_def(
                 // v2.27: partition children are never attribute-local.
                 def.att_local = vec![false; parent.columns.len()];
                 def.composite_types = parent.composite_types.clone();
+                def.enum_types = parent.enum_types.clone();
                 def.domain_types = parent.domain_types.clone();
                 def.bit_typmods = parent.bit_typmods.clone();
                 def.domain_elem = parent.domain_elem.clone();
@@ -6426,6 +6542,7 @@ pub(crate) fn create_table_from_def(
             // v2.27: partition children are never attribute-local.
             def.att_local = vec![false; parent.columns.len()];
             def.composite_types = parent.composite_types.clone();
+            def.enum_types = parent.enum_types.clone();
             def.domain_types = parent.domain_types.clone();
             def.bit_typmods = parent.bit_typmods.clone();
             def.domain_elem = parent.domain_elem.clone();
@@ -6634,9 +6751,25 @@ pub(crate) fn fk_types_compatible(eng: &Engine, child: &Table, fk: &FkDef, paren
     // Effective type of one column: (scalar type, named type).
     // Domains resolve to their base type (PG getBaseType).
     let eff = |t: &Table, idx: usize| -> (CT, Option<String>) {
+        // v2.50: enum columns compare by type name (two enum types
+        // are FK-compatible only when identical, like PG).
+        if let Some(Some(n)) = t.enum_types.get(idx) {
+            return (CT::Enum, Some(n.clone()));
+        }
         if let Some(Some(d)) = t.domain_types.get(idx) {
             if let Some(st) = eng.db.find_type(d) {
                 if let Some(dom) = &st.domain {
+                    // v2.50: a domain over an enum resolves to the
+                    // enum type itself for FK compatibility.
+                    if let Some(bn) = &dom.base_named {
+                        if eng
+                            .db
+                            .find_type(bn)
+                            .is_some_and(|bst| bst.enum_labels.is_some())
+                        {
+                            return (CT::Enum, Some(bn.clone()));
+                        }
+                    }
                     return (dom.base.clone(), None);
                 }
             }

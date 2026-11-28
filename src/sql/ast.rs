@@ -2752,6 +2752,11 @@ pub struct TableDef {
     /// possibly as `d[]`); resolved against the type catalog at
     /// execution time.
     pub domain_types: Vec<Option<String>>,
+    /// v2.50: enum type name per column, parallel to `columns`
+    /// (`Some(t)` iff the column was declared with enum type `t`,
+    /// possibly as `t[]`); resolved against the type catalog at
+    /// execution time, exactly like `domain_types`.
+    pub enum_types: Vec<Option<String>>,
     /// v1.93: bit typmod per column, parallel to `columns`
     /// (`Some((n, varying))` for `bit(n)` / `bit varying(n)` columns;
     /// bare `bit` records `(1, false)`, unbounded varying records
@@ -3632,6 +3637,7 @@ impl TableDef {
             columns: Vec::new(),
             composite_types: Vec::new(),
             domain_types: Vec::new(),
+            enum_types: Vec::new(),
             bit_typmods: Vec::new(),
             domain_elem: Vec::new(),
             not_null: Vec::new(),
@@ -4091,6 +4097,8 @@ pub(crate) fn build_table_def(
             // v0.85: domain slots travel alongside; exec resolves the
             // named type to a domain (or not) and fills them in.
             def.domain_types.push(None);
+            // v2.50: enum slots travel alongside the same way.
+            def.enum_types.push(None);
             def.domain_elem.push(false);
             def.not_null.push(false);
             def.defaults.push(None);
@@ -5133,6 +5141,19 @@ pub enum AlterTypeAction {
         new: String,
         cascade: bool,
     },
+    /// v2.50: `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label'
+    /// [BEFORE 'x' | AFTER 'x']` (PG19 AddEnumValue).
+    AddValue {
+        label: String,
+        if_not_exists: bool,
+        /// `Some((before, neighbor_label))`; None appends at the end.
+        position: Option<(bool, String)>,
+    },
+    /// v2.50: `ALTER TYPE name RENAME VALUE 'old' TO 'new'`
+    /// (PG19 RenameEnumLabel).
+    RenameValue { old: String, new: String },
+    /// v2.50: `ALTER TYPE name RENAME TO newname`.
+    RenameTo { new_name: String },
 }
 
 /// v0.97: desugar a bounded-plpgsql function body to a SQL SELECT body.
@@ -10783,6 +10804,10 @@ pub enum Stmt {
         /// `(subtype, subtype_named, multirange_type_name)`. None for
         /// the other forms.
         range: Option<(ColType, Option<String>, Option<String>)>,
+        /// v2.50: `CREATE TYPE name AS ENUM ('a', 'b', ...)`: the
+        /// labels in declaration order (sortorders are assigned
+        /// 1,2,3,... at execution). None for the other forms.
+        enum_labels: Option<Vec<String>>,
     },
     DropType {
         names: Vec<String>,
@@ -10799,6 +10824,10 @@ pub enum Stmt {
         dst: String,
         method: CastMethod,
         context: CastContext,
+        /// v2.50: the WITH FUNCTION function name, as written (the
+        /// association was previously discarded; RI validation and
+        /// SQL/JSON key categorization need it for EXECUTE checks).
+        function: Option<String>,
     },
     /// v1.96: DROP CAST (source AS target).
     DropCast {
@@ -11117,6 +11146,11 @@ pub enum Stmt {
         eq_operator: Option<String>,
         eq_leftarg: Option<String>,
         eq_rightarg: Option<String>,
+        /// v2.50: the btree OPERATOR 3 (equality) operator name, as
+        /// written. Previously discarded like strategies 2/4/5; RI
+        /// validation needs it to find the equality operator's
+        /// function for its EXECUTE check.
+        btree_eq_operator: Option<String>,
         hash_function: Option<String>,
         hash_arg_types: Vec<String>,
     },

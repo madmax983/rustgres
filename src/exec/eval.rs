@@ -3388,6 +3388,10 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             if is_exact_int_value(&va) && is_exact_int_value(&vb) {
                 return eval_cmp_vals(*op, &va, &vb);
             }
+            // v2.50: enum comparisons order by label position.
+            if let Some(res) = eval_cmp_enum(q, scopes, *op, left, right, &va, &vb)? {
+                return Ok(res);
+            }
             // v0.38: regclass/oid binary coercion (below).
             let (va, vb) = coerce_regclass_cmp(q, scopes, left, right, va, vb)?;
             // v0.57: name-vs-unknown-literal truncation (PG19 namein).
@@ -6349,6 +6353,133 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
         Expr::Row(_) | Expr::WholeRow { .. } => Some(StaticTy::Record),
         _ => None,
     }
+}
+
+/// v2.50: the enum type an expression is statically typed as, if
+/// any: a cast to an enum type (or to a domain over one), or a column
+/// declared with an enum type (directly, or through a domain over
+/// one). Mirrors the lightweight schema scan of `static_ty`.
+pub(crate) fn enum_operand_type(q: &Q, scopes: &[Scope], e: &Expr) -> Option<String> {
+    match e {
+        Expr::CastNamed { name, .. } => {
+            let st = q.eng.db.find_type(name)?;
+            if st.enum_labels.is_some() {
+                return Some(name.clone());
+            }
+            if let Some(dom) = &st.domain {
+                if let Some(bn) = &dom.base_named {
+                    if q.eng
+                        .db
+                        .find_type(bn)
+                        .is_some_and(|b| b.enum_labels.is_some())
+                    {
+                        return Some(bn.clone());
+                    }
+                }
+            }
+            None
+        }
+        Expr::Column { table: qual, name } => {
+            let qc = scopes.iter().rev().find_map(|sc| {
+                sc.schema
+                    .iter()
+                    .find(|c| c.name == *name && qual.as_ref().is_none_or(|qq| c.qual == *qq))
+            })?;
+            let t = q
+                .eng
+                .db
+                .find_table(&qc.qual, q.snap, &q.all_xids, q.session)?;
+            let idx = qc.src_ord as usize;
+            if let Some(Some(n)) = t.enum_types.get(idx) {
+                return Some(n.clone());
+            }
+            // Domain over enum: the column records the domain; its
+            // base name is the enum type.
+            if let Some(Some(d)) = t.domain_types.get(idx) {
+                if let Some(dom) = q.eng.db.find_type(d).and_then(|st| st.domain.clone()) {
+                    if let Some(bn) = &dom.base_named {
+                        if q.eng
+                            .db
+                            .find_type(bn)
+                            .is_some_and(|b| b.enum_labels.is_some())
+                        {
+                            return Some(bn.clone());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// v2.50: enum comparison (PG19 enum_cmp): when either operand is
+/// statically enum-typed, labels compare by sort-order position, not
+/// lexically. Returns Some(result) when the enum path decides the
+/// comparison (including the cross-type 42883 and bad-label 22P02
+/// errors), None to fall through to the generic comparison.
+pub(crate) fn eval_cmp_enum(
+    q: &mut Q,
+    scopes: &[Scope],
+    op: CmpOp,
+    left: &Expr,
+    right: &Expr,
+    va: &Value,
+    vb: &Value,
+) -> Result<Option<Value>, ExecError> {
+    if matches!(op, CmpOp::ImageEq) {
+        return Ok(None);
+    }
+    let lt = enum_operand_type(q, scopes, left);
+    let rt = enum_operand_type(q, scopes, right);
+    let tname = match (&lt, &rt) {
+        (Some(a), Some(b)) => {
+            if a != b {
+                return Err(exec_err(
+                    "42883",
+                    format!("operator does not exist: {} {} {}", a, op.sql(), b),
+                ));
+            }
+            a.clone()
+        }
+        (Some(a), None) => a.clone(),
+        (None, Some(b)) => b.clone(),
+        (None, None) => return Ok(None),
+    };
+    // A text literal on the untyped side is coerced through enum_in
+    // (22P02 on an unknown label, 55P03 on an unsafe new value).
+    for (v, typed) in [(va, lt.is_some()), (vb, rt.is_some())] {
+        if !typed {
+            if let Value::Text(s) | Value::BpChar(s) = v {
+                enum_validate_label(&q.eng.db, q.own, &tname, s)?;
+            }
+        }
+    }
+    if matches!(va, Value::Null) || matches!(vb, Value::Null) {
+        return Ok(Some(Value::Null));
+    }
+    let (Value::Text(la) | Value::BpChar(la), Value::Text(lb) | Value::BpChar(lb)) = (va, vb)
+    else {
+        return Ok(None);
+    };
+    let labels = enum_type_labels(&q.eng.db, &tname).unwrap_or_default();
+    let (Some(pa), Some(pb)) = (enum_label_pos(&labels, la), enum_label_pos(&labels, lb)) else {
+        // A stored/cast value that is not a label cannot occur for
+        // validated data; fall through rather than guess.
+        return Ok(None);
+    };
+    let ord = pa.cmp(&pb);
+    let res = match op {
+        CmpOp::Eq => ord == std::cmp::Ordering::Equal,
+        CmpOp::Ne => ord != std::cmp::Ordering::Equal,
+        CmpOp::Lt => ord == std::cmp::Ordering::Less,
+        CmpOp::Le => ord != std::cmp::Ordering::Greater,
+        CmpOp::Gt => ord == std::cmp::Ordering::Greater,
+        CmpOp::Ge => ord != std::cmp::Ordering::Less,
+        CmpOp::ImageEq => unreachable!("checked above"),
+    };
+    Ok(Some(Value::Bool(res)))
 }
 
 /// v2.44: the field list of a composite type (CREATE TYPE

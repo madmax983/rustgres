@@ -1660,7 +1660,13 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
                         format!("domain \"{}\" has no composite base type", name),
                     )
                 })?;
-                eval_cast_composite_inner(q, v, &bn)?
+                // v2.50: a domain over an enum type validates through
+                // the enum input path, not the composite path.
+                if enum_type_labels(&q.eng.db, &bn).is_some() {
+                    eval_cast_enum_inner(q, v, &bn)?
+                } else {
+                    eval_cast_composite_inner(q, v, &bn)?
+                }
             }
             _ => eval_cast(v, dom.base.clone())?,
         };
@@ -1982,6 +1988,33 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
         }
         return Ok(Value::text(text.trim().to_string()));
     }
+    // v2.50: cast to an enum type — validate the label(s) through
+    // enum_in semantics (22P02 unknown label, 55P03 unsafe new value).
+    if enum_type_labels(&q.eng.db, name).is_some() {
+        return eval_cast_enum_inner(q, v, name);
+    }
+    // v2.50: cast to regtype (oid.c regtypein over a type name): the
+    // value is the type's OID (Int), rendered back to the name by the
+    // oid-typed output paths; unknown names are 42704.
+    if name.rsplit('.').next().unwrap_or(name) == "regtype" {
+        return match v {
+            Value::Text(s) | Value::BpChar(s) => {
+                let raw = s.trim().to_string();
+                match type_oid_for_name(&q.eng.db, &raw) {
+                    Some(oid) => Ok(Value::Int(oid as i64)),
+                    None => Err(exec_err(
+                        "42704",
+                        format!("type \"{}\" does not exist", raw),
+                    )),
+                }
+            }
+            Value::Int(i) => Ok(Value::Int(*i)),
+            other => Err(exec_err(
+                "42846",
+                format!("cannot cast type {} to regtype", other.type_name()),
+            )),
+        };
+    }
     // v2.45: an array value cast to a named composite type is the
     // `name[]` array cast (the parser keeps the bare composite
     // marker for `t_rec[]`): cast each element through the
@@ -2015,6 +2048,63 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
         }
     }
     eval_cast_composite_inner(q, v, name)
+}
+
+/// v2.50: the OID a type name resolves to for regtype casts and the
+/// synthesized pg_type/pg_enum catalogs: builtin types use their real
+/// pg_type OID; user types (composite/domain/range/enum) use the
+/// catalog name hash, the same scheme as `catalog::name_oid`.
+pub(crate) fn type_oid_for_name(db: &Database, raw: &str) -> Option<u32> {
+    let name = raw.rsplit('.').next().unwrap_or(raw);
+    if let Some(elem) = name.strip_suffix("[]") {
+        let ect = crate::sql::coltype_by_name(elem).ok()?;
+        return Some(crate::storage::ArrayElem::of(&ect).array_oid());
+    }
+    if let Ok(ct) = crate::sql::coltype_by_name(name) {
+        return Some(ct.oid() as u32);
+    }
+    if db.find_type(name).is_some() {
+        return Some(crate::exec::catalog::name_oid(name));
+    }
+    None
+}
+
+/// v2.50: cast a value to the enum type `name` (PG19 enum_in over the
+/// text form): scalar text validates as one label; an array value or
+/// a `{...}` array-literal text validates element-wise (CastNamed
+/// loses the `[]` at parse time, so the literal form is recognized by
+/// its leading brace — a scalar label literally starting with `{` is
+/// the one accepted ambiguity, as with composite array casts).
+pub(crate) fn eval_cast_enum_inner(q: &mut Q, v: &Value, name: &str) -> Result<Value, ExecError> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Text(s) | Value::BpChar(s) => {
+            if s.starts_with('{') {
+                let av = parse_array_literal(s, crate::storage::ArrayElem::Text)?;
+                for e in &av.elems {
+                    if let Value::Text(l) = e {
+                        enum_validate_label(&q.eng.db, q.own, name, l)?;
+                    }
+                }
+                return Ok(Value::Array(Box::new(av)));
+            }
+            enum_validate_label(&q.eng.db, q.own, name, s)?;
+            Ok(Value::text(s.clone()))
+        }
+        Value::Array(av) => {
+            for e in &av.elems {
+                match e {
+                    Value::Text(l) | Value::BpChar(l) => {
+                        enum_validate_label(&q.eng.db, q.own, name, l)?;
+                    }
+                    Value::Null => {}
+                    other => return Err(cast_err(other, name)),
+                }
+            }
+            Ok(v.clone())
+        }
+        other => Err(cast_err(other, name)),
+    }
 }
 
 /// v1.92: canonical point_out text for a validated point literal:
@@ -2874,6 +2964,14 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
                 })))
             }
             other => Err(cast_err(other, &to.sql_name())),
+        },
+        // v2.50: enum values ride as text labels; a bare ColType::Enum
+        // target (no name channel) accepts text identity — label
+        // validation happens in the named-cast path and at row-write
+        // time, where the type name is known.
+        ColType::Enum => match v {
+            Value::Text(_) | Value::BpChar(_) => Ok(v.clone()),
+            other => Err(cast_err(other, "record")),
         },
         // v0.81: the builtin eval_cast never receives a named composite
         // target (named casts resolve against the type catalog before

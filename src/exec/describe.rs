@@ -525,6 +525,8 @@ pub(crate) fn from_schema_item(
                     | "pg_stat_activity"
                     | "pg_database"
                     | "pg_collation"
+                    | "pg_enum"
+                    | "pg_type"
             ) && eng.db.find_table(name, snap, &[own], session).is_none()
             {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
@@ -534,6 +536,8 @@ pub(crate) fn from_schema_item(
                     }
                     "pg_database" => (pg_database_schema(), Vec::new()),
                     "pg_collation" => (pg_collation_schema(), Vec::new()),
+                    "pg_enum" => (pg_enum_schema(), Vec::new()),
+                    "pg_type" => (pg_type_schema(), Vec::new()),
                     "pg_namespace" => pg_namespace_scan(&eng.db),
                     "pg_default_acl" => pg_default_acl_scan(&eng.db),
                     "pg_shdepend" => pg_shdepend_scan(&eng.db, snap, own, session),
@@ -1820,6 +1824,8 @@ pub(crate) fn expr_type(
             }
             match eng.db.find_type(name) {
                 Some(st) if st.composite.is_some() => Ok(ColType::Composite),
+                // v2.50: casts to enum types.
+                Some(st) if st.enum_labels.is_some() => Ok(ColType::Enum),
                 // v1.88: casts to user-defined range types.
                 Some(st) if st.range.is_some() => {
                     let (elem, multi) = st.range.expect("range branch");
@@ -2231,6 +2237,10 @@ pub(crate) fn expr_type(
                 // v2.38: jsonb subscripting (PG19 jsonb_subscript):
                 // text key or integer index, result jsonb.
                 ColType::Jsonb => Ok(ColType::Jsonb),
+                // v2.50: a cast to an enum type may carry an array
+                // value (`'{a,b}'::e[]` — CastNamed loses the `[]`),
+                // so enum-typed bases subscript as their element.
+                ColType::Enum => Ok(ColType::Enum),
                 other => Err(exec_err(
                     "42804",
                     format!("cannot subscript type {}", other.sql_name()),

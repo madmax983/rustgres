@@ -116,6 +116,7 @@ fn record_roundtrip_all_kinds() {
             toast_relid: 16385,
             col_compression: vec![0],
             composite_types: vec![None],
+            enum_types: vec![],
             domain_types: vec![None],
             domain_elem: vec![false],
             inherits: vec![],
@@ -239,6 +240,7 @@ fn v96_create_table_inherits_roundtrip() {
         toast_relid: 0,
         col_compression: vec![0],
         composite_types: vec![None],
+        enum_types: vec![],
         domain_types: vec![None],
         domain_elem: vec![false],
         inherits: vec!["p1".to_string(), "p2".to_string()],
@@ -265,6 +267,7 @@ fn v96_create_table_inherits_roundtrip() {
         col_storage: vec![0],
         col_compression: vec![0],
         composite_types: vec![None],
+        enum_types: vec![],
         domain_types: vec![None],
         domain_elem: vec![false],
         inherits: vec!["p1".to_string()],
@@ -464,6 +467,7 @@ fn apply_record_rebuilds_versions_and_counters() {
             toast_relid: 0,
             col_compression: vec![0],
             composite_types: vec![None],
+            enum_types: vec![],
             domain_types: vec![None],
             domain_elem: vec![false],
             inherits: vec![],
@@ -544,6 +548,7 @@ fn apply_record_metadata_alter_moves_rows_out_of_superseded_version() {
             toast_relid: 0,
             col_compression: vec![0],
             composite_types: vec![None],
+            enum_types: vec![],
             domain_types: vec![None],
             domain_elem: vec![false],
             inherits: vec![],
@@ -586,6 +591,7 @@ fn apply_record_metadata_alter_moves_rows_out_of_superseded_version() {
             col_storage: vec![],
             col_compression: vec![0],
             composite_types: vec![None],
+            enum_types: vec![],
             domain_types: vec![None],
             domain_elem: vec![false],
             inherits: vec![],
@@ -1008,6 +1014,7 @@ fn v180_rgswal20_records_decode_without_partition() {
         toast_relid: 0,
         col_compression: vec![0],
         composite_types: vec![None],
+        enum_types: vec![],
         domain_types: vec![None],
         domain_elem: vec![false],
         inherits: vec![],
@@ -1021,10 +1028,12 @@ fn v180_rgswal20_records_decode_without_partition() {
     let mut e = Enc::new();
     e.record(&rec);
     // Strip the trailing v21 partition bytes (and the v1.93 v23
-    // bit-typmod bytes after them) to get the v20 layout.
+    // bit-typmod bytes after them, and the v2.50 v40 enum_types
+    // bytes after those) to get the v20 layout.
     let mut tail = Enc::new();
     tail.partition(&Some(v180_sample_partition()));
     tail.bit_typmod_list(&[]);
+    tail.opt_str_list(&[]);
     let v20 = &e.buf[..e.buf.len() - tail.buf.len()];
     let mut d = Dec::with_wal_version(v20, 20);
     match d.record().unwrap() {
@@ -1064,6 +1073,7 @@ fn v180_legacy_fill_partition_keeps_live_metadata() {
             toast_relid: 0,
             col_compression: vec![0],
             composite_types: vec![None],
+            enum_types: vec![],
             domain_types: vec![None],
             domain_elem: vec![false],
             inherits: vec![],
@@ -1090,6 +1100,7 @@ fn v180_legacy_fill_partition_keeps_live_metadata() {
         col_storage: vec![0],
         col_compression: vec![0],
         composite_types: vec![None],
+        enum_types: vec![],
         domain_types: vec![None],
         domain_elem: vec![false],
         inherits: vec![],
@@ -1136,6 +1147,7 @@ fn v180_alter(cols: &[&str], xmin: u64) -> WalRecord {
         col_storage: vec![0; n],
         col_compression: vec![0; n],
         composite_types: vec![None; n],
+        enum_types: vec![],
         domain_types: vec![None; n],
         domain_elem: vec![false; n],
         inherits: vec![],
@@ -1300,6 +1312,7 @@ fn v200_alter(cols: &[&str], copy_rows: bool, xmin: u64) -> WalRecord {
         col_storage: vec![0; n],
         col_compression: vec![0; n],
         composite_types: vec![None; n],
+        enum_types: vec![],
         domain_types: vec![None; n],
         domain_elem: vec![false; n],
         inherits: vec![],

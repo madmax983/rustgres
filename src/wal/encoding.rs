@@ -661,6 +661,13 @@ impl Enc {
                 self.u8(45);
                 return;
             }
+            // v2.50: named enum; tag appends after polygon's. Like
+            // composite, the name is not stored in the ColType (it
+            // rides the record's per-column enum_types list).
+            ColType::Enum => {
+                self.u8(46);
+                return;
+            }
             // v1.94: tsvector / tsquery; tags append after v1.88's.
             ColType::TsVector => {
                 self.u8(34);
@@ -908,6 +915,7 @@ impl Enc {
                 fillfactor,
                 partition,
                 bit_typmods,
+                enum_types,
                 xmin,
             } => {
                 self.u8(1);
@@ -943,6 +951,8 @@ impl Enc {
                 self.partition(partition);
                 // v1.93 (RGSWAL23): declared bit typmods, last.
                 self.bit_typmod_list(bit_typmods);
+                // v2.50 (RGSWAL40): enum type use per column, last.
+                self.opt_str_list(enum_types);
             }
             WalRecord::InsertRows { table, rows } => {
                 self.u8(2);
@@ -1103,6 +1113,7 @@ impl Enc {
                 toast_info,
                 partition,
                 bit_typmods,
+                enum_types,
                 xmin,
             } => {
                 self.u8(7);
@@ -1150,6 +1161,8 @@ impl Enc {
                 self.partition(partition);
                 // v1.93 (RGSWAL23): declared bit typmods, last.
                 self.bit_typmod_list(bit_typmods);
+                // v2.50 (RGSWAL40): enum type use per column, last.
+                self.opt_str_list(enum_types);
             }
             WalRecord::CreateView {
                 name,
@@ -1311,6 +1324,7 @@ impl Enc {
                 composite,
                 domain,
                 range,
+                enum_labels,
                 xmin,
             } => {
                 self.u8(22);
@@ -1372,6 +1386,18 @@ impl Enc {
                         self.u8(1);
                         self.u8(*code);
                         self.u8(*multi as u8);
+                    }
+                    None => self.u8(0),
+                }
+                // v2.50 (RGSWAL40): trailing enum definition.
+                match enum_labels {
+                    Some(labels) => {
+                        self.u8(1);
+                        self.u32(labels.len() as u32);
+                        for (label, order) in labels {
+                            self.str(label);
+                            self.f32(*order);
+                        }
                     }
                     None => self.u8(0),
                 }
@@ -1608,6 +1634,14 @@ impl Enc {
             self.str(t);
         }
         self.str(&c.owner);
+        // v2.50 (RGSWAL40): trailing btree equality operator name.
+        match &c.btree_eq_operator {
+            Some(s) => {
+                self.u8(1);
+                self.str(s);
+            }
+            None => self.u8(0),
+        }
     }
 
     /// v0.96: encode a `Vec<String>` (inheritance parent links).
@@ -2036,6 +2070,8 @@ impl<'a> Dec<'a> {
             44 => Ok(ColType::Circle),
             // v2.49: polygon.
             45 => Ok(ColType::Polygon),
+            // v2.50: named enum (WAL v40+ only).
+            46 => Ok(ColType::Enum),
             // v0.78: array, then the PG array OID identifying the
             // element type.
             22 => {
@@ -2352,6 +2388,12 @@ impl<'a> Dec<'a> {
                 } else {
                     Vec::new()
                 };
+                // v2.50 (RGSWAL40): trailing enum type use per column.
+                let enum_types = if self.wal_version >= 40 {
+                    self.opt_str_list_d()?
+                } else {
+                    Vec::new()
+                };
                 Ok(WalRecord::CreateTable {
                     name,
                     columns,
@@ -2371,6 +2413,7 @@ impl<'a> Dec<'a> {
                     fillfactor,
                     partition,
                     bit_typmods,
+                    enum_types,
                     xmin,
                 })
             }
@@ -2576,6 +2619,12 @@ impl<'a> Dec<'a> {
                 } else {
                     Vec::new()
                 };
+                // v2.50 (RGSWAL40): trailing enum type use per column.
+                let enum_types = if self.wal_version >= 40 {
+                    self.opt_str_list_d()?
+                } else {
+                    Vec::new()
+                };
                 Ok(WalRecord::AlterTable {
                     name,
                     columns,
@@ -2600,6 +2649,7 @@ impl<'a> Dec<'a> {
                     toast_info,
                     partition,
                     bit_typmods,
+                    enum_types,
                     xmin,
                 })
             }
@@ -2816,12 +2866,24 @@ impl<'a> Dec<'a> {
                 } else {
                     None
                 };
+                // v2.50 (RGSWAL40): trailing enum definition.
+                let enum_labels = if self.wal_version >= 40 && self.u8()? != 0 {
+                    let n = self.u32()? as usize;
+                    let mut labels = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        labels.push((self.str()?, self.f32()?));
+                    }
+                    Some(labels)
+                } else {
+                    None
+                };
                 Ok(WalRecord::CreateType {
                     name,
                     like_base,
                     composite,
                     domain,
                     range,
+                    enum_labels,
                     xmin,
                 })
             }
@@ -3226,6 +3288,12 @@ impl<'a> Dec<'a> {
             hash_arg_types.push(self.str()?);
         }
         let owner = self.str()?;
+        // v2.50 (RGSWAL40): trailing btree equality operator name.
+        let btree_eq_operator = if self.wal_version >= 40 {
+            opt(self)?
+        } else {
+            None
+        };
         Ok(crate::storage::OpClassDef {
             name,
             schema,
@@ -3235,6 +3303,7 @@ impl<'a> Dec<'a> {
             eq_operator,
             eq_leftarg,
             eq_rightarg,
+            btree_eq_operator,
             hash_function,
             hash_arg_types,
             owner,

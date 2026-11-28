@@ -219,6 +219,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             composite,
             domain,
             range,
+            enum_labels,
             xmin,
         } => {
             if *xmin >= eng.txns.next_xid {
@@ -258,6 +259,8 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                     range: range.and_then(|(c, m)| {
                         crate::storage::RangeElem::from_code(c).map(|e| (e, m))
                     }),
+                    // v2.50: enum definition.
+                    enum_labels: enum_labels.clone(),
                 },
             );
         }
@@ -490,6 +493,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             fillfactor,
             partition,
             bit_typmods,
+            enum_types,
             xmin,
         } => {
             let mut t = Table::new(columns.clone(), *xmin);
@@ -497,6 +501,9 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             t.partition = partition.clone();
             // v1.93: declared bit typmods (empty on pre-RGSWAL23 logs).
             t.bit_typmods = bit_typmods.clone();
+            // v2.50: enum type use (empty on pre-RGSWAL40 logs).
+            t.enum_types = enum_types.clone();
+            t.enum_types.resize(t.columns.len(), None);
             // v1.41: restore attnums, the next-attnum counter, and
             // fillfactor.
             t.attnums = attnums.clone();
@@ -851,6 +858,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             toast_info,
             partition,
             bit_typmods,
+            enum_types,
             xmin,
         } => {
             let versions = eng.db.tables.entry(name.clone()).or_default();
@@ -977,6 +985,9 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             t.domain_elem = domain_elem.clone();
             // v1.93: declared bit typmods (empty on pre-RGSWAL23 logs).
             t.bit_typmods = bit_typmods.clone();
+            // v2.50: enum type use (empty on pre-RGSWAL40 logs).
+            t.enum_types = enum_types.clone();
+            t.enum_types.resize(t.columns.len(), None);
             // v0.96: restore inheritance parent links.
             t.inherits = inherits.clone();
             // v0.41: per-column compression methods (0 = default).
@@ -1532,6 +1543,8 @@ pub fn records_for_commit(
                     partition: ours.partition.clone(),
                     // v1.93: declared bit typmods (RGSWAL23).
                     bit_typmods: ours.bit_typmods.clone(),
+                    // v2.50: enum type use (RGSWAL40).
+                    enum_types: ours.enum_types.clone(),
                     xmin: own,
                 });
             }
@@ -1621,6 +1634,8 @@ pub fn records_for_commit(
                     partition: ours.partition.clone(),
                     // v1.93: declared bit typmods (RGSWAL23).
                     bit_typmods: ours.bit_typmods.clone(),
+                    // v2.50: enum type use (RGSWAL40).
+                    enum_types: ours.enum_types.clone(),
                     xmin: own,
                 });
             }
@@ -1931,6 +1946,8 @@ pub fn records_for_commit(
                         }),
                         // v1.88: range definition.
                         range: st.range.map(|(e, m)| (e.code(), m)),
+                        // v2.50: enum definition.
+                        enum_labels: st.enum_labels.clone(),
                         xmin: own,
                     });
                 }

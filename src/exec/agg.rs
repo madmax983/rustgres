@@ -4052,6 +4052,50 @@ pub(crate) fn eval_agg_func(
             delims = new_delims;
         }
     }
+    // v2.50: min/max over an enum-typed argument pick by label
+    // position (PG19 enum btree ordering), not lexically.
+    if matches!(func, AggFunc::Min | AggFunc::Max) {
+        let frame = Scope {
+            schema,
+            row: &[],
+            prov: None,
+        };
+        let scopes_storage: Vec<Scope>;
+        let scopes: &[Scope] = if outer.is_empty() {
+            std::slice::from_ref(&frame)
+        } else {
+            let mut buf: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
+            buf.extend_from_slice(outer);
+            buf.push(frame);
+            scopes_storage = buf;
+            &scopes_storage
+        };
+        if let Some(tname) = enum_operand_type(q, scopes, a) {
+            if let Some(labels) = enum_type_labels(&q.eng.db, &tname) {
+                let mut best: Option<(&Value, usize)> = None;
+                for v in &vals {
+                    if let Value::Text(s) | Value::BpChar(s) = v {
+                        if let Some(p) = enum_label_pos(&labels, s) {
+                            let better = match best {
+                                None => true,
+                                Some((_, bp)) => {
+                                    if func == AggFunc::Min {
+                                        p < bp
+                                    } else {
+                                        p > bp
+                                    }
+                                }
+                            };
+                            if better {
+                                best = Some((v, p));
+                            }
+                        }
+                    }
+                }
+                return Ok(best.map(|(v, _)| v.clone()).unwrap_or(Value::Null));
+            }
+        }
+    }
     match func {
         AggFunc::Count => Ok(Value::BigInt(vals.len() as i64)),
         AggFunc::Sum => sum_vals(&vals),
@@ -4279,6 +4323,7 @@ pub(crate) fn eval_agg_func(
                     cat,
                     fmt: jopts.fmt,
                     enc: jopts.enc,
+                    cast_to_json: false,
                 })
                 .collect();
             super::json::ctor_build_array(q, rows, !jopts.null_on_null, &jopts.spec, true)
@@ -4290,6 +4335,14 @@ pub(crate) fn eval_agg_func(
                 return Ok(Value::Null);
             }
             let kcat = super::json::ctor_cat_shallow(&q.eng.db, a);
+            // v2.50: JSONTYPE_CAST keys (implicit cast to json) are
+            // 22023 for OBJECTAGG too, same as JSON_OBJECT.
+            let kcast = match a {
+                crate::sql::Expr::CastNamed { name, .. } => {
+                    super::json::named_type_implicit_json_cast(&q.eng.db, name)
+                }
+                _ => false,
+            };
             let vcat = super::json::ctor_cat_shallow(
                 &q.eng.db,
                 arg2.expect("json_objectagg value argument"),
@@ -4304,12 +4357,14 @@ pub(crate) fn eval_agg_func(
                             cat: kcat,
                             fmt: false,
                             enc: 0,
+                            cast_to_json: kcast,
                         },
                         super::json::CtorArg {
                             v: v.clone(),
                             cat: vcat,
                             fmt: jopts.fmt,
                             enc: jopts.enc,
+                            cast_to_json: false,
                         },
                     )
                 })

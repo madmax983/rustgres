@@ -2357,12 +2357,14 @@ pub(crate) fn compute_partition(
                                             cat: kcat,
                                             fmt: false,
                                             enc: 0,
+                                            cast_to_json: false,
                                         },
                                         super::json::CtorArg {
                                             v: arg(p, 1),
                                             cat: vcat,
                                             fmt: o.fmt,
                                             enc: o.enc,
+                                            cast_to_json: false,
                                         },
                                     ));
                                 } else {
@@ -2371,6 +2373,7 @@ pub(crate) fn compute_partition(
                                         cat: vcat,
                                         fmt: o.fmt,
                                         enc: o.enc,
+                                        cast_to_json: false,
                                     });
                                 }
                             }

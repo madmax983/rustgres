@@ -36,6 +36,62 @@ pub(crate) fn select_item_positions(stmt: &SelectStmt, schema: &[QCol]) -> Vec<O
     out
 }
 
+/// v2.50: the enum type of one ORDER BY term, if it is enum-typed:
+/// resolved directly against the FROM schema (column / cast), or
+/// indirectly through an ordinal or a select-list alias.
+pub(crate) fn order_term_enum_type(
+    q: &Q,
+    stmt: &SelectStmt,
+    schema: &[QCol],
+    e: &Expr,
+) -> Option<String> {
+    order_term_enum_type_depth(q, stmt, schema, e, 0)
+}
+
+fn order_term_enum_type_depth(
+    q: &Q,
+    stmt: &SelectStmt,
+    schema: &[QCol],
+    e: &Expr,
+    depth: u32,
+) -> Option<String> {
+    // Alias/ordinal chains are short; the depth bound is a hard stop
+    // against self-referential shapes (a plain column's output name
+    // equals the column name; a VALUES ordinal can resolve to the
+    // literal itself) — v2.50 fix: protocol_test55 stack overflow.
+    if depth > 8 {
+        return None;
+    }
+    let scope = Scope {
+        schema,
+        row: &[],
+        prov: None,
+    };
+    if let Some(t) = enum_operand_type(q, std::slice::from_ref(&scope), e) {
+        return Some(t);
+    }
+    match e {
+        Expr::Literal(crate::sql::Literal::Int(n)) => {
+            let item = nth_output_expr(&stmt.items, Some(schema), *n)?;
+            if item == *e {
+                return None;
+            }
+            order_term_enum_type_depth(q, stmt, schema, &item, depth + 1)
+        }
+        Expr::Column { table: None, name } => {
+            for item in &stmt.items {
+                if let SelectItem::Expr { expr, alias } = item {
+                    if alias.as_deref() == Some(name.as_str()) && expr != e {
+                        return order_term_enum_type_depth(q, stmt, schema, expr, depth + 1);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_order(
     q: &mut Q,
     outer: &[Scope],
@@ -200,6 +256,15 @@ pub(crate) fn apply_order(
     if let Some(e) = key_err {
         return Err(e);
     }
+    // v2.50: per-term enum types — ORDER BY over an enum orders by
+    // label position (PG19 enum btree opclass), not lexically. Terms
+    // resolve directly (column / cast), through an ordinal, or
+    // through a select-list alias.
+    let term_enums: Vec<Option<String>> = stmt
+        .order_by
+        .iter()
+        .map(|term| order_term_enum_type(q, stmt, schema, &term.expr))
+        .collect();
     let mut idx: Vec<usize> = (0..orows.len()).collect();
     let mut cmp_err: Option<ExecError> = None;
     idx.sort_by(|&a, &b| {
@@ -207,6 +272,30 @@ pub(crate) fn apply_order(
             return Ordering::Equal;
         }
         for (i, term) in stmt.order_by.iter().enumerate() {
+            // v2.50: enum-typed term with two label values: compare
+            // positions (NULL placement and DESC stay with the
+            // generic comparator's contract by folding them in here).
+            if let Some(tname) = &term_enums[i] {
+                let (va, vb) = (&keys[a][i], &keys[b][i]);
+                if let (Value::Text(la) | Value::BpChar(la), Value::Text(lb) | Value::BpChar(lb)) =
+                    (va, vb)
+                {
+                    if let Some(labels) = enum_type_labels(&q.eng.db, tname) {
+                        if let (Some(pa), Some(pb)) =
+                            (enum_label_pos(&labels, la), enum_label_pos(&labels, lb))
+                        {
+                            let mut ord = pa.cmp(&pb);
+                            if term.desc {
+                                ord = ord.reverse();
+                            }
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             match compare_values(&keys[a][i], &keys[b][i], term.desc, term.nulls_first) {
                 Ok(Ordering::Equal) => continue,
                 Ok(ord) => return ord,

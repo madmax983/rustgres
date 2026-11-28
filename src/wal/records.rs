@@ -69,6 +69,9 @@ pub enum WalRecord {
         /// v1.93 (`RGSWAL23`): declared bit typmod per column
         /// (`bit_typmods`); empty on older logs.
         bit_typmods: Vec<Option<(i32, bool)>>,
+        /// v2.50 (`RGSWAL40`): enum type name per column
+        /// (`enum_types`); empty on older logs.
+        enum_types: Vec<Option<String>>,
         xmin: u64,
     },
     InsertRows {
@@ -205,6 +208,9 @@ pub enum WalRecord {
         /// v1.93 (`RGSWAL23`): declared bit typmod per column
         /// (`bit_typmods`); empty on older logs.
         bit_typmods: Vec<Option<(i32, bool)>>,
+        /// v2.50 (`RGSWAL40`): enum type name per column
+        /// (`enum_types`); empty on older logs.
+        enum_types: Vec<Option<String>>,
         xmin: u64,
     },
     CreateView {
@@ -321,6 +327,9 @@ pub enum WalRecord {
         /// v1.88: range definition as (RangeElem code, is_multirange);
         /// trailing field, present only in RGSWAL22+ images.
         range: Option<(u8, bool)>,
+        /// v2.50: enum definition as ordered (label, sortorder) pairs;
+        /// trailing field, present only in RGSWAL40+ images.
+        enum_labels: Option<Vec<(String, f32)>>,
         xmin: u64,
     },
     DropType {

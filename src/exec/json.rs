@@ -4422,6 +4422,33 @@ pub(crate) struct CtorArg {
     /// FORMAT JSON ENCODING: 0 = no encoding clause, 1 = UTF8,
     /// 2 = a recognized but unsupported encoding (UTF16/UTF32).
     pub enc: i64,
+    /// v2.50: the argument's static type has an implicit cast to
+    /// json/jsonb (PG19 json_categorize_type's JSONTYPE_CAST). As an
+    /// object KEY that category is 22023, exactly like a json-typed
+    /// key (json.c datum_to_json_internal / jsonfuncs.c
+    /// datum_to_jsonb_internal, key_scalar check).
+    pub cast_to_json: bool,
+}
+
+/// v2.50: does the named type `name` (a domain resolves to its base
+/// type first, like PG's getBaseType) have an implicit user cast to
+/// json or jsonb? Only user casts are in `db.casts`; builtin types
+/// categorize directly, never through JSONTYPE_CAST.
+pub(crate) fn named_type_implicit_json_cast(db: &Database, name: &str) -> bool {
+    let bare = |s: &str| s.rsplit('.').next().unwrap_or(s).to_ascii_lowercase();
+    let mut src = bare(name);
+    if let Some(st) = db.find_type(&src) {
+        if let Some(d) = &st.domain {
+            if let Some(bn) = &d.base_named {
+                src = bare(bn);
+            }
+        }
+    }
+    db.casts.iter().any(|((s, d), c)| {
+        c.context == crate::sql::CastContext::Implicit
+            && bare(s) == src
+            && matches!(bare(d).as_str(), "json" | "jsonb")
+    })
 }
 
 impl CtorArg {
@@ -4790,7 +4817,7 @@ pub(crate) fn ctor_build_object_parts(
     // Keys first (NULL key and key-shape errors precede value work).
     let mut keys: Vec<String> = Vec::with_capacity(pairs.len());
     for (k, _) in &pairs {
-        if k.cat == CtorCat::Json || k.cat == CtorCat::Jsonb {
+        if k.cat == CtorCat::Json || k.cat == CtorCat::Jsonb || k.cast_to_json {
             return Err(exec_err(
                 "22023",
                 "key value must be scalar, not array, composite, or json",
@@ -5219,6 +5246,7 @@ pub(crate) fn eval_json_array_subq_ctor(
                 cat: col_cat,
                 fmt: format_json,
                 enc: 0,
+                cast_to_json: false,
             }
         })
         .collect();

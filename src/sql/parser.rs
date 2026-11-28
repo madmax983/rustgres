@@ -2750,6 +2750,7 @@ impl Parser {
             columns: Vec::new(), // inherited from parent at exec
             composite_types: Vec::new(),
             domain_types: Vec::new(),
+            enum_types: Vec::new(),
             bit_typmods: Vec::new(),
             domain_elem: Vec::new(),
             not_null: Vec::new(),
@@ -5400,6 +5401,41 @@ impl Parser {
         // composite type. The fields are parsed like table columns
         // (type names may themselves be composites).
         if self.eat_keyword("as") {
+            // v2.50: `CREATE TYPE name AS ENUM ('a', 'b', ...)`.
+            if matches!(self.peek(), Token::Ident(s) if s == "enum") {
+                self.next(); // 'enum'
+                self.expect(Token::LParen, "'('")?;
+                let mut labels = Vec::new();
+                loop {
+                    match self.next() {
+                        Token::Str(s) => labels.push(s),
+                        Token::RParen if labels.is_empty() => break,
+                        other => {
+                            return Err(err(format!(
+                                "syntax error: expected enum label string, found {:?}",
+                                other
+                            )));
+                        }
+                    }
+                    match self.next() {
+                        Token::Comma => {}
+                        Token::RParen => break,
+                        other => {
+                            return Err(err(format!(
+                                "syntax error: expected ',' or ')' in enum label list, found {:?}",
+                                other
+                            )));
+                        }
+                    }
+                }
+                return Ok(Stmt::CreateType {
+                    name,
+                    like_base: None,
+                    composite: None,
+                    range: None,
+                    enum_labels: Some(labels),
+                });
+            }
             // v1.88: `CREATE TYPE name AS RANGE (subtype = T, ...)`.
             if matches!(self.peek(), Token::Ident(s) if s == "range") {
                 self.next(); // 'range'
@@ -5426,6 +5462,7 @@ impl Parser {
                                     name,
                                     like_base: None,
                                     composite: None,
+                                    enum_labels: None,
                                     range: Some((
                                         subtype.clone().map(|(t, _)| t).unwrap_or(ColType::Text),
                                         subtype.clone().and_then(|(_, n)| n),
@@ -5491,6 +5528,7 @@ impl Parser {
                     like_base: None,
                     composite: None,
                     range: Some((sty, sname, multi_name)),
+                    enum_labels: None,
                 });
             }
             self.expect(Token::LParen, "'('")?;
@@ -5519,6 +5557,7 @@ impl Parser {
                 like_base: None,
                 composite: Some(fields),
                 range: None,
+                enum_labels: None,
             });
         }
         let like_base = if *self.peek() == Token::LParen {
@@ -5551,6 +5590,7 @@ impl Parser {
             like_base,
             composite: None,
             range: None,
+            enum_labels: None,
         })
     }
 
@@ -5567,14 +5607,17 @@ impl Parser {
         self.expect_keyword("as")?;
         let dst = self.parse_cast_type_name()?;
         self.expect(Token::RParen, "')'")?;
+        let mut cast_function: Option<String> = None;
         let method = if self.eat_keyword("without") {
             self.expect_keyword("function")?;
             CastMethod::Binary
         } else if self.eat_keyword("with") {
             if self.eat_keyword("function") {
-                // Function name, optionally with an argument list —
-                // consumed and ignored (the method is unimplemented).
-                let _ = self.expect_ident()?;
+                // Function name, optionally with an argument list.
+                // v2.50: the name is now recorded on the statement —
+                // RI validation and SQL/JSON key categorization
+                // check EXECUTE on the cast function.
+                cast_function = Some(self.expect_ident()?);
                 if *self.peek() == Token::LParen {
                     self.next();
                     let mut depth = 1;
@@ -5622,6 +5665,7 @@ impl Parser {
             dst,
             method,
             context,
+            function: cast_function,
         })
     }
 
@@ -9779,12 +9823,18 @@ impl Parser {
         let mut eq_operator = None;
         let mut eq_leftarg = None;
         let mut eq_rightarg = None;
+        let mut btree_eq_operator = None;
         let mut hash_function = None;
         let mut hash_arg_types = Vec::new();
         loop {
             if self.eat_keyword("operator") {
                 let num = self.expect_u32()?;
                 let (opname, la, ra) = self.parse_opclass_operator_ref()?;
+                // v2.50: btree strategy 3 is the equality operator;
+                // RI validation needs its name (see ast docs).
+                if num == 3 {
+                    btree_eq_operator = Some(opname.clone());
+                }
                 if num == 1 {
                     eq_operator = Some(opname);
                     eq_leftarg = la;
@@ -9848,6 +9898,7 @@ impl Parser {
             eq_operator,
             eq_leftarg,
             eq_rightarg,
+            btree_eq_operator,
             hash_function,
             hash_arg_types,
         })
@@ -10263,6 +10314,41 @@ impl Parser {
         let tname = self.parse_table_name()?;
         let name = tname.rsplit('.').next().unwrap_or(&tname).to_string();
         if self.eat_keyword("rename") {
+            // v2.50: `ALTER TYPE name RENAME TO newname`.
+            if self.eat_keyword("to") {
+                let new_name = self.parse_table_name()?;
+                let new_name = new_name.rsplit('.').next().unwrap_or(&new_name).to_string();
+                return Ok(Stmt::AlterType {
+                    name,
+                    actions: vec![AlterTypeAction::RenameTo { new_name }],
+                });
+            }
+            // v2.50: `ALTER TYPE name RENAME VALUE 'old' TO 'new'`.
+            if self.eat_keyword("value") {
+                let old = match self.next() {
+                    Token::Str(s) => s,
+                    other => {
+                        return Err(err(format!(
+                            "syntax error: expected enum label string in RENAME VALUE, found {:?}",
+                            other
+                        )));
+                    }
+                };
+                self.expect_keyword("to")?;
+                let new = match self.next() {
+                    Token::Str(s) => s,
+                    other => {
+                        return Err(err(format!(
+                            "syntax error: expected enum label string in RENAME VALUE, found {:?}",
+                            other
+                        )));
+                    }
+                };
+                return Ok(Stmt::AlterType {
+                    name,
+                    actions: vec![AlterTypeAction::RenameValue { old, new }],
+                });
+            }
             self.expect_keyword("attribute")?;
             let old = self.expect_ident()?;
             self.expect_keyword("to")?;
@@ -10276,6 +10362,59 @@ impl Parser {
         let mut actions = Vec::new();
         loop {
             if self.eat_keyword("add") {
+                // v2.50: `ALTER TYPE name ADD VALUE [IF NOT EXISTS]
+                // 'label' [BEFORE 'x' | AFTER 'x']`.
+                if self.eat_keyword("value") {
+                    let if_not_exists = if self.eat_keyword("if") {
+                        self.expect_keyword("not")?;
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let label = match self.next() {
+                        Token::Str(s) => s,
+                        other => {
+                            return Err(err(format!(
+                                "syntax error: expected enum label string in ADD VALUE, found {:?}",
+                                other
+                            )));
+                        }
+                    };
+                    let position = if self.eat_keyword("before") {
+                        let nb = match self.next() {
+                            Token::Str(s) => s,
+                            other => {
+                                return Err(err(format!(
+                                    "syntax error: expected enum label string after BEFORE, found {:?}",
+                                    other
+                                )));
+                            }
+                        };
+                        Some((true, nb))
+                    } else if self.eat_keyword("after") {
+                        let nb = match self.next() {
+                            Token::Str(s) => s,
+                            other => {
+                                return Err(err(format!(
+                                    "syntax error: expected enum label string after AFTER, found {:?}",
+                                    other
+                                )));
+                            }
+                        };
+                        Some((false, nb))
+                    } else {
+                        None
+                    };
+                    actions.push(AlterTypeAction::AddValue {
+                        label,
+                        if_not_exists,
+                        position,
+                    });
+                    // ADD VALUE is the whole statement in PG19 grammar
+                    // (no comma-continuation for enum actions).
+                    break;
+                }
                 self.expect_keyword("attribute")?;
                 let attr = self.expect_ident()?;
                 let (col_type, named_type) = self.parse_col_type()?;
@@ -24568,6 +24707,13 @@ pub(crate) fn coltype_by_name(name: &str) -> Result<ColType, String> {
         "timestamptz" | "timestamp with time zone" => ColType::Timestamptz,
         "bytea" => ColType::Bytea,
         "bit" => ColType::Bit, // v1.39
+        // v2.50: json/jsonb are builtin types (pg_type.dat oids
+        // 114/3802) and belong in this resolver like in the parser's
+        // type table — without them, CREATE FUNCTION ... RETURNS
+        // json and CREATE CAST (x AS json) failed 42704, which kept
+        // the sqljson mood cast from ever being registered.
+        "json" => ColType::Json,
+        "jsonb" => ColType::Jsonb,
         "uuid" => ColType::Uuid,
         "oid" => ColType::Oid,
         "inet" => ColType::Inet,

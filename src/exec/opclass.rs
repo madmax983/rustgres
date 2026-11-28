@@ -541,6 +541,7 @@ pub(crate) fn exec_create_operator_class(
     eq_operator: Option<&str>,
     eq_leftarg: Option<&str>,
     eq_rightarg: Option<&str>,
+    btree_eq_operator: Option<&str>,
     hash_function: Option<&str>,
     hash_arg_types: &[String],
 ) -> Result<ExecResult, ExecError> {
@@ -602,6 +603,7 @@ pub(crate) fn exec_create_operator_class(
         eq_operator: eq_operator.map(|s| s.to_string()),
         eq_leftarg: eq_leftarg.map(|s| s.to_string()),
         eq_rightarg: eq_rightarg.map(|s| s.to_string()),
+        btree_eq_operator: btree_eq_operator.map(|s| s.to_string()),
         hash_function: hash_function.map(|s| s.to_string()),
         hash_arg_types: hash_arg_types.to_vec(),
         owner: ctx.role.to_string(),

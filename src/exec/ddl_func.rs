@@ -477,6 +477,8 @@ pub(crate) fn dummy_value_of(ty: &ColType) -> Value {
         ColType::Numeric(_) => Value::Numeric(crate::storage::Numeric::new(1, 0)),
         ColType::Char(_) => Value::BpChar("x".into()),
         ColType::Text | ColType::Varchar(_) | ColType::Name | ColType::Json => Value::text("x"),
+        // v2.50: enum values ride as text labels.
+        ColType::Enum => Value::text("x"),
         // v1.83: a valid canonical jsonb dummy.
         ColType::Jsonb => Value::jsonb("{}"),
         // v2.42: a minimal well-formed xml dummy.

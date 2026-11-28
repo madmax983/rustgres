@@ -3332,6 +3332,19 @@ pub(crate) fn plan_access_path(
         if !ix.def.planner_usable {
             continue;
         }
+        // v2.50: index keys order values lexically (index_key_cmp),
+        // but enum columns order by label position — an index range
+        // scan over an enum key would return the wrong row set, so
+        // enum-keyed indexes are catalog-only for planning (the seq
+        // scan re-applies the full predicate with enum semantics).
+        if ix
+            .def
+            .cols
+            .iter()
+            .any(|&cp| t.enum_types.get(cp).is_some_and(|e| e.is_some()))
+        {
+            continue;
+        }
         let mut prefix: Vec<Value> = Vec::new();
         // v1.08: (conjunct index, text); sorted by source order for PG.
         let mut cond_parts: Vec<(usize, String)> = Vec::new();
@@ -3689,6 +3702,16 @@ pub(crate) fn plan_order_scan(
         if !ix.def.planner_usable
             || ix.def.desc.iter().any(|d| *d)
             || ix.def.nulls_first.iter().any(|n| *n)
+        {
+            continue;
+        }
+        // v2.50: enum columns order by label position, not by the
+        // index's lexical key order — never stream them as ordered.
+        if ix
+            .def
+            .cols
+            .iter()
+            .any(|&cp| t.enum_types.get(cp).is_some_and(|e| e.is_some()))
         {
             continue;
         }

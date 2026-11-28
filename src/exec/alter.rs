@@ -7877,6 +7877,16 @@ fn validate_fk_rows(
     table: &str,
     fk: &FkDef,
 ) -> Result<(), ExecError> {
+    // v2.50: PG19 RI_Initial_Check function-privilege rule — the
+    // equality operator's function and any implicit cast function
+    // are EXECUTE-checked for the role that runs the validation
+    // (the referenced table's owner when the bulk check punts).
+    if let Some(parent) = eng
+        .db
+        .find_table(&fk.ref_table, ctx.snap, &ctx.all_xids, ctx.session)
+    {
+        ri_validate_function_privs(eng, ctx.snap, ctx.own, ctx.session, ctx.role, t, fk, parent)?;
+    }
     let mut one = TableMeta::of(t);
     // Single-FK check: judge only this constraint. Invariant across
     // every row, so built once rather than per row.

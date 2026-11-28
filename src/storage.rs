@@ -121,6 +121,15 @@ pub enum ColType {
     // hold a `String`; the definition is resolved from the type catalog
     // at execution time. Carries PG's `record` OID family semantics.
     Composite,
+    // v2.50: named enum type marker (`CREATE TYPE name AS ENUM (...)`).
+    // Like `Composite`, the type name travels in a parallel vec
+    // (`TableDef::enum_types` / `Table::enum_types`) because `ColType`
+    // is `Copy`; the ordered label list lives in the type catalog
+    // (`ShellType::enum_labels`). Values are carried as `Value::Text`
+    // holding the label; ordering is by label position (enumsortorder),
+    // never lexical — the typed paths (comparisons, ORDER BY, min/max)
+    // resolve the name and compare positions.
+    Enum,
     // v0.73: PG's `json` type (OID 114) — the return type of
     // `row_to_json`. Values are carried as `Value::Text` holding the
     // JSON document text.
@@ -490,6 +499,10 @@ impl ArrayElem {
             ColType::TsQuery => ArrayElem::TsQuery,
             // v0.81: named composites are not arrayable yet.
             ColType::Composite => ArrayElem::Record,
+            // v2.50: enum arrays ride as text elements (labels are
+            // text); the enum type name travels in the parallel
+            // enum_types vec, not the element kind.
+            ColType::Enum => ArrayElem::Text,
             ColType::PgLsn => ArrayElem::PgLsn,
             ColType::Xid => ArrayElem::Xid,
             ColType::Tid => ArrayElem::Tid, // v1.40
@@ -729,6 +742,9 @@ impl ColType {
             ColType::Record => 2249,       // RECORD (v0.73)
             // v0.81: named composite; PG uses the rowtype OID, we use record's.
             ColType::Composite => 2249,
+            // v2.50: named enum; PG uses the type's own OID (the named
+            // channel resolves it), we use record's as the fallback.
+            ColType::Enum => 2249,
             ColType::Json => 114,      // JSON (v0.73)
             ColType::Jsonb => 3802,    // JSONB (v1.83)
             ColType::Xml => 142,       // XML (v2.42)
@@ -809,6 +825,8 @@ impl ColType {
             ColType::Record => "record", // v0.73
             // v0.81: resolved to the actual name at execution time.
             ColType::Composite => "record",
+            // v2.50: resolved to the actual name at execution time.
+            ColType::Enum => "record",
             ColType::Json => "json",         // v0.73
             ColType::Jsonb => "jsonb",       // v1.83
             ColType::Xml => "xml",           // v2.42
@@ -884,6 +902,8 @@ impl ColType {
             ColType::Record => "record", // v0.73
             // v0.81: resolved to the actual name at execution time.
             ColType::Composite => "record",
+            // v2.50: resolved to the actual name at execution time.
+            ColType::Enum => "record",
             ColType::Json => "json",         // v0.73
             ColType::Jsonb => "jsonb",       // v1.83
             ColType::Xml => "xml",           // v2.42
@@ -4676,6 +4696,11 @@ pub struct OpClassDef {
     pub eq_operator: Option<String>,
     pub eq_leftarg: Option<String>,
     pub eq_rightarg: Option<String>,
+    /// v2.50: the btree OPERATOR 3 (equality) operator name, as
+    /// written (None for hash classes and for btree classes that
+    /// spelled no strategy-3 item). RI validation resolves it to
+    /// the equality operator's function for its EXECUTE check.
+    pub btree_eq_operator: Option<String>,
     /// FUNCTION 2: the extended hash function (name as written)
     /// and its declared argument types, e.g.
     /// `part_hashint4_noop(int4, int8)`.
@@ -5749,6 +5774,10 @@ pub struct Table {
     /// (`Some(d)` iff the column was declared with domain type `d`,
     /// possibly as `d[]`).
     pub domain_types: Vec<Option<String>>,
+    /// v2.50: enum type name per column, parallel to `columns`
+    /// (`Some(t)` iff the column's `ColType` is `Enum` or
+    /// `Array` of enums declared as `t` / `t[]`).
+    pub enum_types: Vec<Option<String>>,
     /// v1.93: declared bit typmod per column, parallel to `columns`
     /// (`Some((n, varying))` for `bit(n)` / `bit varying(n)`; bare
     /// `bit` is `(1, false)`). Enforced on row writes (varbit.c).
@@ -5913,6 +5942,8 @@ impl Table {
             composite_types: vec![None; n],
             // v0.85: no domain-typed columns by default.
             domain_types: vec![None; n],
+            // v2.50: no enum-typed columns by default.
+            enum_types: vec![None; n],
             // v1.93: no declared bit typmods by default.
             bit_typmods: vec![None; n],
             domain_elem: vec![false; n],
@@ -6011,6 +6042,10 @@ impl Table {
         t.inherits = def.inherits.clone();
         // v0.81: named composite types per column.
         t.composite_types = def.composite_types.clone();
+        // v2.50: enum type use per column (defensive resize: defs built
+        // by older paths may be short).
+        t.enum_types = def.enum_types.clone();
+        t.enum_types.resize(t.columns.len(), None);
         // v0.85: domain type use per column.
         t.domain_types = def.domain_types.clone();
         t.domain_elem = def.domain_elem.clone();
@@ -6230,6 +6265,15 @@ pub struct ShellType {
     /// — a range type over `RangeElem`, or its auto-created multirange
     /// companion when `is_multi` is true.
     pub range: Option<(RangeElem, bool)>,
+    /// v2.50: `CREATE TYPE ... AS ENUM` definition: ordered
+    /// `(label, enumsortorder)` pairs, kept sorted by sortorder (PG19
+    /// pg_enum rows; sortorders are float4 values assigned 1,2,3,...
+    /// at CREATE and midpoint-split by ALTER TYPE ADD VALUE, with a
+    /// renumber to 1..n when a midpoint is not representable). None
+    /// for non-enum types; a type is never more than one of
+    /// composite/domain/range/enum. WAL-logged (v40) and checkpointed
+    /// (v38) like the composite definition.
+    pub enum_labels: Option<Vec<(String, f32)>>,
 }
 
 /// v0.86: a user-defined function definition. `arg_types` / `ret_type`
@@ -6330,9 +6374,14 @@ impl FuncDef {
 /// canonical type name in `Database::casts`. Only the binary method
 /// (`WITHOUT FUNCTION`) is supported; the context records whether the
 /// cast may be applied implicitly, on assignment, or explicitly only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CastDef {
     pub context: crate::sql::CastContext,
+    /// v2.50: the WITH FUNCTION cast function name, as written at
+    /// CREATE CAST (None for WITHOUT FUNCTION / WITH INOUT). RI
+    /// validation checks EXECUTE on it as the referenced table's
+    /// owner (PG19 ri_triggers.c fast path).
+    pub function: Option<String>,
 }
 
 /// v0.86: a user-defined operator definition: `name` (e.g. `=`, `?=`)
@@ -6452,6 +6501,21 @@ pub struct Database {
     /// single) definitions for its arities. Transactional, WAL-logged
     /// and checkpointed like functions.
     pub operators: HashMap<String, Vec<OperDef>, FxBuildHasher>,
+    /// v2.50: transactional enum-value safety (PG19's
+    /// uncommitted_enum_values / uncommitted_enum_types in
+    /// typcache.c): labels added by ALTER TYPE ADD VALUE in a
+    /// transaction are unsafe to *use* (cast, enum_first/last/range)
+    /// until that transaction commits — 55P03. Entries are
+    /// `(xid, type_name, label)`; only entries whose xid equals the
+    /// statement's own transaction id can fire, and a statement runs
+    /// under a fresh xid per transaction (autocommit included), so
+    /// stale entries from committed/aborted transactions are inert
+    /// and pruned lazily. `enum_created` maps a type created in the
+    /// current transaction to its creating xid: values added to such
+    /// a type are safe immediately (the pg_dump binary-upgrade rule).
+    /// Runtime-only (PG keeps the same state in backend-local memory).
+    pub enum_unsafe: Vec<(u64, String, String)>,
+    pub enum_created: HashMap<String, u64, FxBuildHasher>,
     /// v2.23: user-defined operator classes (CREATE OPERATOR
     /// CLASS). A Vec (not a map) because the identity is
     /// (name, method) and names may be schema-qualified.
@@ -6970,6 +7034,8 @@ impl Database {
             temp_schema_sessions: std::collections::HashSet::new(),
             // v0.22: bounded shell-type registry.
             types: HashMap::default(),
+            enum_unsafe: Vec::new(),
+            enum_created: HashMap::default(),
             // v0.86: user-defined functions and operators.
             functions: HashMap::default(),
             operators: HashMap::default(),
@@ -10160,7 +10226,7 @@ pub fn undo_write_op(eng: &mut Engine, owns: &[u64], op: &WriteOp) {
             let key = (src.clone(), dst.clone());
             match prev {
                 Some(def) => {
-                    eng.db.casts.insert(key, *def);
+                    eng.db.casts.insert(key, def.clone());
                 }
                 None => {
                     eng.db.casts.remove(&key);

@@ -3372,6 +3372,8 @@ pub(crate) fn coltype_typ_string(ct: &ColType) -> String {
         ColType::TsQuery => "tsquery".into(),
         ColType::Array(e) => format!("{}[]", coltype_typ_string(&elem_coltype(e))),
         ColType::Composite | ColType::Record => "record".into(),
+        // v2.50: the bare marker has no name channel here.
+        ColType::Enum => "record".into(),
     }
 }
 
@@ -4289,6 +4291,18 @@ pub(crate) fn pg_input_validate_catalog(
                 })
                 .collect();
             return validate_composite(q, fn_name, input, &ft);
+        }
+        // v2.50: enum input validation (PG19 enum_in): the input
+        // must be one of the type's labels (soft 22P02 otherwise,
+        // with PG's exact message).
+        if let Some(labels) = &st.enum_labels {
+            if input.len() < 64 && labels.iter().any(|(l, _)| l == input) {
+                return Ok(());
+            }
+            return Err(PgInputFailure::Soft(PgInputError::soft(
+                "22P02",
+                format!("invalid input value for enum {}: \"{}\"", base, input),
+            )));
         }
     }
     // Table row types.

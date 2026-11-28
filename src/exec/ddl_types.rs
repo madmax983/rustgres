@@ -99,6 +99,7 @@ pub(crate) fn exec_create_type(
                 composite: Some(fields.to_vec()),
                 domain: None,
                 range: None,
+                enum_labels: None,
             },
         );
         ctx.writes.push(WriteOp::CreateType {
@@ -126,6 +127,7 @@ pub(crate) fn exec_create_type(
                     composite: None,
                     domain: None,
                     range: None,
+                    enum_labels: None,
                 },
             );
         }
@@ -156,6 +158,7 @@ pub(crate) fn exec_create_type(
                     composite: None,
                     domain: None,
                     range: None,
+                    enum_labels: None,
                 },
             );
         }
@@ -236,6 +239,7 @@ pub(crate) fn exec_create_range_type(
             composite: None,
             domain: None,
             range: Some((elem, false)),
+            enum_labels: None,
         },
     );
     ctx.writes.push(WriteOp::CreateType {
@@ -250,6 +254,7 @@ pub(crate) fn exec_create_range_type(
             composite: None,
             domain: None,
             range: Some((elem, true)),
+            enum_labels: None,
         },
     );
     ctx.writes.push(WriteOp::CreateType {
@@ -260,6 +265,448 @@ pub(crate) fn exec_create_range_type(
     record_type_owner(eng, ctx, &mname);
     Ok(ExecResult::Command {
         tag: "CREATE TYPE".to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// v2.50: enum types (PG19 src/backend/utils/adt/enum.c,
+// src/backend/catalog/pg_enum.c, commands/typecmds.c DefineEnum /
+// AlterTypeAddValue / RenameEnumLabel). Labels ride as Value::Text;
+// ordering is by (label, enumsortorder) position, never lexical.
+// ---------------------------------------------------------------------------
+
+/// The ordered `(label, enumsortorder)` list of the enum type `name`,
+/// or None when `name` is not an enum type.
+pub(crate) fn enum_type_labels(db: &Database, name: &str) -> Option<Vec<(String, f32)>> {
+    db.find_type(name).and_then(|st| st.enum_labels.clone())
+}
+
+/// Position of `label` in the enum's sort order (0-based), if present.
+pub(crate) fn enum_label_pos(labels: &[(String, f32)], label: &str) -> Option<usize> {
+    labels.iter().position(|(l, _)| l == label)
+}
+
+/// PG19 check_safe_enum_use (utils/cache/typcache.c): a value added by
+/// ALTER TYPE ADD VALUE in the *current* transaction may not be used
+/// until that transaction commits — 55P03 with HINT. `own` is the
+/// statement's transaction xid; entries recorded under any other xid
+/// belong to finished transactions and are inert.
+pub(crate) fn enum_check_safe(
+    db: &Database,
+    own: u64,
+    type_name: &str,
+    label: &str,
+) -> Result<(), ExecError> {
+    if db
+        .enum_unsafe
+        .iter()
+        .any(|(xid, t, l)| *xid == own && t == type_name && l == label)
+    {
+        return Err(ExecError {
+            code: "55P03",
+            message: format!(
+                "unsafe use of new value \"{}\" of enum type {}",
+                label, type_name
+            ),
+            detail: None,
+            hint: Some("New enum values must be committed before they can be used.".to_string()),
+        });
+    }
+    Ok(())
+}
+
+/// PG19 enum_in validation: the label must exist in the type (labels
+/// of 64+ bytes can never exist, so they fail the same way) — 22P02 —
+/// and must be safe to use in this transaction — 55P03.
+pub(crate) fn enum_validate_label(
+    db: &Database,
+    own: u64,
+    type_name: &str,
+    label: &str,
+) -> Result<(), ExecError> {
+    let labels = enum_type_labels(db, type_name)
+        .ok_or_else(|| exec_err("42704", format!("type \"{}\" does not exist", type_name)))?;
+    if label.len() >= 64 || enum_label_pos(&labels, label).is_none() {
+        return Err(exec_err(
+            "22P02",
+            format!("invalid input value for enum {}: \"{}\"", type_name, label),
+        ));
+    }
+    enum_check_safe(db, own, type_name, label)
+}
+
+/// `CREATE TYPE name AS ENUM ('a', 'b', ...)` (PG19 DefineEnum):
+/// sortorders are assigned 1, 2, 3, ... in declaration order.
+pub(crate) fn exec_create_enum_type(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    labels: &[String],
+) -> Result<ExecResult, ExecError> {
+    if eng.db.types.contains_key(name) {
+        return Err(exec_err(
+            "42710",
+            format!("type \"{}\" already exists", name),
+        ));
+    }
+    // PG19 DefineEnum: overlong label -> 42602 with DETAIL; duplicate
+    // label -> 42710.
+    let mut seen: Vec<&str> = Vec::with_capacity(labels.len());
+    for label in labels {
+        if label.len() > 63 {
+            return Err(exec_err_detail(
+                "42602",
+                format!("invalid enum label \"{}\"", label),
+                "Labels must be 63 bytes or less.",
+            ));
+        }
+        if seen.contains(&label.as_str()) {
+            return Err(exec_err(
+                "42710",
+                format!("enum label \"{}\" used more than once", label),
+            ));
+        }
+        seen.push(label.as_str());
+    }
+    let prev = eng.db.types.get(name).cloned();
+    let with_orders: Vec<(String, f32)> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.clone(), (i + 1) as f32))
+        .collect();
+    eng.db.types.insert(
+        name.to_string(),
+        ShellType {
+            like_base: None,
+            composite: None,
+            domain: None,
+            range: None,
+            enum_labels: Some(with_orders),
+        },
+    );
+    ctx.writes.push(WriteOp::CreateType {
+        name: name.to_string(),
+        prev,
+    });
+    // PG19: a type created in this transaction makes its values (and
+    // any values ADD VALUE'd onto it in the same transaction) safe.
+    eng.db.enum_created.insert(name.to_string(), ctx.own);
+    record_type_owner(eng, ctx, name);
+    Ok(ExecResult::Command {
+        tag: "CREATE TYPE".to_string(),
+    })
+}
+
+/// PG19 RenumberEnumType: reassign sortorders 1..n in current order.
+fn enum_renumber(labels: &mut [(String, f32)]) {
+    for (i, (_, ord)) in labels.iter_mut().enumerate() {
+        *ord = (i + 1) as f32;
+    }
+}
+
+/// `ALTER TYPE name ADD VALUE ...` (PG19 AlterTypeAddValue +
+/// catalog/pg_enum.c AddEnumLabel): the new sortorder is max+1 when
+/// appending, nbr-1 before the first element, nbr+1 after the last,
+/// else the float4 midpoint of the neighbors; when the midpoint is
+/// not distinct in float4 the whole type is renumbered 1..n and the
+/// insertion retried.
+fn enum_add_value(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    label: &str,
+    if_not_exists: bool,
+    position: &Option<(bool, String)>,
+) -> Result<(), ExecError> {
+    let st = eng
+        .db
+        .find_type(name)
+        .cloned()
+        .ok_or_else(|| exec_err("42704", format!("type \"{}\" does not exist", name)))?;
+    let mut labels = match st.enum_labels.clone() {
+        Some(l) => l,
+        None => {
+            return Err(exec_err(
+                "42809",
+                format!("\"{}\" is not an enum type", name),
+            ));
+        }
+    };
+    if label.len() > 63 {
+        return Err(exec_err_detail(
+            "42602",
+            format!("invalid enum label \"{}\"", label),
+            "Labels must be 63 bytes or less.",
+        ));
+    }
+    if enum_label_pos(&labels, label).is_some() {
+        if if_not_exists {
+            ctx.notices
+                .push(format!("enum label \"{}\" already exists, skipping", label));
+            return Ok(());
+        }
+        return Err(exec_err(
+            "42710",
+            format!("enum label \"{}\" already exists", label),
+        ));
+    }
+    // Resolve the insertion point (index + neighbor sortorders).
+    let (idx, new_order) = match position {
+        None => {
+            let ord = labels.last().map(|(_, o)| o + 1.0).unwrap_or(1.0);
+            (labels.len(), ord)
+        }
+        Some((before, neighbor)) => {
+            let npos = enum_label_pos(&labels, neighbor).ok_or_else(|| {
+                exec_err(
+                    "22023",
+                    format!("\"{}\" is not an existing enum label", neighbor),
+                )
+            })?;
+            if *before {
+                if npos == 0 {
+                    (0, labels[0].1 - 1.0)
+                } else {
+                    (npos, (labels[npos - 1].1 + labels[npos].1) / 2.0)
+                }
+            } else if npos + 1 == labels.len() {
+                (labels.len(), labels[npos].1 + 1.0)
+            } else {
+                (npos + 1, (labels[npos].1 + labels[npos + 1].1) / 2.0)
+            }
+        }
+    };
+    // Midpoint collision in float4: renumber 1..n and recompute the
+    // insertion point against the fresh sortorders (PG19 restarts
+    // AddEnumLabel after RenumberEnumType).
+    let mut idx = idx;
+    let mut new_order = new_order;
+    let collides = (idx > 0 && new_order <= labels[idx - 1].1)
+        || (idx < labels.len() && new_order >= labels[idx].1);
+    if position.is_some() && collides {
+        enum_renumber(&mut labels);
+        let (before, neighbor) = position.as_ref().expect("position checked");
+        let npos = enum_label_pos(&labels, neighbor).expect("neighbor checked");
+        if *before {
+            idx = npos;
+            new_order = if npos == 0 {
+                labels[0].1 - 1.0
+            } else {
+                (labels[npos - 1].1 + labels[npos].1) / 2.0
+            };
+        } else {
+            idx = npos + 1;
+            new_order = if idx == labels.len() {
+                labels[npos].1 + 1.0
+            } else {
+                (labels[npos].1 + labels[idx].1) / 2.0
+            };
+        }
+    }
+    labels.insert(idx, (label.to_string(), new_order));
+    let prev = eng.db.types.get(name).cloned();
+    eng.db.types.insert(
+        name.to_string(),
+        ShellType {
+            enum_labels: Some(labels),
+            ..st
+        },
+    );
+    ctx.writes.push(WriteOp::CreateType {
+        name: name.to_string(),
+        prev,
+    });
+    // PG19 AddEnumLabel: the new value is unsafe in this transaction,
+    // unless the type itself was created in this transaction.
+    let created_here = eng.db.enum_created.get(name) == Some(&ctx.own);
+    if !created_here {
+        eng.db
+            .enum_unsafe
+            .push((ctx.own, name.to_string(), label.to_string()));
+    }
+    Ok(())
+}
+
+/// `ALTER TYPE name RENAME VALUE 'old' TO 'new'` (PG19
+/// RenameEnumLabel): position is preserved; the renamed value is safe
+/// to use immediately (it is not entered in the uncommitted set, and
+/// any uncommitted entry for the old spelling is dropped).
+fn enum_rename_value(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ExecError> {
+    let st = eng
+        .db
+        .find_type(name)
+        .cloned()
+        .ok_or_else(|| exec_err("42704", format!("type \"{}\" does not exist", name)))?;
+    let mut labels = match st.enum_labels.clone() {
+        Some(l) => l,
+        None => {
+            return Err(exec_err(
+                "42809",
+                format!("\"{}\" is not an enum type", name),
+            ));
+        }
+    };
+    if new.len() > 63 {
+        return Err(exec_err_detail(
+            "42602",
+            format!("invalid enum label \"{}\"", new),
+            "Labels must be 63 bytes or less.",
+        ));
+    }
+    let pos = enum_label_pos(&labels, old).ok_or_else(|| {
+        exec_err(
+            "22023",
+            format!("\"{}\" is not an existing enum label", old),
+        )
+    })?;
+    if enum_label_pos(&labels, new).is_some() {
+        return Err(exec_err(
+            "42710",
+            format!("enum label \"{}\" already exists", new),
+        ));
+    }
+    labels[pos].0 = new.to_string();
+    let prev = eng.db.types.get(name).cloned();
+    eng.db.types.insert(
+        name.to_string(),
+        ShellType {
+            enum_labels: Some(labels),
+            ..st
+        },
+    );
+    ctx.writes.push(WriteOp::CreateType {
+        name: name.to_string(),
+        prev,
+    });
+    eng.db
+        .enum_unsafe
+        .retain(|(xid, t, l)| !(*xid == ctx.own && t == name && l == old));
+    Ok(())
+}
+
+/// v2.50: `ALTER TYPE name RENAME TO newname` — moves the registry
+/// entry and every stored reference to the type name (table column
+/// enum/composite/domain slots, domain bases, composite field names,
+/// owner/ACL records, enum safety state). Mirrors the reference
+/// rewriting ALTER TABLE RENAME does for relation names.
+pub(crate) fn exec_alter_type_rename_to(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    new_name: &str,
+) -> Result<ExecResult, ExecError> {
+    let st = match eng.db.find_type(name) {
+        Some(st) => st.clone(),
+        None => {
+            return Err(exec_err(
+                "42704",
+                format!("type \"{}\" does not exist", name),
+            ));
+        }
+    };
+    if eng.db.types.contains_key(new_name) || type_name_known(eng, new_name) {
+        return Err(exec_err(
+            "42710",
+            format!("type \"{}\" already exists", new_name),
+        ));
+    }
+    let prev = eng.db.types.get(name).cloned();
+    eng.db.types.remove(name);
+    eng.db.types.insert(new_name.to_string(), st);
+    ctx.writes.push(WriteOp::CreateType {
+        name: name.to_string(),
+        prev,
+    });
+    ctx.writes.push(WriteOp::CreateType {
+        name: new_name.to_string(),
+        prev: None,
+    });
+    // Stored references in table definitions.
+    let tables = all_tables_snapshot(eng, ctx);
+    for (tname, t) in &tables {
+        let mut nt = t.clone();
+        let mut changed = false;
+        for slot in nt
+            .enum_types
+            .iter_mut()
+            .chain(nt.composite_types.iter_mut())
+            .chain(nt.domain_types.iter_mut())
+        {
+            if slot.as_deref() == Some(name) {
+                *slot = Some(new_name.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            alter_swap(eng, ctx, tname, None, nt, None)?;
+        }
+    }
+    // References inside other type definitions.
+    let type_names: Vec<String> = eng.db.types.keys().cloned().collect();
+    for tn in type_names {
+        if tn == new_name {
+            continue;
+        }
+        let Some(st2) = eng.db.types.get(&tn).cloned() else {
+            continue;
+        };
+        let mut st2n = st2.clone();
+        let mut changed = false;
+        if let Some(dom) = &mut st2n.domain {
+            if dom.base_named.as_deref() == Some(name) {
+                dom.base_named = Some(new_name.to_string());
+                changed = true;
+            }
+            if dom.base_domain.as_deref() == Some(name) {
+                dom.base_domain = Some(new_name.to_string());
+                changed = true;
+            }
+        }
+        if let Some(fields) = &mut st2n.composite {
+            for f in fields.iter_mut() {
+                if f.2.as_deref() == Some(name) {
+                    f.2 = Some(new_name.to_string());
+                    changed = true;
+                }
+            }
+        }
+        if st2n.like_base.as_deref() == Some(name) {
+            st2n.like_base = Some(new_name.to_string());
+            changed = true;
+        }
+        if changed {
+            let prev2 = eng.db.types.get(&tn).cloned();
+            eng.db.types.insert(tn.clone(), st2n);
+            ctx.writes.push(WriteOp::CreateType {
+                name: tn.clone(),
+                prev: prev2,
+            });
+        }
+    }
+    // Owner / ACL records follow the type.
+    if let Some(o) = eng.db.type_owners.remove(name) {
+        eng.db.type_owners.insert(new_name.to_string(), o);
+    }
+    if let Some(a) = eng.db.type_acls.remove(name) {
+        eng.db.type_acls.insert(new_name.to_string(), a);
+    }
+    // Enum safety state follows the type.
+    if let Some(x) = eng.db.enum_created.remove(name) {
+        eng.db.enum_created.insert(new_name.to_string(), x);
+    }
+    for (_, t, _) in eng.db.enum_unsafe.iter_mut() {
+        if t == name {
+            *t = new_name.to_string();
+        }
+    }
+    Ok(ExecResult::Command {
+        tag: "ALTER TYPE".to_string(),
     })
 }
 
@@ -362,6 +809,7 @@ pub(crate) fn exec_drop_type(
             prev,
             Some(ShellType {
                 range: Some((_, false)),
+                enum_labels: None,
                 ..
             })
         );
@@ -376,6 +824,7 @@ pub(crate) fn exec_drop_type(
                     prev_m,
                     ShellType {
                         range: Some((_, true)),
+                        enum_labels: None,
                         ..
                     }
                 ) {
@@ -461,6 +910,7 @@ pub(crate) fn exec_create_cast(
     dst: &str,
     method: crate::sql::CastMethod,
     context: crate::sql::CastContext,
+    function: Option<&str>,
 ) -> Result<ExecResult, ExecError> {
     use crate::sql::CastMethod;
     // PG19: both types must exist (typenameTypeId -> 42704).
@@ -479,9 +929,10 @@ pub(crate) fn exec_create_cast(
     check_type_usage(eng, ctx, dst)?;
     if method != CastMethod::Binary {
         // v1.96: WITH FUNCTION / WITH INOUT casts are recorded in
-        // the cast catalog (the function association itself is not
-        // modeled: casts between domains evaluate through domain
-        // coercion in this engine). Duplicates are 42710.
+        // the cast catalog (casts between domains evaluate through
+        // domain coercion in this engine). v2.50: the WITH FUNCTION
+        // name is recorded on the CastDef for EXECUTE checks.
+        // Duplicates are 42710.
         let key = (src.to_string(), dst.to_string());
         if eng.db.casts.contains_key(&key) {
             return Err(exec_err(
@@ -492,10 +943,15 @@ pub(crate) fn exec_create_cast(
                 ),
             ));
         }
-        let prev = eng
-            .db
-            .casts
-            .insert(key.clone(), crate::storage::CastDef { context });
+        let prev = eng.db.casts.insert(
+            key.clone(),
+            crate::storage::CastDef {
+                context,
+                // v2.50: record the WITH FUNCTION association (PG's
+                // pg_cast.castfunc) for EXECUTE checks.
+                function: function.map(|s| s.to_string()),
+            },
+        );
         ctx.writes.push(WriteOp::CreateCast {
             src: key.0,
             dst: key.1,
@@ -583,10 +1039,13 @@ pub(crate) fn exec_create_cast(
             ),
         ));
     }
-    let prev = eng
-        .db
-        .casts
-        .insert(key.clone(), crate::storage::CastDef { context });
+    let prev = eng.db.casts.insert(
+        key.clone(),
+        crate::storage::CastDef {
+            context,
+            function: None, // WITHOUT FUNCTION (binary) casts have none.
+        },
+    );
     debug_assert!(prev.is_none());
     ctx.writes.push(WriteOp::CreateCast {
         src: key.0,
@@ -1214,6 +1673,43 @@ pub(crate) fn exec_alter_type(
             ));
         }
     };
+    // v2.50: `RENAME TO` applies to every type kind.
+    if let Some(AlterTypeAction::RenameTo { new_name }) = actions.first() {
+        return exec_alter_type_rename_to(eng, ctx, name, new_name);
+    }
+    // v2.50: enum actions on an enum type.
+    if orig.enum_labels.is_some() {
+        for action in actions {
+            match action {
+                AlterTypeAction::AddValue {
+                    label,
+                    if_not_exists,
+                    position,
+                } => enum_add_value(eng, ctx, name, label, *if_not_exists, position)?,
+                AlterTypeAction::RenameValue { old, new } => {
+                    enum_rename_value(eng, ctx, name, old, new)?
+                }
+                _ => {
+                    return Err(exec_err(
+                        "42809",
+                        format!("type \"{}\" is not a composite type", name),
+                    ));
+                }
+            }
+        }
+        return Ok(ExecResult::Command {
+            tag: "ALTER TYPE".to_string(),
+        });
+    }
+    // v2.50: enum actions on a non-enum type (PG19 checkEnumOwner).
+    if actions.iter().any(|a| {
+        matches!(
+            a,
+            AlterTypeAction::AddValue { .. } | AlterTypeAction::RenameValue { .. }
+        )
+    }) {
+        return Err(exec_err("42809", format!("{} is not an enum", name)));
+    }
     if orig.composite.is_none() {
         return Err(exec_err(
             "42809",
@@ -1490,6 +1986,7 @@ pub(crate) fn exec_alter_type(
                                 composite: prev.composite.clone(),
                                 domain: Some(dom),
                                 range: prev.range.clone(),
+                                enum_labels: None,
                             },
                         );
                         ctx.writes.push(WriteOp::CreateType {
@@ -1589,6 +2086,7 @@ pub(crate) fn exec_alter_type(
                                     composite: prev.composite.clone(),
                                     domain: Some(dom),
                                     range: prev.range.clone(),
+                                    enum_labels: prev.enum_labels.clone(),
                                 },
                             );
                             ctx.writes.push(WriteOp::CreateType {
@@ -1638,6 +2136,13 @@ pub(crate) fn exec_alter_type(
                     }
                 }
                 next.composite.as_mut().expect("composite")[pos].0 = new.clone();
+            }
+            // v2.50: enum actions and RENAME TO are handled by the
+            // early branches above and never reach the composite path.
+            AlterTypeAction::AddValue { .. }
+            | AlterTypeAction::RenameValue { .. }
+            | AlterTypeAction::RenameTo { .. } => {
+                return Err(exec_err("42809", format!("{} is not an enum", name)));
             }
         }
     }
@@ -1934,6 +2439,19 @@ pub(crate) fn exec_create_domain(
                     Some(bn.to_string()),
                 )
             }
+            Some(st) if st.enum_labels.is_some() => {
+                // v2.50: domain over an enum type. The base rides the
+                // Composite marker with base_named = the enum name
+                // (the channel composite bases use); cast and
+                // row-write paths route it to the enum machinery.
+                if *base != ColType::Composite {
+                    return Err(exec_err(
+                        "0A000",
+                        format!("domain base type mismatch for \"{}\"", name),
+                    ));
+                }
+                (ColType::Composite, Some(bn.to_string()), None)
+            }
             Some(st) if st.like_base.is_some() => {
                 // LIKE-completed alias: resolve to the builtin it names.
                 match crate::sql::coltype_by_name(st.like_base.as_deref().unwrap_or("")) {
@@ -2005,6 +2523,7 @@ pub(crate) fn exec_create_domain(
             like_base: None,
             composite: None,
             range: None,
+            enum_labels: None,
             domain: Some(crate::storage::DomainDef {
                 base: base_ty,
                 base_named: resolved_named,
@@ -2410,6 +2929,7 @@ pub(crate) fn exec_alter_domain(
             composite: old.composite,
             domain: Some(dom),
             range: old.range,
+            enum_labels: None,
         },
     );
     // Transactional: undo restores `prev`; the WAL encoder reads the

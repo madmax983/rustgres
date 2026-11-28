@@ -1005,6 +1005,7 @@ mod tests {
                 toast_relid: 0,
                 col_compression: vec![],
                 composite_types: vec![],
+                enum_types: vec![],
                 domain_types: vec![],
                 domain_elem: vec![],
                 inherits: vec![],

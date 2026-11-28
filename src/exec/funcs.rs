@@ -6188,9 +6188,21 @@ fn ctor_eval_arg(
     fmt: bool,
     enc: i64,
 ) -> Result<super::json::CtorArg, ExecError> {
-    let (cat, _) = ctor_cat_of_expr(q, scopes, e);
+    let (cat, named) = ctor_cat_of_expr(q, scopes, e);
+    // v2.50: PG19 JSONTYPE_CAST categorization — a key whose type
+    // reaches json/jsonb only through an implicit cast is still a
+    // json key (22023 in ctor_build_object_parts).
+    let cast_to_json = named
+        .as_deref()
+        .is_some_and(|n| super::json::named_type_implicit_json_cast(&q.eng.db, n));
     let v = eval(q, e)?;
-    Ok(super::json::CtorArg { v, cat, fmt, enc })
+    Ok(super::json::CtorArg {
+        v,
+        cat,
+        fmt,
+        enc,
+        cast_to_json,
+    })
 }
 
 fn ctor_lit_int(e: &Expr) -> i64 {
@@ -6644,6 +6656,157 @@ pub(crate) fn eval_satisfies_hash_partition(
     let row_hash =
         super::partition::partition_row_hash(q.eng, &mut ctx, &pinfo, &ptable.columns, &values)?;
     Ok(Value::Bool(row_hash % (modulus as u64) == remainder as u64))
+}
+
+/// v2.50: enum_first / enum_last / enum_range (PG19 enum.c). The
+/// enum type is taken from the first argument whose static type is
+/// an enum; endpoint/range results are checked for transactional
+/// safety exactly where PG calls check_safe_enum_use (the returned
+/// endpoint, and every value inside the returned range).
+pub(crate) fn eval_enum_support_func(
+    q: &mut Q,
+    scopes: &[Scope],
+    name: &str,
+    args: &[Expr],
+) -> Result<Value, ExecError> {
+    let tname = args
+        .iter()
+        .find_map(|a| enum_operand_type(q, scopes, a))
+        .ok_or_else(|| exec_err("42P18", "could not determine actual enum type".to_string()))?;
+    let labels = enum_type_labels(&q.eng.db, &tname).unwrap_or_default();
+    // Arguments still evaluate (a bad cast inside one errors, as in
+    // PG); enum_first/enum_last then ignore the value.
+    let mut vals: Vec<Value> = Vec::with_capacity(args.len());
+    for a in args {
+        vals.push(eval_expr(q, scopes, a)?);
+    }
+    match name {
+        "enum_first" => {
+            let Some((first, _)) = labels.first() else {
+                return Ok(Value::Null);
+            };
+            enum_check_safe(&q.eng.db, q.own, &tname, first)?;
+            Ok(Value::text(first.clone()))
+        }
+        "enum_last" => {
+            let Some((last, _)) = labels.last() else {
+                return Ok(Value::Null);
+            };
+            enum_check_safe(&q.eng.db, q.own, &tname, last)?;
+            Ok(Value::text(last.clone()))
+        }
+        _ => {
+            // enum_range: 1 arg = all values; 2 args = the inclusive
+            // slice between the two endpoint values (NULL = open).
+            let (lo, hi) = if vals.len() >= 2 {
+                (vals[0].clone(), vals[1].clone())
+            } else {
+                (Value::Null, Value::Null)
+            };
+            let lo_pos = match &lo {
+                Value::Text(s) | Value::BpChar(s) => enum_label_pos(&labels, s),
+                _ => None,
+            };
+            let hi_pos = match &hi {
+                Value::Text(s) | Value::BpChar(s) => enum_label_pos(&labels, s),
+                _ => None,
+            };
+            let mut elems: Vec<Value> = Vec::new();
+            for (i, (label, _)) in labels.iter().enumerate() {
+                if lo_pos.is_some_and(|p| i < p) || hi_pos.is_some_and(|p| i > p) {
+                    continue;
+                }
+                enum_check_safe(&q.eng.db, q.own, &tname, label)?;
+                elems.push(Value::text(label.clone()));
+            }
+            let n = elems.len();
+            Ok(Value::Array(Box::new(crate::storage::ArrayVal {
+                elem: crate::storage::ArrayElem::Text,
+                dims: vec![n as i32],
+                lower: vec![1],
+                elems,
+            })))
+        }
+    }
+}
+
+/// v2.50: overload resolution for calls where an overload declares
+/// an enum type name or `anyenum`: PG prefers an exact type match,
+/// then the polymorphic anyenum match. Value-based resolution can't
+/// see this (enum values are text), so decide from the argument
+/// expressions' static types. Returns None when no overload involves
+/// an enum/anyenum parameter or no candidate fully matches — the
+/// caller then falls back to value-based resolution.
+pub(crate) fn resolve_enum_aware_overload(
+    q: &Q,
+    name: &str,
+    args: &[Expr],
+    scopes: &[Scope],
+) -> Option<crate::storage::FuncDef> {
+    let overloads = q.eng.db.functions.get(name)?;
+    let base_name = |t: &str| -> String {
+        t.rsplit('.')
+            .next()
+            .unwrap_or(t)
+            .trim()
+            .trim_end_matches("[]")
+            .to_lowercase()
+    };
+    let involves_enum = overloads.iter().any(|f| {
+        f.arg_types.iter().any(|t| {
+            let b = base_name(t);
+            b == "anyenum"
+                || q.eng
+                    .db
+                    .find_type(&b)
+                    .is_some_and(|st| st.enum_labels.is_some())
+        })
+    });
+    if !involves_enum {
+        return None;
+    }
+    // Static type name per argument (enum types via the operand
+    // helper; other named casts by their written name).
+    let statics: Vec<Option<String>> = args
+        .iter()
+        .map(|a| {
+            enum_operand_type(q, scopes, a).or_else(|| match a {
+                Expr::CastNamed { name, .. } => Some(base_name(name)),
+                _ => None,
+            })
+        })
+        .collect();
+    let mut best: Option<(i32, crate::storage::FuncDef)> = None;
+    for f in overloads {
+        if f.arg_types.len() != args.len() {
+            continue;
+        }
+        let mut score = 0i32;
+        let mut ok = true;
+        for (i, t) in f.arg_types.iter().enumerate() {
+            let declared = base_name(t);
+            match &statics[i] {
+                Some(s) if declared == *s => score += 2,
+                Some(s)
+                    if declared == "anyenum"
+                        && q.eng
+                            .db
+                            .find_type(s)
+                            .is_some_and(|st| st.enum_labels.is_some()) =>
+                {
+                    score += 1
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, f.clone()));
+        }
+    }
+    best.map(|(_, f)| f)
 }
 
 pub(crate) fn eval_func(
@@ -7688,6 +7851,12 @@ pub(crate) fn eval_func(
             return super::tsearch::to_tsvector_json(cfg.as_ref(), &dv);
         }
     }
+    // v2.50: enum_first / enum_last / enum_range — the enum type
+    // comes from the argument's static type (the value alone is
+    // just a label), so they route here with the raw expressions.
+    if matches!(name, "enum_first" | "enum_last" | "enum_range") {
+        return eval_enum_support_func(q, scopes, name, args);
+    }
     // v1.84: json(b)_populate_record / jsonb_populate_record_valid —
     // the target row type comes from the base argument's static
     // shape, so they route here with the raw expressions.
@@ -7736,7 +7905,13 @@ pub(crate) fn eval_func(
                 raw_vals.push(eval_expr(q, scopes, a)?);
             }
         }
-        if let Some(fdef) = resolve_function_overload(q.eng, name, &raw_vals) {
+        // v2.50: when any overload declares an enum type or
+        // anyenum, static argument types decide (a concrete enum
+        // parameter beats anyenum, which value-based resolution
+        // cannot see — enum values ride as text).
+        let fdef = resolve_enum_aware_overload(q, name, args, scopes)
+            .or_else(|| resolve_function_overload(q.eng, name, &raw_vals));
+        if let Some(fdef) = fdef {
             // v2.40: pg_statistic.stavaluesN is declared `anyarray`
             // in PG19's catalog, so passing it to an anyarray
             // parameter cannot determine an element type (PG19:
@@ -8248,6 +8423,8 @@ pub(crate) fn pg_typlen_align(ty: &ColType) -> (i32, usize) {
         // Pseudo/composite types never persist in table columns; map
         // them to varlena so the layout code stays total.
         ColType::Record | ColType::Composite => (-1, 8), // record: -1/'d'
+        // v2.50: enum types are 4-byte OIDs in PG (typlen 4, align 'i').
+        ColType::Enum => (4, 4),
     }
 }
 
@@ -17867,6 +18044,15 @@ pub(crate) fn func_result_type(
         .strip_prefix("pg_catalog.")
         .or_else(|| name.strip_prefix("public."))
         .unwrap_or(name);
+    // v2.50: enum support functions — enum_first/enum_last return
+    // the argument's enum type; enum_range returns its array type
+    // (labels ride as text elements).
+    if matches!(name, "enum_first" | "enum_last" | "enum_range") {
+        if name == "enum_range" {
+            return Ok(ColType::Array(crate::storage::ArrayElem::Text));
+        }
+        return Ok(ColType::Enum);
+    }
     // v1.96: user-defined aggregates — result type is the final
     // function's return type, else the state type.
     {
