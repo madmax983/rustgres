@@ -4372,12 +4372,14 @@ pub(crate) fn common_supertype(
 /// type (PG coerces unknown literals to the resolved type); if every
 /// arm is unknown the result is text.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn case_result_type(
     eng: &Engine,
     snap: &Snapshot,
     own: u64,
     session: u64,
     schemas: &[&[QCol]],
+    outer: &[&[QCol]],
     ctes: &[CteDef],
     whens: &[(Box<Expr>, Box<Expr>)],
     else_: &Option<Box<Expr>>,
@@ -4400,7 +4402,11 @@ pub(crate) fn case_result_type(
         if unknown(e) {
             continue;
         }
-        let t = expr_type(eng, snap, own, session, schemas, &[], ctes, e)?;
+        // v2.51: result arms may reference correlated (outer) columns
+        // — pass the outer schemas through (was hardcoded `&[]`,
+        // which made `(SELECT CASE WHEN ... THEN outer_col END)`
+        // fail 42703 at describe time).
+        let t = expr_type(eng, snap, own, session, schemas, outer, ctes, e)?;
         acc = Some(match acc {
             Some(a) => common_supertype("CASE", &a, &t)?,
             None => t,

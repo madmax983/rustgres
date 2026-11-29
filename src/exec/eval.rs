@@ -6818,7 +6818,11 @@ pub(crate) fn case_eval_type(
     whens: &[(Box<Expr>, Box<Expr>)],
     else_: &Option<Box<Expr>>,
 ) -> Result<Option<ColType>, ExecError> {
-    match case_result_type(eng, snap, own, session, schemas, &[], whens, else_) {
+    // v2.51: the eval-time schema list is the flattened scope chain
+    // (outermost first); pass it as both the level schemas and the
+    // outer schemas so correlated result arms resolve (matching the
+    // flattened resolution the rest of eval_expr performs).
+    match case_result_type(eng, snap, own, session, schemas, schemas, &[], whens, else_) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.code == "42P01" => Ok(None),
         Err(e) => Err(e),

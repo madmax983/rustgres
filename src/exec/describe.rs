@@ -1976,7 +1976,7 @@ pub(crate) fn expr_type(
                     });
                 }
             }
-            case_result_type(eng, snap, own, session, schemas, ctes, whens, else_)
+            case_result_type(eng, snap, own, session, schemas, outer, ctes, whens, else_)
         }
         // v1.93: bit || bit is bit concatenation (varbit.c bitcat);
         // every other || keeps the text rule.
@@ -2388,6 +2388,18 @@ pub(crate) fn arith_operand_type(
         Expr::Subscript { .. } | Expr::Slice { .. } => Ok(Some(expr_type(
             eng, snap, own, session, schemas, outer, ctes, e,
         )?)),
+        // v2.51: same catch-all trap for EXTRACT (numeric result),
+        // window calls (their result type comes from
+        // window_result_type), and the transparent Collate /
+        // NamedArg wrappers — `2008 - extract(YEAR FROM d)` and
+        // `count(*) OVER (...) + sum(x) OVER (...)` in a derived
+        // table both failed describe with "boolean - integer".
+        Expr::Extract { .. }
+        | Expr::Window { .. }
+        | Expr::Collate { .. }
+        | Expr::NamedArg { .. } => Ok(Some(expr_type(
+            eng, snap, own, session, schemas, outer, ctes, e,
+        )?)),
         Expr::Cast { to, .. } => Ok(Some(*to)),
         Expr::Func { .. } => Ok(Some(expr_type(
             eng, snap, own, session, schemas, outer, ctes, e,
@@ -2736,10 +2748,12 @@ pub(crate) fn agg_result_type(
         AggFunc::Count => Ok(ColType::BigInt),
         AggFunc::Avg => {
             if let Some(a) = arg {
-                numeric_agg_arg(
-                    "avg",
-                    &expr_type(eng, snap, own, session, schemas, outer, ctes, a)?,
-                )?;
+                let t = expr_type(eng, snap, own, session, schemas, outer, ctes, a)?;
+                // v2.51: avg(interval) -> interval (PG19 interval_avg).
+                if t == ColType::Interval {
+                    return Ok(ColType::Interval);
+                }
+                numeric_agg_arg("avg", &t)?;
             }
             Ok(ColType::Float)
         }
@@ -2748,6 +2762,10 @@ pub(crate) fn agg_result_type(
             None => Ok(ColType::Int),
             Some(a) => {
                 let t = expr_type(eng, snap, own, session, schemas, outer, ctes, a)?;
+                // v2.51: sum(interval) -> interval (PG19 interval_sum).
+                if t == ColType::Interval {
+                    return Ok(ColType::Interval);
+                }
                 numeric_agg_arg("sum", &t)?;
                 // v0.76: PG19 widening — sum(smallint/int) -> bigint,
                 // sum(bigint) -> numeric.

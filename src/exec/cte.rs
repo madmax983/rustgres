@@ -441,7 +441,7 @@ pub(crate) fn run_select_inner(
         order_hint.as_ref(),
         early_limit,
     )?;
-    let rows = apply_where(q, outer, &schema, rows, where_clause)?;
+    let mut rows = apply_where(q, outer, &schema, rows, where_clause)?;
     // v0.52: `SELECT DISTINCT ON` — PG19 parse analysis
     // (`transformDistinctOnClause`): check the ORDER BY prefix rule
     // (42803) and rewrite ORDER BY to the effective sort order (matching
@@ -476,12 +476,42 @@ pub(crate) fn run_select_inner(
         &owned_stmt
     };
     let agg = is_agg_query(stmt) || contains_user_agg(&q.eng.db, stmt);
+    // v2.51: when window values are precomputed, PG19's executor
+    // emits rows in the window clause's sort order; that order is
+    // observable when LIMIT/OFFSET applies with no outer ORDER BY.
+    // `win_row_perm` maps each emitted position back to the input
+    // row index the window values were computed for.
+    let mut win_row_perm: Option<Vec<usize>> = None;
+    // v2.51: the window-emission permutation, also used to stage
+    // rows for a following ORDER BY (PG19 sorts the WindowAgg's
+    // output stream, not the scan order).
+    let mut win_emission: Option<Vec<usize>> = None;
     // v0.10: precompute window values for the non-aggregated case
     // (the aggregated case is handled inside exec_agg, where groups
     // are available).
     if !windows.is_empty() && !agg {
         let inputs = gather_window_inputs_plain(q, outer, &schema, &rows, &windows)?;
-        install_windows(q, &windows, &inputs)?;
+        let lazy_ctx = LazyWindowCtx {
+            outer,
+            schema: &schema,
+            rows: &rows,
+        };
+        install_windows(q, &windows, &inputs, Some(&lazy_ctx))?;
+        if !stmt.order_by.is_empty() {
+            win_emission = window_emission_perm(&windows, &inputs, rows.len());
+        }
+        if stmt.order_by.is_empty()
+            && !stmt.distinct
+            && stmt.distinct_on.is_empty()
+            && (stmt.limit.is_some() || stmt.offset.is_some())
+        {
+            if let Some(perm) = window_emission_perm(&windows, &inputs, rows.len()) {
+                let mut taken: Vec<Option<QRow>> =
+                    std::mem::take(&mut rows).into_iter().map(Some).collect();
+                rows = perm.iter().map(|&i| taken[i].take().unwrap()).collect();
+                win_row_perm = Some(perm);
+            }
+        }
     }
     // Non-aggregated queries with ORDER BY keep the full row around: an
     // ORDER BY term may reference a non-projected column (v0.1 behavior).
@@ -521,8 +551,11 @@ pub(crate) fn run_select_inner(
             let full = keep_full.then(|| r.cells.clone());
             // v0.10: point the window context at this input row before
             // projecting (windows were precomputed above).
+            // v2.51: under the emission permutation, the position in
+            // the emitted stream differs from the input row index.
+            let orig_ri = win_row_perm.as_deref().map_or(ri, |p| p[ri]);
             if let Some(wctx) = q.wctx.as_mut() {
-                wctx.row = ri;
+                wctx.row = orig_ri;
             }
             if expand_srf && !has_distinct_on {
                 for (cells, prov, srf) in
@@ -551,7 +584,11 @@ pub(crate) fn run_select_inner(
                 sort_keys: None,
                 // v0.10: ORDER BY terms with windows need the input
                 // row index.
-                win_idx: if windows.is_empty() { None } else { Some(ri) },
+                win_idx: if windows.is_empty() {
+                    None
+                } else {
+                    Some(orig_ri)
+                },
                 srf: Vec::new(),
             });
         }
@@ -566,6 +603,17 @@ pub(crate) fn run_select_inner(
             }
             seen.insert(k)
         });
+    }
+    // v2.51: stage window-query rows in WindowAgg emission order
+    // before the outer sort (PG19's Sort node consumes the
+    // WindowAgg's output stream; with the PG qsort in apply_order
+    // the tie permutation then matches PG19's).
+    if let Some(perm) = &win_emission {
+        if perm.len() == orows.len() {
+            let mut taken: Vec<Option<OutRow>> =
+                std::mem::take(&mut orows).into_iter().map(Some).collect();
+            orows = perm.iter().map(|&i| taken[i].take().unwrap()).collect();
+        }
     }
     if has_distinct_on {
         // v0.52: `SELECT DISTINCT ON`. PG19 always sorts by the effective

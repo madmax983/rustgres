@@ -836,7 +836,7 @@ pub(crate) fn exec_agg_one(
         let inputs = gather_window_inputs_grouped(
             q, outer, schema, rows_eff, &groups, &surviving, group_keys, windows,
         )?;
-        install_windows(q, windows, &inputs)?;
+        install_windows(q, windows, &inputs, None)?;
     }
     // ORDER BY resolution needs the output schema + select-item positions;
     // the per-group fallback evaluates group-level expressions (aggregates
@@ -2570,9 +2570,64 @@ pub(crate) fn eval_grouped_bool(
 /// The aggregate functions over one group's rows.
 /// v0.10: `sum()` over non-null values (shared by grouped aggregates
 /// and windowed aggregates).
+/// v2.51: PG19's IntervalAggState accumulation shared by sum() and
+/// avg() over intervals: infinite inputs are counted by sign and do
+/// not enter the finite sum; mixed-sign infinities are 22008 at the
+/// final. Returns (finite sum, finite count, +inf count, -inf count).
+pub(crate) fn interval_accum(
+    vals: &[Value],
+) -> Result<(crate::datetime::Interval, i64, i64, i64), ExecError> {
+    let mut sum = crate::datetime::Interval::zero();
+    let mut n: i64 = 0;
+    let mut pinf: i64 = 0;
+    let mut ninf: i64 = 0;
+    for v in vals {
+        let Value::Interval(iv) = v else {
+            return Err(exec_err(
+                "42883",
+                format!("function sum({}) does not exist", v.type_name()),
+            ));
+        };
+        if iv.is_infinity() {
+            pinf += 1;
+        } else if iv.is_neg_infinity() {
+            ninf += 1;
+        } else {
+            sum = crate::datetime::interval_add(&sum, iv).map_err(|e| exec_err("22008", e))?;
+            n += 1;
+        }
+    }
+    Ok((sum, n, pinf, ninf))
+}
+
+/// v2.51: the IntervalAggState final rule for sum/avg: mixed-sign
+/// infinities error; a single sign of infinity wins outright.
+pub(crate) fn interval_accum_infinity(pinf: i64, ninf: i64) -> Result<Option<Value>, ExecError> {
+    if pinf > 0 && ninf > 0 {
+        return Err(exec_err("22008", "interval out of range"));
+    }
+    if pinf > 0 {
+        return Ok(Some(Value::Interval(crate::datetime::Interval::infinity())));
+    }
+    if ninf > 0 {
+        return Ok(Some(Value::Interval(
+            crate::datetime::Interval::neg_infinity(),
+        )));
+    }
+    Ok(None)
+}
+
 pub(crate) fn sum_vals(vals: &[Value]) -> Result<Value, ExecError> {
     if vals.is_empty() {
         return Ok(Value::Null);
+    }
+    // v2.51: sum(interval) — PG19 interval_sum over IntervalAggState.
+    if matches!(vals[0], Value::Interval(_)) {
+        let (sum, _n, pinf, ninf) = interval_accum(vals)?;
+        if let Some(v) = interval_accum_infinity(pinf, ninf)? {
+            return Ok(v);
+        }
+        return Ok(Value::Interval(sum));
     }
     // v0.76: PG19 widening — sum(smallint/int) -> bigint,
     // sum(bigint) -> numeric. (v0.6's "widest input kind" rule is retired.)
@@ -2636,6 +2691,18 @@ pub(crate) fn sum_vals(vals: &[Value]) -> Result<Value, ExecError> {
 pub(crate) fn avg_vals(vals: &[Value]) -> Result<Value, ExecError> {
     if vals.is_empty() {
         return Ok(Value::Null);
+    }
+    // v2.51: avg(interval) — PG19 interval_avg: the finite sum
+    // divided (interval_div) by the finite count; infinities follow
+    // the IntervalAggState final rule in interval_accum_infinity.
+    if matches!(vals[0], Value::Interval(_)) {
+        let (sum, n, pinf, ninf) = interval_accum(vals)?;
+        if let Some(v) = interval_accum_infinity(pinf, ninf)? {
+            return Ok(v);
+        }
+        let avg =
+            crate::datetime::interval_div(&sum, n as f64).map_err(|e| exec_err("22008", e))?;
+        return Ok(Value::Interval(avg));
     }
     // v0.6 rule kept: avg always returns double precision.
     let mut sum = 0.0;

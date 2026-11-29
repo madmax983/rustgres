@@ -649,6 +649,63 @@ pub(crate) fn collect_windows(stmt: &SelectStmt) -> Vec<ExecWindow> {
             }
             Expr::Extract { from, .. } => walk(from, visit),
             Expr::InSub { expr, .. } => walk(expr, visit),
+            // v2.51: CASE arms (operand, WHEN conditions, results,
+            // ELSE) can all carry window calls — PG19 allows
+            // `CASE WHEN avg(x) OVER (...) < y THEN ... END`; the
+            // walk previously stopped at CASE, so such windows were
+            // never collected and failed "window without context".
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                if let Some(o) = operand {
+                    walk(o, visit);
+                }
+                for (w, r) in whens {
+                    walk(w, visit);
+                    walk(r, visit);
+                }
+                if let Some(e) = else_ {
+                    walk(e, visit);
+                }
+            }
+            Expr::CastNamed { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::NamedArg { expr, .. }
+            | Expr::FieldAccess { expr, .. } => walk(expr, visit),
+            Expr::AtTimeZone { expr, zone } => {
+                walk(expr, visit);
+                if let Some(z) = zone {
+                    walk(z, visit);
+                }
+            }
+            Expr::Subscript { array, indices } => {
+                walk(array, visit);
+                for i in indices {
+                    walk(i, visit);
+                }
+            }
+            Expr::Slice { array, bounds } => {
+                walk(array, visit);
+                for (l, u) in bounds {
+                    if let Some(x) = l {
+                        walk(x, visit);
+                    }
+                    if let Some(x) = u {
+                        walk(x, visit);
+                    }
+                }
+            }
+            Expr::Row(elems) | Expr::ArrayCtor { elems, .. } => {
+                for e in elems {
+                    walk(e, visit);
+                }
+            }
+            Expr::JsonOp { left, right, .. } | Expr::UserOp { left, right, .. } => {
+                walk(left, visit);
+                walk(right, visit);
+            }
             _ => {}
         }
     }
@@ -752,6 +809,61 @@ pub(crate) fn assign_window_ids(stmt: &mut SelectStmt, windows: &[ExecWindow]) {
             }
             Expr::Extract { from, .. } => stamp(from, windows),
             Expr::InSub { expr, .. } => stamp(expr, windows),
+            // v2.51: mirror collect_windows' walk (CASE and the
+            // transparent/container wrappers) so every collected
+            // window also gets its id stamped.
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                if let Some(o) = operand {
+                    stamp(o, windows);
+                }
+                for (w, r) in whens {
+                    stamp(w, windows);
+                    stamp(r, windows);
+                }
+                if let Some(e) = else_ {
+                    stamp(e, windows);
+                }
+            }
+            Expr::CastNamed { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::NamedArg { expr, .. }
+            | Expr::FieldAccess { expr, .. } => stamp(expr, windows),
+            Expr::AtTimeZone { expr, zone } => {
+                stamp(expr, windows);
+                if let Some(z) = zone {
+                    stamp(z, windows);
+                }
+            }
+            Expr::Subscript { array, indices } => {
+                stamp(array, windows);
+                for i in indices {
+                    stamp(i, windows);
+                }
+            }
+            Expr::Slice { array, bounds } => {
+                stamp(array, windows);
+                for (l, u) in bounds {
+                    if let Some(x) = l {
+                        stamp(x, windows);
+                    }
+                    if let Some(x) = u {
+                        stamp(x, windows);
+                    }
+                }
+            }
+            Expr::Row(elems) | Expr::ArrayCtor { elems, .. } => {
+                for e in elems {
+                    stamp(e, windows);
+                }
+            }
+            Expr::JsonOp { left, right, .. } | Expr::UserOp { left, right, .. } => {
+                stamp(left, windows);
+                stamp(right, windows);
+            }
             _ => {}
         }
     }
@@ -787,6 +899,42 @@ pub(crate) struct WindowInput {
     /// for RANGE it is the raw offset value (numeric or interval).
     pub(crate) off_start: Option<Value>,
     pub(crate) off_end: Option<Value>,
+    /// v2.51: PG19 nodeWindowAgg.c disables the not-null info cache
+    /// for window arguments containing volatile functions or
+    /// subplans (`notnull_info_cacheable`): first_value / last_value
+    /// / nth_value / lead / lag then RE-EVALUATE the argument on
+    /// every seek, in partition order, instead of reading a value
+    /// precomputed in input order. When this is set, `arg_vals[*][0]`
+    /// holds NULL placeholders and `compute_partition` evaluates
+    /// argument 0 on demand through the LazyWindowCtx.
+    pub(crate) lazy_arg0: bool,
+}
+
+/// v2.51: the evaluation context for lazy window arguments (see
+/// WindowInput::lazy_arg0): the plain (non-aggregated) query's
+/// outer scopes, FROM schema and input rows, against which a
+/// volatile argument expression is re-evaluated per seek.
+pub(crate) struct LazyWindowCtx<'a> {
+    pub(crate) outer: &'a [Scope<'a>],
+    pub(crate) schema: &'a [QCol],
+    pub(crate) rows: &'a [QRow],
+}
+
+/// v2.51: does this spec's first argument need PG19's lazy
+/// (re-evaluated per seek) treatment? Only the navigation
+/// functions consult their argument through the frame/partition
+/// seeks that re-evaluate; aggregates and the ranking functions
+/// read each row's argument exactly once, in input order, which
+/// the eager gather already matches.
+pub(crate) fn spec_lazy_arg0(db: &crate::storage::Database, spec: &ExecWindow) -> bool {
+    matches!(
+        spec.func,
+        WindowFunc::FirstValue
+            | WindowFunc::LastValue
+            | WindowFunc::NthValue
+            | WindowFunc::Lag
+            | WindowFunc::Lead
+    ) && spec.args.first().is_some_and(|a| expr_is_volatile(db, a))
 }
 
 /// v2.39: coerce a ROWS/GROUPS frame offset value to a row count
@@ -1027,19 +1175,48 @@ pub(crate) fn window_keys_equal(a: &[Value], b: &[Value]) -> bool {
     true
 }
 
-/// v0.10: resolve a ROWS frame bound to an inclusive row position.
-/// v2.39: `off` is the bound's evaluated offset count (from
-/// `WindowInput::off_start` / `off_end`); i128 math keeps a huge
-/// offset (e.g. 9223372036854775807 FOLLOWING) from overflowing.
-pub(crate) fn rows_bound(b: &FrameBound, pos: usize, n: usize, off: i64) -> usize {
-    match b {
+/// v2.51: resolve a ROWS frame to an inclusive (start, end) position
+/// span, PG19 nodeWindowAgg.c style: the raw bound positions are
+/// computed WITHOUT clamping (a start `k PRECEDING` at row 0 is
+/// position -k; an end `k FOLLOWING` can pass the partition end),
+/// then clamped to the partition — the frame is empty exactly when
+/// the clamped start passes the clamped end. The v0.10 `rows_bound`
+/// clamped each bound independently into [0, n-1], which turned a
+/// genuinely empty frame (e.g. `ROWS BETWEEN 2 PRECEDING AND
+/// 1 PRECEDING` on the first row, or a start of
+/// `9223372036854775807 FOLLOWING`) into a one-row frame.
+pub(crate) fn rows_frame_span(
+    start: &FrameBound,
+    end: &FrameBound,
+    pos: usize,
+    n: usize,
+    off_start: i64,
+    off_end: i64,
+) -> (usize, usize) {
+    let pos = pos as i128;
+    let n128 = n as i128;
+    let s_raw: i128 = match start {
         FrameBound::UnboundedPreceding => 0,
-        FrameBound::Preceding(_) => (pos as i128 - off as i128).max(0) as usize,
+        FrameBound::Preceding(_) => pos - off_start as i128,
         FrameBound::CurrentRow => pos,
-        FrameBound::Following(_) => (pos as i128 + off as i128)
-            .min(n.saturating_sub(1) as i128)
-            .max(0) as usize,
-        FrameBound::UnboundedFollowing => n.saturating_sub(1),
+        FrameBound::Following(_) => pos + off_start as i128,
+        // PG: frame head goes to one past the last row.
+        FrameBound::UnboundedFollowing => n128,
+    };
+    let e_raw: i128 = match end {
+        // PG: frame tail (one past the last frame row) goes to 0.
+        FrameBound::UnboundedPreceding => -1,
+        FrameBound::Preceding(_) => pos - off_end as i128,
+        FrameBound::CurrentRow => pos,
+        FrameBound::Following(_) => pos + off_end as i128,
+        FrameBound::UnboundedFollowing => n128 - 1,
+    };
+    let s = s_raw.clamp(0, n128);
+    let e = e_raw.clamp(-1, n128 - 1);
+    if s > e {
+        (1, 0)
+    } else {
+        (s as usize, e as usize)
     }
 }
 
@@ -1207,24 +1384,28 @@ pub(crate) fn resolve_frame(
         WindowFrame::Groups { .. } => unreachable!("GROUPS handled before frame dispatch"),
     };
     if !is_range {
-        let s = rows_bound(&start, pos, n, stored_count(&input.off_start));
-        let e = rows_bound(&end, pos, n, stored_count(&input.off_end));
-        // v0.10: an inverted span is empty (not silently reversed).
-        if s > e {
-            return Ok((1, 0));
-        }
-        return Ok((s, e));
+        // v2.51: raw-position span (empty frames stay empty).
+        return Ok(rows_frame_span(
+            &start,
+            &end,
+            pos,
+            n,
+            stored_count(&input.off_start),
+            stored_count(&input.off_end),
+        ));
     }
     // RANGE mode without ORDER BY: no ordering values exist, so every
     // row is a peer of every other; resolve positionally like ROWS.
     let key_at = |p: usize| -> &[Value] { &input.order_keys[idxs[p]] };
     if order_len == 0 {
-        let s = rows_bound(&start, pos, n, stored_count(&input.off_start));
-        let e = rows_bound(&end, pos, n, stored_count(&input.off_end));
-        if s > e {
-            return Ok((1, 0));
-        }
-        return Ok((s, e));
+        return Ok(rows_frame_span(
+            &start,
+            &end,
+            pos,
+            n,
+            stored_count(&input.off_start),
+            stored_count(&input.off_end),
+        ));
     }
     // RANGE mode: the frame is all rows whose single order key lies in
     // the [lo, hi] value interval derived from the bounds (Postgres
@@ -1303,73 +1484,30 @@ pub(crate) fn resolve_frame(
         }
         return Ok((s, e));
     }
-    // RANGE with offsets. v2.39: the offset is an evaluated value —
-    // a numeric difference for numeric order keys, or an interval
-    // for date/time/timestamp order keys (PG19 nodeWindowAgg.c uses
-    // the order-by type's own +/- operators for the bound values).
-    // An unknown-typed string literal offset ('1 day') is read as an
-    // interval for temporal keys, as PG's parse-time coercion does.
+    // RANGE with offsets. v2.51: PG19 nodeWindowAgg.c semantics,
+    // transcribed from update_frameheadpos / update_frametailpos —
+    // the frame head is the first row (scanning in partition order)
+    // satisfying the start bound's in_range test, the frame tail is
+    // the last row satisfying the end bound's, with the (sub, less)
+    // flag pair flipped for DESC, and the scans' NULL-key stop rules
+    // reproduced exactly (a NULL current key's frame is its NULL peer
+    // group; NULL keys are otherwise reachable only when a scan's
+    // boundary lands in the NULL region, exactly as in PG). The
+    // v2.39 code computed f64 bound values (cur ± offset) and compared
+    // with IEEE >= / <=: that inverted DESC frames, lost int8/numeric
+    // precision, mishandled NaN keys (PG orders NaN above all values
+    // and equal to itself) and raised spurious 22008/0A000 for
+    // 'infinity' offsets and timetz/interval order keys.
     let off_start = input.off_start.clone();
     let off_end = input.off_end.clone();
-    let as_interval = |v: &Option<Value>| -> Option<crate::datetime::Interval> {
-        match v {
-            Some(Value::Interval(iv)) => Some(iv.clone()),
-            Some(Value::Text(s)) => crate::datetime::parse_interval(s).ok(),
-            _ => None,
-        }
-    };
-    let temporal = matches!(
-        cur,
-        Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_)
-    );
-    if temporal && (as_interval(&off_start).is_some() || as_interval(&off_end).is_some()) {
-        return range_interval_frame(&cur, &start, &end, &off_start, &off_end, key_at, n);
-    }
-    if matches!(cur, Value::Null) {
-        // v2.39: PG19 nodeWindowAgg.c — NULL order keys are peers of
-        // each other, and an offset RANGE frame for a NULL-keyed row
-        // is exactly its NULL peer group (the +/- bound values are
-        // NULL, and only NULL keys satisfy the frame test).
-        let mut s = pos;
-        while s > 0 && matches!(key_at(s - 1).first(), Some(Value::Null)) {
-            s -= 1;
-        }
-        let mut e = pos;
-        while e + 1 < n && matches!(key_at(e + 1).first(), Some(Value::Null)) {
-            e += 1;
-        }
-        return Ok((s, e));
-    }
-    let to_f = |v: &Value| -> Result<f64, ExecError> {
-        match v {
-            Value::SmallInt(i) => Ok(*i as f64),
-            Value::Int(i) => Ok(*i as f64),
-            Value::BigInt(i) => Ok(*i as f64),
-            Value::Float(f) => Ok(*f),
-            Value::Float4(f) => Ok(*f as f64),
-            Value::Numeric(n) => Ok(n.to_f64()),
-            Value::Text(s) => s.trim().parse::<f64>().map_err(|_| {
-                exec_err(
-                    "0A000",
-                    "RANGE offset requires a numeric ORDER BY expression",
-                )
-            }),
-            _ => Err(exec_err(
-                "0A000",
-                "RANGE offset requires a numeric ORDER BY expression",
-            )),
-        }
-    };
-    let cur_f = to_f(&cur)?;
-    // v2.39 finisher: PG19 parse analysis resolves the RANGE bound
-    // through the order key's own +/- operator; a float8 offset on a
-    // numeric key has none (42883 "operator does not exist:
-    // numeric - double precision"). The inherited f64 flattening
-    // silently accepted it.
+    // v2.39 finisher (kept): PG19 parse analysis resolves the RANGE
+    // bound through the order key's own +/- operator; a float8 offset
+    // on a numeric key has none (42883 "operator does not exist:
+    // numeric - double precision"). A bare decimal-literal offset
+    // coerces to numeric in PG — its evaluated Value::Float is not
+    // the 42883 case (the cast-typed form is also rejected earlier,
+    // in eval_frame_offsets).
     for (b, off) in [(&start, &off_start), (&end, &off_end)] {
-        // A bare decimal-literal offset coerces to numeric in PG —
-        // its evaluated Value::Float is not the 42883 case (the
-        // cast-typed form is rejected earlier, in eval_frame_offsets).
         let decimal_literal = matches!(
             b,
             FrameBound::Preceding(e) | FrameBound::Following(e)
@@ -1389,143 +1527,529 @@ pub(crate) fn resolve_frame(
             }
         }
     }
-    let bound_val = |b: &FrameBound, off: &Option<Value>| -> Result<f64, ExecError> {
-        match b {
-            FrameBound::UnboundedPreceding => Ok(f64::NEG_INFINITY),
-            FrameBound::UnboundedFollowing => Ok(f64::INFINITY),
-            FrameBound::CurrentRow => Ok(cur_f),
-            FrameBound::Preceding(_) => Ok(cur_f - to_f(off.as_ref().unwrap_or(&Value::Null))?),
-            FrameBound::Following(_) => Ok(cur_f + to_f(off.as_ref().unwrap_or(&Value::Null))?),
-        }
-    };
-    // Note: for the start bound, PRECEDING gives lo; for the end bound,
-    // FOLLOWING gives hi. (A start FOLLOWING / end PRECEDING was
-    // rejected by the parser's frame sanity check.)
-    let lo = bound_val(&start, &off_start)?;
-    let hi = bound_val(&end, &off_end)?;
-    let mut s = n;
-    let mut e = n;
-    for p in 0..n {
-        let v = key_at(p).first().unwrap_or(&Value::Null);
-        if matches!(v, Value::Null) {
-            continue;
-        }
-        let f = to_f(v)?;
-        if f >= lo && f <= hi {
-            if s == n {
-                s = p;
-            }
-            e = p;
-        }
-    }
-    if s == n {
-        return Ok((1, 0)); // empty frame
-    }
-    Ok((s, e))
+    range_offset_frame(spec, input, idxs, pos, peer_id, &start, &end, &cur)
 }
 
-/// v2.39: RANGE frame with interval offsets over a temporal order
-/// key. All keys and bounds are projected to epoch microseconds
-/// (dates at midnight, times within the day) and the frame is the
-/// contiguous run of rows whose key lies in [lo, hi].
-pub(crate) fn range_interval_frame<'a>(
-    cur: &Value,
+/// v2.51: resolve a RANGE frame with at least one offset bound by
+/// simulating PG19's frame head/tail scans (see `resolve_frame`).
+/// CURRENT ROW bounds resolve to the current row's peer group;
+/// UNBOUNDED bounds to the partition edges.
+pub(crate) fn range_offset_frame(
+    spec: &ExecWindow,
+    input: &WindowInput,
+    idxs: &[usize],
+    pos: usize,
+    peer_id: &[usize],
     start: &FrameBound,
     end: &FrameBound,
-    off_start: &Option<Value>,
-    off_end: &Option<Value>,
-    key_at: impl Fn(usize) -> &'a [Value],
-    n: usize,
+    cur: &Value,
 ) -> Result<(usize, usize), ExecError> {
-    use crate::datetime as dt;
-    fn key_micros(v: &Value) -> Option<i64> {
-        match v {
-            Value::Date(d) => (*d as i64).checked_mul(86_400_000_000),
-            Value::Timestamp(m) | Value::Timestamptz(m) | Value::Time(m) => Some(*m),
-            _ => None,
-        }
-    }
-    fn off_interval(v: &Option<Value>) -> Option<dt::Interval> {
-        match v {
-            Some(Value::Interval(iv)) => Some(iv.clone()),
-            Some(Value::Text(s)) => dt::parse_interval(s).ok(),
-            _ => None,
-        }
-    }
-    fn shift(cur: &Value, cur_m: i64, iv: &dt::Interval, sign: i32) -> Result<i64, ExecError> {
-        let err = |e: String| exec_err("22008", e);
-        match cur {
-            Value::Timestamp(_) => dt::timestamp_add_interval(cur_m, iv, sign).map_err(err),
-            Value::Timestamptz(_) => dt::timestamptz_add_interval(cur_m, iv, sign).map_err(err),
-            // PG date +/- interval is midnight-based timestamp math.
-            Value::Date(_) => dt::timestamp_add_interval(cur_m, iv, sign).map_err(err),
-            Value::Time(_) => {
-                // v2.39 finisher: saturating math — an 'infinity'
-                // interval offset must saturate the bound (PG: the
-                // frame then covers every row), never overflow-panic
-                // (the inherited code multiplied days * 86.4e9 in
-                // checked-arithmetic style and panicked the server
-                // thread on interval 'infinity').
-                let delta = iv
-                    .micros
-                    .saturating_add((iv.days as i64).saturating_mul(86_400_000_000))
-                    .saturating_mul(sign as i64);
-                Ok(cur_m.saturating_add(delta))
+    let n = idxs.len();
+    let term = &spec.order_by[0];
+    let desc = term.desc;
+    let nulls_first = term.nulls_first.unwrap_or(desc);
+    let key = |p: usize| -> &Value { input.order_keys[idxs[p]].first().unwrap_or(&Value::Null) };
+    // For a numeric current key, a bare decimal-literal offset
+    // (evaluated as Value::Float) is PG's coerced numeric value —
+    // recover the exact decimal from the literal text.
+    let eff_off = |b: &FrameBound, off: &Option<Value>| -> Option<Value> {
+        if matches!(cur, Value::Numeric(_)) {
+            if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
+                if let Expr::Literal(Literal::Decimal(s)) = e.as_ref() {
+                    if let Some(Value::Float(_)) = off {
+                        if let Ok(nv) = Numeric::parse(s) {
+                            return Some(Value::Numeric(nv));
+                        }
+                    }
+                }
             }
+        }
+        off.clone()
+    };
+    let s: i64 = match start {
+        FrameBound::UnboundedPreceding => 0,
+        FrameBound::UnboundedFollowing => n as i64,
+        FrameBound::CurrentRow => {
+            let g = peer_id[pos];
+            let mut s = pos;
+            while s > 0 && peer_id[s - 1] == g {
+                s -= 1;
+            }
+            s as i64
+        }
+        FrameBound::Preceding(_) | FrameBound::Following(_) => {
+            // PG: sub = (bound is PRECEDING), less = false; DESC
+            // flips both.
+            let mut sub = matches!(start, FrameBound::Preceding(_));
+            let mut less = false;
+            if desc {
+                sub = !sub;
+                less = true;
+            }
+            let off = eff_off(start, &input.off_start);
+            let mut s = n as i64;
+            for p in 0..n {
+                if range_head_stops(key(p), cur, &off, sub, less, nulls_first)? {
+                    s = p as i64;
+                    break;
+                }
+            }
+            s
+        }
+    };
+    let e: i64 = match end {
+        FrameBound::UnboundedFollowing => n as i64 - 1,
+        FrameBound::UnboundedPreceding => -1,
+        FrameBound::CurrentRow => {
+            let g = peer_id[pos];
+            let mut e = pos;
+            while e + 1 < n && peer_id[e + 1] == g {
+                e += 1;
+            }
+            e as i64
+        }
+        FrameBound::Preceding(_) | FrameBound::Following(_) => {
+            // PG: sub = (bound is PRECEDING), less = true; DESC
+            // flips both.
+            let mut sub = matches!(end, FrameBound::Preceding(_));
+            let mut less = true;
+            if desc {
+                sub = !sub;
+                less = false;
+            }
+            let off = eff_off(end, &input.off_end);
+            let mut e = -1i64;
+            for p in 0..n {
+                if range_tail_advances(key(p), cur, &off, sub, less, nulls_first)? {
+                    e = p as i64;
+                } else {
+                    break;
+                }
+            }
+            e
+        }
+    };
+    if s > e {
+        Ok((1, 0))
+    } else {
+        Ok((s as usize, e as usize))
+    }
+}
+
+/// v2.51: PG19 frame-head scan stop test for one candidate row:
+/// true when the head scan stops at this row (it is the frame head).
+/// NULL handling is nodeWindowAgg.c's, verbatim: with NULLS FIRST
+/// the head advances only over a NULL key when the current key is
+/// not NULL; with NULLS LAST it advances only over a non-NULL key
+/// when the current key is NULL.
+pub(crate) fn range_head_stops(
+    k: &Value,
+    cur: &Value,
+    off: &Option<Value>,
+    sub: bool,
+    less: bool,
+    nulls_first: bool,
+) -> Result<bool, ExecError> {
+    if matches!(k, Value::Null) || matches!(cur, Value::Null) {
+        let advance = if nulls_first {
+            matches!(k, Value::Null) && !matches!(cur, Value::Null)
+        } else {
+            !matches!(k, Value::Null) && matches!(cur, Value::Null)
+        };
+        return Ok(!advance);
+    }
+    in_range(k, cur, off, sub, less)
+}
+
+/// v2.51: PG19 frame-tail scan advance test for one candidate row:
+/// true when this row is inside the frame (the tail scan advances
+/// past it). NULL handling is nodeWindowAgg.c's, verbatim: with
+/// NULLS FIRST the tail advances only over NULL keys; with NULLS
+/// LAST it advances only when the current key is NULL.
+pub(crate) fn range_tail_advances(
+    k: &Value,
+    cur: &Value,
+    off: &Option<Value>,
+    sub: bool,
+    less: bool,
+    nulls_first: bool,
+) -> Result<bool, ExecError> {
+    if matches!(k, Value::Null) || matches!(cur, Value::Null) {
+        let advance = if nulls_first {
+            matches!(k, Value::Null)
+        } else {
+            matches!(cur, Value::Null)
+        };
+        return Ok(advance);
+    }
+    in_range(k, cur, off, sub, less)
+}
+
+/// v2.51: PG19's `in_range` support-function semantics:
+/// `in_range(val, base, offset, sub, less)` tests `val <= base ±
+/// offset` (less) or `val >= base ± offset` (not less), where the
+/// sign is `-` when `sub` and `+` otherwise. Each ORDER BY type
+/// family has its own C implementation (float.c, int.c/int8.c,
+/// numeric.c, timestamp.c, date.c); this dispatches on the base
+/// (current-row key) type and transcribes each one's NaN /
+/// infinity / overflow rules. Offset validity (non-negative,
+/// non-NaN) was already enforced in `eval_frame_offsets`.
+pub(crate) fn in_range(
+    val: &Value,
+    base: &Value,
+    off: &Option<Value>,
+    sub: bool,
+    less: bool,
+) -> Result<bool, ExecError> {
+    let off = off.clone().unwrap_or(Value::Null);
+    // Temporal families take interval offsets.
+    if matches!(
+        base,
+        Value::Date(_)
+            | Value::Timestamp(_)
+            | Value::Timestamptz(_)
+            | Value::Time(_)
+            | Value::TimeTz(..)
+            | Value::Interval(_)
+    ) {
+        return in_range_temporal(val, base, &off, sub, less);
+    }
+    // Float family: either side float (the other coerces to float8).
+    if matches!(val, Value::Float(_) | Value::Float4(_))
+        || matches!(base, Value::Float(_) | Value::Float4(_))
+    {
+        let v = range_as_f64(val)?;
+        let b = range_as_f64(base)?;
+        let o = range_as_f64(&off)?;
+        if o.is_nan() {
+            return Err(exec_err(
+                "22013",
+                "invalid preceding or following size in window function",
+            ));
+        }
+        return Ok(in_range_f64(v, b, o, sub, less));
+    }
+    // Numeric family (float offsets were rejected in resolve_frame).
+    if matches!(val, Value::Numeric(_)) || matches!(base, Value::Numeric(_)) {
+        let to_num = |v: &Value| -> Result<Numeric, ExecError> {
+            to_numeric_opt(v).ok_or_else(|| {
+                exec_err(
+                    "0A000",
+                    "RANGE offset requires a numeric ORDER BY expression",
+                )
+            })
+        };
+        let v = to_num(val)?;
+        let b = to_num(base)?;
+        let o = to_num(&off)?;
+        return in_range_numeric(&v, &b, &o, sub, less);
+    }
+    // Integer family: exact i128 math reproduces the int2/int4/int8
+    // in_range overflow rule (an out-of-range sum compares exactly
+    // the way PG's clamped answer does).
+    let to_i = |v: &Value| -> Result<i128, ExecError> {
+        match v {
+            Value::SmallInt(i) => Ok(*i as i128),
+            Value::Int(i) => Ok(*i as i128),
+            Value::BigInt(i) => Ok(*i as i128),
+            Value::Numeric(n) => Ok(n.to_f64().round() as i128),
+            Value::Text(s) => s.trim().parse::<i128>().map_err(|_| {
+                exec_err(
+                    "0A000",
+                    "RANGE offset requires a numeric ORDER BY expression",
+                )
+            }),
             _ => Err(exec_err(
                 "0A000",
                 "RANGE offset requires a numeric ORDER BY expression",
             )),
         }
-    }
-    // A NULL current key matches nothing (PG: comparisons with the
-    // NULL bound value are never true).
-    let Some(cur_m) = key_micros(cur) else {
-        return Ok((1, 0));
     };
-    let bound_micros = |b: &FrameBound,
-                        off: &Option<Value>,
-                        is_start: bool|
-     -> Result<Option<i64>, ExecError> {
-        match b {
-            FrameBound::UnboundedPreceding if is_start => Ok(None),
-            FrameBound::UnboundedFollowing if !is_start => Ok(None),
-            FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => {
-                Ok(Some(if is_start { i64::MAX } else { i64::MIN }))
-            }
-            FrameBound::CurrentRow => Ok(Some(cur_m)),
-            FrameBound::Preceding(_) => {
-                let iv = off_interval(off)
-                    .ok_or_else(|| exec_err("0A000", "RANGE offset requires an interval value"))?;
-                Ok(Some(shift(cur, cur_m, &iv, -1)?))
-            }
-            FrameBound::Following(_) => {
-                let iv = off_interval(off)
-                    .ok_or_else(|| exec_err("0A000", "RANGE offset requires an interval value"))?;
-                Ok(Some(shift(cur, cur_m, &iv, 1)?))
-            }
+    let v = to_i(val)?;
+    let b = to_i(base)?;
+    let o = to_i(&off)?;
+    let sum = if sub { b - o } else { b + o };
+    Ok(if less { v <= sum } else { v >= sum })
+}
+
+/// v2.51: coerce a numeric-family value to f64 for the float
+/// in_range family (ints and numerics widen; text parses, like the
+/// unknown-literal coercion PG applies at parse time).
+pub(crate) fn range_as_f64(v: &Value) -> Result<f64, ExecError> {
+    match v {
+        Value::SmallInt(i) => Ok(*i as f64),
+        Value::Int(i) => Ok(*i as f64),
+        Value::BigInt(i) => Ok(*i as f64),
+        Value::Float(f) => Ok(*f),
+        Value::Float4(f) => Ok(*f as f64),
+        Value::Numeric(n) => Ok(n.to_f64()),
+        Value::Text(s) => s.trim().parse::<f64>().map_err(|_| {
+            exec_err(
+                "0A000",
+                "RANGE offset requires a numeric ORDER BY expression",
+            )
+        }),
+        _ => Err(exec_err(
+            "0A000",
+            "RANGE offset requires a numeric ORDER BY expression",
+        )),
+    }
+}
+
+/// v2.51: in_range_float8_float8 (float.c), transcribed: NaN sorts
+/// after non-NaN and equals itself; an infinite offset applied
+/// against an infinite base in the direction that would produce
+/// NaN makes every value in range.
+pub(crate) fn in_range_f64(val: f64, base: f64, offset: f64, sub: bool, less: bool) -> bool {
+    if val.is_nan() {
+        if base.is_nan() {
+            return true;
         }
+        return !less;
+    }
+    if base.is_nan() {
+        return less;
+    }
+    if offset.is_infinite() && base.is_infinite() && (if sub { base > 0.0 } else { base < 0.0 }) {
+        return true;
+    }
+    let sum = if sub { base - offset } else { base + offset };
+    if less { val <= sum } else { val >= sum }
+}
+
+/// v2.51: in_range_numeric_numeric (numeric.c), transcribed: NaN
+/// sorts after non-NaN; +Inf offsets and infinite val/base have
+/// their own branches before any arithmetic happens.
+pub(crate) fn in_range_numeric(
+    val: &Numeric,
+    base: &Numeric,
+    off: &Numeric,
+    sub: bool,
+    less: bool,
+) -> Result<bool, ExecError> {
+    use crate::storage::NumericSpecial as Ns;
+    if val.special == Ns::NaN {
+        return Ok(if base.special == Ns::NaN { true } else { !less });
+    }
+    if base.special == Ns::NaN {
+        return Ok(less);
+    }
+    if off.special == Ns::PosInf {
+        if (sub && base.special == Ns::PosInf) || (!sub && base.special == Ns::NegInf) {
+            return Ok(true);
+        }
+        return Ok(if sub {
+            if less {
+                val.special == Ns::NegInf
+            } else {
+                true
+            }
+        } else if less {
+            true
+        } else {
+            val.special == Ns::PosInf
+        });
+    }
+    if val.special == Ns::PosInf {
+        return Ok(if base.special == Ns::PosInf {
+            true
+        } else {
+            !less
+        });
+    }
+    if val.special == Ns::NegInf {
+        return Ok(if base.special == Ns::NegInf {
+            true
+        } else {
+            less
+        });
+    }
+    if base.special == Ns::NegInf {
+        return Ok(!less);
+    }
+    if base.special == Ns::PosInf {
+        return Ok(less);
+    }
+    let sum = if sub {
+        base.checked_sub(off)
+    } else {
+        base.checked_add(off)
+    }
+    .ok_or_else(|| exec_err("22003", "numeric field overflow"))?;
+    let c = val.cmp(&sum);
+    Ok(if less {
+        c != Ordering::Greater
+    } else {
+        c != Ordering::Less
+    })
+}
+
+/// v2.51: the temporal in_range family (timestamp.c / date.c):
+/// timestamp, timestamptz and date (promoted to midnight timestamps)
+/// with interval offsets; time and timetz use only the offset's
+/// time field, without wraparound; interval keys add intervals.
+/// Infinity rules follow the *_pl_interval_internal helpers: an
+/// infinite offset saturates the bound (and the colliding
+/// infinity-minus-infinity direction makes every value in range).
+pub(crate) fn in_range_temporal(
+    val: &Value,
+    base: &Value,
+    off: &Value,
+    sub: bool,
+    less: bool,
+) -> Result<bool, ExecError> {
+    use crate::datetime as dt;
+    let iv = match off {
+        Value::Interval(iv) => iv.clone(),
+        Value::Text(s) => dt::parse_interval(s)
+            .map_err(|_| exec_err("0A000", "RANGE offset requires an interval value"))?,
+        _ => return Err(exec_err("0A000", "RANGE offset requires an interval value")),
     };
-    let lo = bound_micros(start, off_start, true)?;
-    let hi = bound_micros(end, off_end, false)?;
-    let mut s = n;
-    let mut e = n;
-    for p in 0..n {
-        let v = key_at(p).first().unwrap_or(&Value::Null);
-        let Some(f) = key_micros(v) else {
-            continue;
-        };
-        if lo.is_none_or(|l| f >= l) && hi.is_none_or(|h| f <= h) {
-            if s == n {
-                s = p;
-            }
-            e = p;
+    // PG: a negative interval offset is 22013 (interval_sign < 0);
+    // eval_frame_offsets already rejects these, this is defensive.
+    if dt::interval_cmp(&iv, &dt::Interval::zero()) == Ordering::Less {
+        return Err(exec_err(
+            "22013",
+            "invalid preceding or following size in window function",
+        ));
+    }
+    match base {
+        Value::Interval(b) => {
+            let Value::Interval(v) = val else {
+                return Err(exec_err(
+                    "0A000",
+                    "RANGE offset requires an interval ORDER BY expression",
+                ));
+            };
+            let sum = if iv.is_infinity() {
+                if (sub && b.is_infinity()) || (!sub && b.is_neg_infinity()) {
+                    return Ok(true);
+                }
+                if sub {
+                    dt::Interval::neg_infinity()
+                } else {
+                    dt::Interval::infinity()
+                }
+            } else {
+                let r = if sub {
+                    dt::interval_sub(b, &iv)
+                } else {
+                    dt::interval_add(b, &iv)
+                };
+                r.map_err(|e| exec_err("22008", e))?
+            };
+            let c = dt::interval_cmp(v, &sum);
+            Ok(if less {
+                c != Ordering::Greater
+            } else {
+                c != Ordering::Less
+            })
         }
+        Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) => {
+            // Dates promote to midnight timestamps (date.c); the
+            // infinity sentinels promote to timestamp infinities.
+            let promote = |v: &Value| -> Result<i64, ExecError> {
+                match v {
+                    Value::Date(d) if *d == dt::DATE_INFINITY => Ok(dt::TS_INFINITY),
+                    Value::Date(d) if *d == dt::DATE_NEG_INFINITY => Ok(dt::TS_NEG_INFINITY),
+                    Value::Date(d) => Ok((*d as i64) * 86_400_000_000),
+                    Value::Timestamp(m) | Value::Timestamptz(m) => Ok(*m),
+                    _ => Err(exec_err(
+                        "0A000",
+                        "RANGE offset requires a temporal ORDER BY expression",
+                    )),
+                }
+            };
+            let b = promote(base)?;
+            let v = promote(val)?;
+            let sum = if iv.is_infinity() {
+                if (sub && b == dt::TS_INFINITY) || (!sub && b == dt::TS_NEG_INFINITY) {
+                    return Ok(true);
+                }
+                if sub {
+                    dt::TS_NEG_INFINITY
+                } else {
+                    dt::TS_INFINITY
+                }
+            } else if b == dt::TS_INFINITY || b == dt::TS_NEG_INFINITY {
+                b
+            } else {
+                let sign = if sub { -1 } else { 1 };
+                let r = match base {
+                    Value::Timestamptz(_) => dt::timestamptz_add_interval(b, &iv, sign),
+                    _ => dt::timestamp_add_interval(b, &iv, sign),
+                };
+                r.map_err(|e| exec_err("22008", e))?
+            };
+            Ok(if less { v <= sum } else { v >= sum })
+        }
+        Value::Time(_) => {
+            // date.c in_range_time_interval: months/days of the
+            // offset are disregarded (and its negativity test looks
+            // only at the time field).
+            if iv.micros < 0 {
+                return Err(exec_err(
+                    "22013",
+                    "invalid preceding or following size in window function",
+                ));
+            }
+            let Value::Time(b) = base else {
+                unreachable!("base matched Time above")
+            };
+            let Value::Time(v) = val else {
+                return Err(exec_err(
+                    "0A000",
+                    "RANGE offset requires a temporal ORDER BY expression",
+                ));
+            };
+            let sum: i128 = if sub {
+                *b as i128 - iv.micros as i128
+            } else {
+                *b as i128 + iv.micros as i128
+            };
+            // PG: an overflowing addition returns `less` outright.
+            if !sub && sum > i64::MAX as i128 {
+                return Ok(less);
+            }
+            Ok(if less {
+                *v as i128 <= sum
+            } else {
+                *v as i128 >= sum
+            })
+        }
+        Value::TimeTz(..) => {
+            // date.c in_range_timetz_interval: like time, with the
+            // base's zone carried onto the sum.
+            if iv.micros < 0 {
+                return Err(exec_err(
+                    "22013",
+                    "invalid preceding or following size in window function",
+                ));
+            }
+            let Value::TimeTz(bt, bz) = base else {
+                unreachable!("base matched TimeTz above")
+            };
+            let sum: i128 = if sub {
+                *bt as i128 - iv.micros as i128
+            } else {
+                *bt as i128 + iv.micros as i128
+            };
+            if !sub && sum > i64::MAX as i128 {
+                return Ok(less);
+            }
+            let sumv = Value::TimeTz(sum as i64, *bz);
+            let c = compare_values(val, &sumv, false, None)?;
+            Ok(if less {
+                c != Ordering::Greater
+            } else {
+                c != Ordering::Less
+            })
+        }
+        _ => Err(exec_err(
+            "0A000",
+            "RANGE offset requires a temporal ORDER BY expression",
+        )),
     }
-    if s == n {
-        return Ok((1, 0)); // empty frame
-    }
-    Ok((s, e))
 }
 
 /// v0.64: for each spec, the index of the earliest spec in the slice
@@ -1575,6 +2099,11 @@ pub(crate) fn gather_window_inputs_plain(
             scopes.push(frame0);
             eval_frame_offsets(q, &scopes, spec)?
         };
+        // v2.51: a lazy (volatile/subplan) first argument is not
+        // evaluated here at all — PG19 evaluates it per seek during
+        // the WindowAgg scan (see WindowInput::lazy_arg0); the
+        // gather stores NULL placeholders for it.
+        let lazy0 = spec_lazy_arg0(&q.eng.db, spec);
         if reps[i] != i {
             // v0.64: this spec's (partition_by, order_by) is exactly
             // `specs[reps[i]]`'s — that earlier `WindowInput` already
@@ -1597,8 +2126,12 @@ pub(crate) fn gather_window_inputs_plain(
                 scopes.extend_from_slice(outer);
                 scopes.push(frame);
                 let mut av = Vec::with_capacity(spec.args.len());
-                for a in &spec.args {
-                    av.push(eval_expr(q, &scopes, a)?);
+                for (ai, a) in spec.args.iter().enumerate() {
+                    if lazy0 && ai == 0 {
+                        av.push(Value::Null);
+                    } else {
+                        av.push(eval_expr(q, &scopes, a)?);
+                    }
                 }
                 arg_vals.push(av);
                 filter_vals.push(match &spec.filter {
@@ -1613,6 +2146,7 @@ pub(crate) fn gather_window_inputs_plain(
                 filter_vals,
                 off_start,
                 off_end,
+                lazy_arg0: lazy0,
             });
             continue;
         }
@@ -1643,8 +2177,12 @@ pub(crate) fn gather_window_inputs_plain(
                 ok.push(eval_expr(q, &scopes, &o.expr)?);
             }
             let mut av = Vec::with_capacity(spec.args.len());
-            for a in &spec.args {
-                av.push(eval_expr(q, &scopes, a)?);
+            for (ai, a) in spec.args.iter().enumerate() {
+                if lazy0 && ai == 0 {
+                    av.push(Value::Null);
+                } else {
+                    av.push(eval_expr(q, &scopes, a)?);
+                }
             }
             part_keys.push(pk);
             order_keys.push(ok);
@@ -1661,9 +2199,64 @@ pub(crate) fn gather_window_inputs_plain(
             filter_vals,
             off_start,
             off_end,
+            lazy_arg0: lazy0,
         });
     }
     Ok(out)
+}
+
+/// v2.51: the row order PG19's executor emits for a window query
+/// with no outer ORDER BY: the (last) WindowAgg streams its input
+/// in the window clause's sort order, so partitions appear in
+/// partition-key order (ASC NULLS LAST per key) and rows within a
+/// partition in window ORDER BY order. Observable through
+/// LIMIT/OFFSET. Returns the permutation of input-row indices, or
+/// None when it cannot be derived (caller keeps input order).
+pub(crate) fn window_emission_perm(
+    windows: &[ExecWindow],
+    inputs: &[WindowInput],
+    nrows: usize,
+) -> Option<Vec<usize>> {
+    let spec = windows.last()?;
+    let input = inputs.last()?;
+    let parts = window_partitions(spec, input).ok()?;
+    // Each partition's key values, taken from its first row.
+    let mut part_keys: Vec<&Vec<Value>> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        part_keys.push(&input.part_keys[*p.first()?]);
+    }
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    for i in 1..order.len() {
+        let mut j = i;
+        while j > 0 {
+            let (ka, kb) = (part_keys[order[j - 1]], part_keys[order[j]]);
+            let mut gt = false;
+            for (a, b) in ka.iter().zip(kb.iter()) {
+                match compare_values(a, b, false, None) {
+                    Ok(Ordering::Greater) => {
+                        gt = true;
+                        break;
+                    }
+                    Ok(Ordering::Equal) => continue,
+                    Ok(Ordering::Less) => break,
+                    Err(_) => return None,
+                }
+            }
+            if !gt {
+                break;
+            }
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut perm = Vec::with_capacity(nrows);
+    for pi in order {
+        perm.extend_from_slice(&parts[pi]);
+    }
+    if perm.len() != nrows {
+        return None;
+    }
+    Some(perm)
 }
 
 /// v0.10: gather window inputs for the aggregated case: one entry per
@@ -1746,6 +2339,7 @@ pub(crate) fn gather_window_inputs_grouped(
                 filter_vals,
                 off_start,
                 off_end,
+                lazy_arg0: false,
             });
             continue;
         }
@@ -1802,6 +2396,7 @@ pub(crate) fn gather_window_inputs_grouped(
             filter_vals,
             off_start,
             off_end,
+            lazy_arg0: false,
         });
     }
     Ok(out)
@@ -1813,6 +2408,7 @@ pub(crate) fn install_windows(
     q: &mut Q,
     specs: &[ExecWindow],
     inputs: &[WindowInput],
+    lazy: Option<&LazyWindowCtx>,
 ) -> Result<(), ExecError> {
     let reps = window_group_reps(specs);
     // v0.64: the partition/order grouping (`window_partitions`) is a
@@ -1827,7 +2423,7 @@ pub(crate) fn install_windows(
             partitions_cache[rep] = Some(window_partitions(&specs[rep], &inputs[rep])?);
         }
         let partitions = partitions_cache[rep].as_ref().unwrap();
-        values.push(compute_window_values(spec, input, partitions)?);
+        values.push(compute_window_values(q, spec, input, partitions, lazy)?);
     }
     q.wctx = Some(WindowCtx { values, row: 0 });
     Ok(())
@@ -1851,61 +2447,224 @@ pub(crate) fn window_partitions(
     if nrows == 0 {
         return Ok(Vec::new());
     }
-    // Partition rows by partition-key.
-    let mut parts: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-    let mut part_order: Vec<Vec<u8>> = Vec::new();
-    for i in 0..nrows {
-        let mut k = Vec::new();
-        for v in &input.part_keys[i] {
-            value_key(v, &mut k);
-        }
-        if !parts.contains_key(&k) {
-            part_order.push(k.clone());
-        }
-        parts.entry(k).or_default().push(i);
-    }
-    let mut partitions = Vec::with_capacity(part_order.len());
-    for pk in &part_order {
-        let mut idxs = parts[pk].clone();
-        // Order within the partition (stable: ties keep input order).
-        if !spec.order_by.is_empty() {
-            let mut err: Option<ExecError> = None;
-            idxs.sort_by(|&a, &b| {
-                if err.is_some() {
-                    return Ordering::Equal;
-                }
-                match compare_window_keys(
-                    &input.order_keys[a],
-                    &input.order_keys[b],
-                    &spec.order_by,
-                ) {
-                    Ok(o) => o,
+    // v2.51: PG19 feeds WindowAgg from a Sort node keyed by
+    // (PARTITION BY keys, ORDER BY keys) over the WHOLE input, and
+    // partitions are consecutive runs of that sorted stream. The
+    // sort is the Bentley–McIlroy qsort of sort_template.h — NOT a
+    // stable sort — and the permutation it gives peer rows is
+    // observable through first_value/last_value/nth_value/lead/lag,
+    // row_number and EXCLUDE clauses (the PG19 regression
+    // expectations encode it). Sorting per-partition instead
+    // produces different peer permutations whenever a partition's
+    // peers interleave with other partitions in the global sort,
+    // so sort globally with `pg_qsort_range` and group consecutive
+    // rows by partition key.
+    let mut idxs: Vec<usize> = (0..nrows).collect();
+    {
+        let mut err: Option<ExecError> = None;
+        let part_keys = &input.part_keys;
+        let order_keys = &input.order_keys;
+        let order_by = &spec.order_by;
+        let mut cmp = |a: usize, b: usize| -> Ordering {
+            if err.is_some() {
+                return Ordering::Equal;
+            }
+            // Partition keys first (plain ASC, NULLS LAST — PG's
+            // sort-key defaults for PARTITION BY).
+            for (x, y) in part_keys[a].iter().zip(part_keys[b].iter()) {
+                match compare_values(x, y, false, None) {
+                    Ok(Ordering::Equal) => continue,
+                    Ok(o) => return o,
                     Err(e) => {
                         err = Some(e);
-                        Ordering::Equal
+                        return Ordering::Equal;
                     }
                 }
-            });
-            if let Some(e) = err {
-                return Err(e);
             }
+            match compare_window_keys(&order_keys[a], &order_keys[b], order_by) {
+                Ok(o) => o,
+                Err(e) => {
+                    err = Some(e);
+                    Ordering::Equal
+                }
+            }
+        };
+        pg_qsort_range(&mut idxs, 0, nrows, &mut cmp);
+        if let Some(e) = err {
+            return Err(e);
         }
-        partitions.push(idxs);
+    }
+    // Group consecutive rows whose partition keys compare equal
+    // (PG's partition boundary is the sort comparison, so values
+    // that compare equal — e.g. numeric 1.0 and 1.00 — share a
+    // partition even if their encodings differ).
+    let mut partitions: Vec<Vec<usize>> = Vec::new();
+    for i in idxs {
+        let same = match partitions.last() {
+            Some(last) => {
+                let j = last[0];
+                input.part_keys[i]
+                    .iter()
+                    .zip(input.part_keys[j].iter())
+                    .all(|(x, y)| matches!(compare_values(x, y, false, None), Ok(Ordering::Equal)))
+            }
+            None => false,
+        };
+        if same {
+            partitions.last_mut().unwrap().push(i);
+        } else {
+            partitions.push(vec![i]);
+        }
     }
     Ok(partitions)
+}
+
+/// v2.51: PG19's qsort (src/include/lib/sort_template.h, the
+/// Bentley–McIlroy variant with the presorted-input check and
+/// recurse-on-the-smaller-side tail iteration), transcribed exactly.
+/// Sorts `a[lo .. lo + n]`; `cmp` compares two *elements* (here: input
+/// row indices, compared by their window order keys). The permutation
+/// of equal elements matches PG19's tuplesort bit for bit, which the
+/// window regression expectations depend on (see window_partitions).
+pub(crate) fn pg_qsort_range(
+    a: &mut [usize],
+    mut lo: usize,
+    mut n: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) {
+    fn med3(
+        a: &[usize],
+        i: usize,
+        j: usize,
+        k: usize,
+        cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+    ) -> usize {
+        if cmp(a[i], a[j]) == Ordering::Less {
+            if cmp(a[j], a[k]) == Ordering::Less {
+                j
+            } else if cmp(a[i], a[k]) == Ordering::Less {
+                k
+            } else {
+                i
+            }
+        } else if cmp(a[j], a[k]) == Ordering::Greater {
+            j
+        } else if cmp(a[i], a[k]) == Ordering::Less {
+            i
+        } else {
+            k
+        }
+    }
+    loop {
+        if n < 7 {
+            if n < 2 {
+                return;
+            }
+            // Insertion sort (the C code's n < 7 branch).
+            for pm in lo + 1..lo + n {
+                let mut pl = pm;
+                while pl > lo && cmp(a[pl - 1], a[pl]) == Ordering::Greater {
+                    a.swap(pl, pl - 1);
+                    pl -= 1;
+                }
+            }
+            return;
+        }
+        // Presorted check (PG's addition to Bentley–McIlroy).
+        let mut presorted = true;
+        for pm in lo + 1..lo + n {
+            if cmp(a[pm - 1], a[pm]) == Ordering::Greater {
+                presorted = false;
+                break;
+            }
+        }
+        if presorted {
+            return;
+        }
+        let mut pm = lo + n / 2;
+        if n > 7 {
+            let mut pl = lo;
+            let mut pn = lo + n - 1;
+            if n > 40 {
+                let d = n / 8;
+                pl = med3(a, pl, pl + d, pl + 2 * d, cmp);
+                pm = med3(a, pm - d, pm, pm + d, cmp);
+                pn = med3(a, pn - 2 * d, pn - d, pn, cmp);
+            }
+            pm = med3(a, pl, pm, pn, cmp);
+        }
+        a.swap(lo, pm);
+        let mut pa = lo + 1;
+        let mut pb = lo + 1;
+        let mut pc = lo + n - 1;
+        let mut pd = lo + n - 1;
+        loop {
+            while pb <= pc {
+                let r = cmp(a[pb], a[lo]);
+                if r == Ordering::Greater {
+                    break;
+                }
+                if r == Ordering::Equal {
+                    a.swap(pa, pb);
+                    pa += 1;
+                }
+                pb += 1;
+            }
+            while pb <= pc {
+                let r = cmp(a[pc], a[lo]);
+                if r == Ordering::Less {
+                    break;
+                }
+                if r == Ordering::Equal {
+                    a.swap(pc, pd);
+                    pd -= 1;
+                }
+                pc -= 1;
+            }
+            if pb > pc {
+                break;
+            }
+            a.swap(pb, pc);
+            pb += 1;
+            pc -= 1;
+        }
+        let pn = lo + n;
+        let d = std::cmp::min(pa - lo, pb - pa);
+        for i in 0..d {
+            a.swap(lo + i, pb - d + i);
+        }
+        let d = std::cmp::min(pd - pc, pn - pd - 1);
+        for i in 0..d {
+            a.swap(pb + i, pn - d + i);
+        }
+        let d1 = pb - pa;
+        let d2 = pd - pc;
+        if d1 <= d2 {
+            // Recurse on the left partition, iterate on the right.
+            pg_qsort_range(a, lo, d1, cmp);
+            lo = pn - d2;
+            n = d2;
+        } else {
+            // Recurse on the right partition, iterate on the left.
+            pg_qsort_range(a, pn - d2, d2, cmp);
+            n = d1;
+        }
+    }
 }
 
 /// v0.10: compute one window's value for every input row, given its
 /// (possibly shared — see `window_partitions`) partitioning.
 pub(crate) fn compute_window_values(
+    q: &mut Q,
     spec: &ExecWindow,
     input: &WindowInput,
     partitions: &[Vec<usize>],
+    lazy: Option<&LazyWindowCtx>,
 ) -> Result<Vec<Value>, ExecError> {
     let nrows = input.arg_vals.len();
     let mut result = vec![Value::Null; nrows];
     for idxs in partitions {
-        let vals = compute_partition(spec, input, idxs)?;
+        let vals = compute_partition(q, spec, input, idxs, lazy)?;
         for (j, &row_idx) in idxs.iter().enumerate() {
             result[row_idx] = vals[j].clone();
         }
@@ -1969,9 +2728,11 @@ pub(crate) fn partition_sum_int_cat(input: &WindowInput, idxs: &[usize]) -> Opti
 /// `idxs` are input-row indices in partition order; returns one value
 /// per position.
 pub(crate) fn compute_partition(
+    q: &mut Q,
     spec: &ExecWindow,
     input: &WindowInput,
     idxs: &[usize],
+    lazy: Option<&LazyWindowCtx>,
 ) -> Result<Vec<Value>, ExecError> {
     let n = idxs.len();
     let mut out = vec![Value::Null; n];
@@ -1994,6 +2755,31 @@ pub(crate) fn compute_partition(
             .and_then(|v| v.get(k))
             .cloned()
             .unwrap_or(Value::Null)
+    };
+    // v2.51: like `arg`, but for a lazy first argument (volatile or
+    // subplan-bearing — see WindowInput::lazy_arg0) the value is
+    // evaluated fresh against the target row's scope on every
+    // access, exactly as PG19's WinGetFuncArg* seeks re-evaluate
+    // when the not-null info cache is disabled. The navigation
+    // arms' access patterns are sequential single evaluations in
+    // scan order, so routing their reads through here reproduces
+    // PG19's evaluation counts (observable via nextval).
+    let mut arg_eval = |pos: usize, k: usize| -> Result<Value, ExecError> {
+        if input.lazy_arg0 && k == 0 {
+            if let Some(ctx) = lazy {
+                let row = &ctx.rows[idxs[pos]];
+                let frame = Scope {
+                    schema: ctx.schema,
+                    row: &row.cells,
+                    prov: None,
+                };
+                let mut scopes: Vec<Scope> = Vec::with_capacity(ctx.outer.len() + 1);
+                scopes.extend_from_slice(ctx.outer);
+                scopes.push(frame);
+                return eval_expr(q, &scopes, &spec.args[0]);
+            }
+        }
+        Ok(arg(pos, k))
     };
     match &spec.func {
         WindowFunc::RowNumber => {
@@ -2045,10 +2831,16 @@ pub(crate) fn compute_partition(
         }
         WindowFunc::Ntile => {
             let k_val = arg(0, 0);
+            // v2.51: PG19 window_ntile — a NULL argument (evaluated
+            // once, on the partition's first row) makes every row's
+            // result NULL, per spec; it is not an error.
+            if matches!(k_val, Value::Null) {
+                return Ok(out);
+            }
             let k = match k_val {
-                Value::Int(i) => i as usize,
+                Value::SmallInt(i) => i.max(0) as usize,
+                Value::Int(i) => i.max(0) as usize,
                 Value::BigInt(i) => i.max(0) as usize,
-                Value::Null => return Err(exec_err("22004", "ntile argument must not be null")),
                 _ => return Err(exec_err("22003", "ntile argument must be an integer")),
             };
             if k == 0 {
@@ -2080,45 +2872,53 @@ pub(crate) fn compute_partition(
                 } else {
                     Value::Int(1)
                 };
+                // v2.51: PG19 leadlag_common — a NULL offset makes
+                // the result NULL (not an error), and a negative
+                // offset simply navigates in the opposite direction
+                // (lead with offset -1 behaves as lag with offset 1).
+                if matches!(off_val, Value::Null) {
+                    out[j] = Value::Null;
+                    continue;
+                }
                 let off: i64 = match off_val {
+                    Value::SmallInt(i) => i as i64,
                     Value::Int(i) => i as i64,
                     Value::BigInt(i) => i,
-                    Value::Null => {
-                        return Err(exec_err("22004", "lag/lead offset must not be null"));
-                    }
                     _ => return Err(exec_err("22003", "lag/lead offset must be an integer")),
                 };
-                if off < 0 {
-                    return Err(exec_err("22003", "lag/lead offset must not be negative"));
-                }
                 let default = if input.arg_vals.get(idxs[j]).map(|v| v.len()).unwrap_or(0) > 2 {
                     arg(j, 2)
                 } else {
                     Value::Null
                 };
-                if ignore_nulls && off == 0 {
+                // v2.51: the signed displacement PG computes with
+                // (lag: -off, lead: +off); a negative user offset
+                // flips the navigation direction.
+                let relpos: i64 = if is_lag { -off } else { off };
+                if ignore_nulls && relpos == 0 {
                     // PG19 nodeWindowAgg.c: null treatment is disabled
                     // for relpos == 0 — the current row's own value is
                     // returned, NULL or not.
-                    out[j] = arg(j, 0);
+                    out[j] = arg_eval(j, 0)?;
                     continue;
                 }
                 if ignore_nulls {
                     // Walk strictly away from j in the navigation
                     // direction, counting only rows whose value is
-                    // non-NULL; the off-th such row supplies the
+                    // non-NULL; the |relpos|-th such row supplies the
                     // value (the current row's own nullness is
                     // irrelevant — PG counts preceding/following
                     // non-null rows).
-                    let step: i64 = if is_lag { -1 } else { 1 };
+                    let step: i64 = relpos.signum();
+                    let want: i64 = relpos.abs();
                     let mut seen: i64 = 0;
                     let mut found: Option<Value> = None;
                     let mut p = j as i64 + step;
                     while p >= 0 && (p as usize) < n {
-                        let v = arg(p as usize, 0);
+                        let v = arg_eval(p as usize, 0)?;
                         if !matches!(v, Value::Null) {
                             seen += 1;
-                            if seen == off {
+                            if seen == want {
                                 found = Some(v);
                                 break;
                             }
@@ -2128,13 +2928,9 @@ pub(crate) fn compute_partition(
                     out[j] = found.unwrap_or(default);
                     continue;
                 }
-                let target = if is_lag {
-                    (j as i64) - off
-                } else {
-                    (j as i64) + off
-                };
+                let target = (j as i64) + relpos;
                 out[j] = if target >= 0 && (target as usize) < n {
-                    arg(target as usize, 0)
+                    arg_eval(target as usize, 0)?
                 } else {
                     default
                 };
@@ -2151,7 +2947,7 @@ pub(crate) fn compute_partition(
                 if s <= e {
                     for p in s..=e {
                         if !frame_excluded(&spec.exclusion, &peer_id, j, p) {
-                            let cand = arg(p, 0);
+                            let cand = arg_eval(p, 0)?;
                             if ignore_nulls && matches!(cand, Value::Null) {
                                 continue;
                             }
@@ -2173,7 +2969,7 @@ pub(crate) fn compute_partition(
                 if s <= e {
                     for p in (s..=e).rev() {
                         if !frame_excluded(&spec.exclusion, &peer_id, j, p) {
-                            let cand = arg(p, 0);
+                            let cand = arg_eval(p, 0)?;
                             if ignore_nulls && matches!(cand, Value::Null) {
                                 continue;
                             }
@@ -2189,14 +2985,27 @@ pub(crate) fn compute_partition(
             let ignore_nulls = spec.null_treatment == NullTreatment::Ignore;
             for j in 0..n {
                 let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
-                let nth = match arg(j, 1) {
+                // v2.51: PG19 window_nth_value — the offset argument
+                // is evaluated per row (WinGetFuncArgCurrent) BEFORE
+                // the frame is consulted: NULL yields a NULL result,
+                // and nth <= 0 is 22003 "argument of nth_value must
+                // be greater than zero" even for an empty frame.
+                let nth = match arg_eval(j, 1)? {
+                    Value::SmallInt(i) => i as i64,
                     Value::Int(i) => i as i64,
                     Value::BigInt(i) => i,
                     Value::Null => {
-                        return Err(exec_err("22004", "nth_value argument must not be null"));
+                        out[j] = Value::Null;
+                        continue;
                     }
                     _ => return Err(exec_err("22003", "nth_value argument must be an integer")),
                 };
+                if nth <= 0 {
+                    return Err(exec_err(
+                        "22003",
+                        "argument of nth_value must be greater than zero",
+                    ));
+                }
                 // v1.31: PG19 HEAD adjustment — the nth non-excluded row
                 // of the frame. v2.39: with IGNORE NULLS, only
                 // non-NULL rows count toward n.
@@ -2207,7 +3016,7 @@ pub(crate) fn compute_partition(
                         if frame_excluded(&spec.exclusion, &peer_id, j, p) {
                             continue;
                         }
-                        let cand = arg(p, 0);
+                        let cand = arg_eval(p, 0)?;
                         if ignore_nulls && matches!(cand, Value::Null) {
                             continue;
                         }

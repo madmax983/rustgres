@@ -180,11 +180,13 @@ fn v239_named_window_override_errors() {
         "SELECT name, sum(sal) OVER w FROM emp \
          WINDOW w AS (ORDER BY sal ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY sal, name",
     );
-    // sal order: 50,100,150,200,300,NULL(b),NULL(f); running pairs,
-    // with the all-NULL frame of the last row summing to NULL.
+    // sal order: 50,100,150,200,300,NULL(b),NULL(f); running pairs.
+    // v2.51: PG's qsort places f before b among the NULL peers
+    // (verified against real PostgreSQL), so b's frame is
+    // (NULL,NULL) -> NULL and f's is (300,NULL) -> 300.
     assert_eq!(
         col(&rows, 1),
-        vec!["50", "150", "250", "350", "500", "300", "NULL"]
+        vec!["50", "150", "250", "350", "500", "NULL", "300"]
     );
 }
 
@@ -385,11 +387,14 @@ fn v239_frame_offset_cast_expr() {
          FROM emp ORDER BY sal NULLS LAST, name",
     );
     // Ordered by sal: 50,100,150,200,300,NULL(b),NULL(f); sum skips
-    // NULL inputs, so b's frame (200,300,NULL) is 500 and f's
-    // (300,NULL,NULL) is 300.
+    // NULL inputs. v2.51 correction: PG19's window sort is the
+    // unstable Bentley–McIlroy qsort, which places f before b
+    // among the NULL peers (verified against real PostgreSQL), so
+    // f's frame (200,300,NULL) is 500 and b's (300,NULL,NULL) is
+    // 300 — the pre-v2.51 stable sort gave the reverse assignment.
     assert_eq!(
         col(&rows, 1),
-        vec!["50", "150", "300", "450", "650", "500", "300"]
+        vec!["50", "150", "300", "450", "650", "300", "500"]
     );
 }
 
@@ -401,9 +406,11 @@ fn v239_frame_offset_subquery_and_arith() {
         "SELECT name, sum(sal) OVER (ORDER BY sal ROWS BETWEEN (SELECT 1) + 1 PRECEDING AND CURRENT ROW) \
          FROM emp ORDER BY sal NULLS LAST, name",
     );
+    // v2.51: NULL-peer order per PG's qsort (see
+    // v239_frame_offset_cast_expr): f precedes b.
     assert_eq!(
         col(&rows, 1),
-        vec!["50", "150", "300", "450", "650", "500", "300"]
+        vec!["50", "150", "300", "450", "650", "300", "500"]
     );
 }
 
@@ -416,13 +423,18 @@ fn v239_frame_offset_huge_following_saturates() {
         "SELECT count(*) OVER (ORDER BY sal ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING) \
          FROM emp ORDER BY sal NULLS LAST, name",
     );
-    assert_eq!(col(&rows, 0), vec!["7", "6", "5", "4", "3", "2", "1"]);
+    // v2.51: among the NULL-sal peers PG's qsort orders f before
+    // b, so b (displayed first by name) has 1 row from itself on,
+    // f has 2.
+    assert_eq!(col(&rows, 0), vec!["7", "6", "5", "4", "3", "1", "2"]);
     let rows = q(
         &mut eng,
         "SELECT count(*) OVER (ORDER BY sal ROWS BETWEEN 9223372036854775807 PRECEDING AND CURRENT ROW) \
          FROM emp ORDER BY sal NULLS LAST, name",
     );
-    assert_eq!(col(&rows, 0), vec!["1", "2", "3", "4", "5", "6", "7"]);
+    // v2.51: same NULL-peer qsort order — f is the 6th row of the
+    // partition, b the 7th (display by name shows b first).
+    assert_eq!(col(&rows, 0), vec!["1", "2", "3", "4", "5", "7", "6"]);
 }
 
 #[test]
