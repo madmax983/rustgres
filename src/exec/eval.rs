@@ -6463,8 +6463,8 @@ pub(crate) fn eval_cmp_enum(
     else {
         return Ok(None);
     };
-    let labels = enum_type_labels(&q.eng.db, &tname).unwrap_or_default();
-    let (Some(pa), Some(pb)) = (enum_label_pos(&labels, la), enum_label_pos(&labels, lb)) else {
+    let labels = enum_type_labels_ref(&q.eng.db, &tname).unwrap_or(&[]);
+    let (Some(pa), Some(pb)) = (enum_label_pos(labels, la), enum_label_pos(labels, lb)) else {
         // A stored/cast value that is not a label cannot occur for
         // validated data; fall through rather than guess.
         return Ok(None);

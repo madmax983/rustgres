@@ -2,6 +2,136 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: enum comparisons (`WHERE`/`ORDER BY`) deep-clone the full label list on every row — fix — 2026-11-29
+
+### Workload
+
+New harness, `benches/profile_enum_cmp.py` (self-contained
+launch-under-valgrind pattern, same as `profile_catalog_scan.py`): an
+8-label status-like `CREATE TYPE mood AS ENUM (...)` column on a
+table, bulk-loaded with `--rows` rows, then driven through `--queries`
+rounds each running one `SELECT * FROM enum_t WHERE status = '<label>'`
+and one `SELECT * FROM enum_t ORDER BY status` over the real wire
+protocol. v2.50 (ENUM SUBSTRATE, 2026-11-28) added position-ordered
+enum comparisons (`src/exec/eval.rs::eval_cmp_enum`) and `ORDER BY`
+support (`src/exec/orderby.rs`) but neither had been profiled — a
+status/category enum filtered or sorted on is one of the most common
+real-world enum usages (order status, task state, log level), and
+both access patterns call the per-row comparison path: `WHERE` once
+per row, `ORDER BY` O(n log n) times during the sort, so the harness
+is dominated by per-compare cost rather than one-time DDL/INSERT
+setup.
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--rows 2000 --queries 20`, kept log
+`benches/profiles/callgrind.out.enumcmp-base-n2000q20-2026-11-29`
+(total Ir 3,392,622,631 / annotate PROGRAM TOTALS 3,392,622,636):
+`callgrind_annotate --auto=no --threshold=100`, every self-cost line
+whose type mentions `(String, f32)` (the `enum_labels: Vec<(String,
+f32)>` element type) or that belongs to
+`enum_type_labels`/`enum_label_pos`/`enum_operand_type` sums to
+704,921,264 Ir — **20.78%** of the whole profile, comfortably over
+the 5% floor. The leading lines: `<(String, f32) as
+[_]>::to_vec_in::ConvertVec>::to_vec` (2.70%, the clone itself),
+`Iter<(String, f32)>::position::<enum_label_pos::{closure#0}>`
+(2.67%, the linear scan after the clone), `Enumerate<Iter<(String,
+f32)>>::next` (2.35%), plus `malloc`/`free`/`_int_malloc`/`_int_free`
+(totalling ~16% self-cost across the whole profile, the bulk of it
+this clone's allocation/deallocation traffic) — i.e. most of the
+cost is the clone and its upkeep, not the lookup itself.
+
+### Hypothesis
+
+`enum_type_labels(db, name) -> Option<Vec<(String, f32)>>`
+(`src/exec/ddl_types.rs`) deep-clones the type's whole ordered label
+list — one `Vec` allocation plus one `String` allocation per label —
+on every call, then the caller only ever does a read-only
+`enum_label_pos(&labels, ...)` lookup into it and drops it
+immediately. Three call sites run this once *per row*: `eval_cmp_enum`
+(the generic binary-comparison path, for every `WHERE`/join predicate
+row), the `ORDER BY` sort comparator in `apply_order`, and
+`enum_validate_label` (which `eval_cmp_enum` also calls, once per row,
+to validate an untyped literal operand against the column's enum
+type). None of these three needs ownership — the label list is only
+read before the function returns — so a borrowing accessor removes
+the clone (and the allocator traffic it drives) without changing
+which label wins any comparison.
+
+### Change
+
+`src/exec/ddl_types.rs`: added `enum_type_labels_ref<'a>(db: &'a
+Database, name: &str) -> Option<&'a [(String, f32)]>`, the borrowing
+counterpart of `enum_type_labels` (`db.find_type(name)?.enum_labels
+.as_deref()` instead of `.clone()`), and switched
+`enum_validate_label`'s internal lookup to it. `src/exec/eval.rs`:
+`eval_cmp_enum` now calls `enum_type_labels_ref(...).unwrap_or(&[])`
+instead of `enum_type_labels(...).unwrap_or_default()`.
+`src/exec/orderby.rs`: the `ORDER BY` sort comparator does the same
+swap. The owning `enum_type_labels` is kept as-is and still used by
+`enum_add_value`/`enum_rename_value` (ALTER TYPE, which mutate a local
+copy of the label list — infrequent DDL, not worth touching) and by
+`eval_enum_support_func`/`agg.rs`'s MIN/MAX (which hold the labels
+across a nested `eval_expr` call that needs `&mut Q`, so borrowing
+would fight the borrow checker for a call site that isn't in the
+per-row hot path measured here — out of scope this round). Behavior
+is unchanged: same label list, same position lookup, same comparison
+result — only whether the lookup borrows or clones to get there.
+
+### Measurement
+
+Same harness, same machine, same session. Callgrind (`Ir`),
+`benches/profile_enum_cmp.py --tool callgrind`:
+
+| rows | queries | before `Ir` | after `Ir` | delta |
+|---|---|---|---|---|
+| 500 | 30 | 1,207,273,696 | 727,484,291 | **-39.74%** |
+| 1000 | 30 | 2,335,614,768 | 1,406,838,485 | **-39.77%** |
+| 2000 | 30 | 4,957,339,131 | 2,921,170,023 | **-41.07%** |
+| 2000 | 20 (kept log) | 3,392,622,631 | 2,033,174,638 | -40.07% |
+
+dhat (`--rows 2000 --queries 20`, summed `tb`/`tbk` over `pps`, kept
+logs
+`benches/profiles/dhat.out.enumcmp-{base,after}-n2000q20-2026-11-29`):
+
+| counter | before | after | delta |
+|---|---|---|---|
+| total bytes | 138,257,047 | 39,376,727 | **-71.52%** |
+| total blocks | 3,180,603 | 291,243 | **-90.84%** |
+
+Both counters clear the impact floor by a wide margin, consistent
+across all three row sizes (not a one-off/noise artifact).
+
+`cargo build`: clean. `cargo fmt --all`: clean (no diff beyond the
+edit). `cargo test --all-features`: 1593/1593 passed, unchanged — no
+test expectations changed, since behavior is identical, only the
+label-list lookup moved from clone to borrow. `cargo clippy
+--all-targets --all-features -- -D warnings`: 1704 pre-existing
+errors on both the parent commit and this one (confirmed via `git
+stash`, compared by exact count — this codebase does not pass `-D
+warnings` clippy as a whole on this toolchain, the same
+toolchain/lint-version mismatch noted in every prior Bolt entry in
+this file), zero new lints on the changed lines (confirmed by diffing
+warnings on `src/exec/ddl_types.rs`/`eval.rs`/`orderby.rs` before and
+after — the only warning touching an edited line,
+`orderby.rs:280`/`283`'s "this if statement can be collapsed", is
+on the pre-existing surrounding `if let` nesting, unchanged by this
+diff, and present before it too).
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_enum_cmp.py --tool callgrind --sizes --queries 30
+python3 benches/profile_enum_cmp.py --tool callgrind --rows 2000 --queries 20 \
+    --keep-log /tmp/cg.out
+python3 benches/profile_enum_cmp.py --tool dhat --rows 2000 --queries 20
+```
+Before numbers: check out the parent commit (the harness-only
+baseline) and repeat; after numbers: check out this commit and
+repeat.
+
 ## Bolt: `compute_generated_columns` rebuilds its eval schema and clones the generation expression on every row of a batch INSERT — fix — 2026-11-28
 
 ### Workload

@@ -280,9 +280,9 @@ pub(crate) fn apply_order(
                 if let (Value::Text(la) | Value::BpChar(la), Value::Text(lb) | Value::BpChar(lb)) =
                     (va, vb)
                 {
-                    if let Some(labels) = enum_type_labels(&q.eng.db, tname) {
+                    if let Some(labels) = enum_type_labels_ref(&q.eng.db, tname) {
                         if let (Some(pa), Some(pb)) =
-                            (enum_label_pos(&labels, la), enum_label_pos(&labels, lb))
+                            (enum_label_pos(labels, la), enum_label_pos(labels, lb))
                         {
                             let mut ord = pa.cmp(&pb);
                             if term.desc {
