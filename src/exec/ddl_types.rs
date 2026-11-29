@@ -281,6 +281,17 @@ pub(crate) fn enum_type_labels(db: &Database, name: &str) -> Option<Vec<(String,
     db.find_type(name).and_then(|st| st.enum_labels.clone())
 }
 
+/// Borrowing counterpart of `enum_type_labels` for per-row hot paths
+/// (comparisons, ORDER BY, label validation): every row/compare would
+/// otherwise deep-clone the full `(String, f32)` label list just to
+/// look up one position.
+pub(crate) fn enum_type_labels_ref<'a>(
+    db: &'a Database,
+    name: &str,
+) -> Option<&'a [(String, f32)]> {
+    db.find_type(name).and_then(|st| st.enum_labels.as_deref())
+}
+
 /// Position of `label` in the enum's sort order (0-based), if present.
 pub(crate) fn enum_label_pos(labels: &[(String, f32)], label: &str) -> Option<usize> {
     labels.iter().position(|(l, _)| l == label)
@@ -324,9 +335,9 @@ pub(crate) fn enum_validate_label(
     type_name: &str,
     label: &str,
 ) -> Result<(), ExecError> {
-    let labels = enum_type_labels(db, type_name)
+    let labels = enum_type_labels_ref(db, type_name)
         .ok_or_else(|| exec_err("42704", format!("type \"{}\" does not exist", type_name)))?;
-    if label.len() >= 64 || enum_label_pos(&labels, label).is_none() {
+    if label.len() >= 64 || enum_label_pos(labels, label).is_none() {
         return Err(exec_err(
             "22P02",
             format!("invalid input value for enum {}: \"{}\"", type_name, label),
