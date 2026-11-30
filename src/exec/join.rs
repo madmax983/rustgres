@@ -274,6 +274,88 @@ pub(crate) fn hash_join_keys(
     Some(keys)
 }
 
+/// v2.52: for a CROSS (comma) join, derive an extra join predicate from
+/// the query's WHERE conjuncts that reference both sides. A comma join
+/// otherwise materializes the full Cartesian product and lets the
+/// post-join WHERE discard nearly all of it — for three partitioned
+/// tables of a few hundred rows each that is ~10^7 wide rows, which
+/// blew the 30s statement timeout (and the server's memory) on the
+/// partition_join N-way queries (`plt1, plt2, plt1_e` with
+/// `t1.b = t2.b AND t1.c = t2.c AND ltrim(t3.c, 'A') = t1.c`).
+/// A conjunct qualifies only when every column reference is qualified,
+/// names a qualifier of exactly one side, and at least one reference
+/// hits each side; volatile conjuncts and anything `pushable_columns`
+/// cannot see through (subqueries, whole-row refs, CASE, ...) are left
+/// out. The full WHERE still applies after the join, so using a
+/// conjunct here is purely a pre-filter — never a changed result.
+pub(crate) fn cross_join_pred(
+    db: &Database,
+    where_: Option<&Expr>,
+    lschema: &[QCol],
+    rschema: &[QCol],
+) -> Option<Expr> {
+    let w = where_?;
+    let lquals: HashSet<&str> = lschema.iter().map(|c| c.qual.as_str()).collect();
+    let rquals: HashSet<&str> = rschema.iter().map(|c| c.qual.as_str()).collect();
+    let mut pred: Option<Expr> = None;
+    for c in split_conjuncts(w) {
+        if expr_is_volatile(db, c) {
+            continue;
+        }
+        let mut cols = Vec::new();
+        if !pushable_columns(c, &mut cols) {
+            continue;
+        }
+        // System columns (tableoid/ctid/xmin/...) are not schema
+        // columns: they resolve per row from provenance via a fallback
+        // in eval, so a borrowed predicate containing one cannot be
+        // pre-resolved or hash-keyed (it raises 42703 against the
+        // schema). Leave such conjuncts to the post-join WHERE, which
+        // evaluates them with provenance attached. (Found by the
+        // v2.52 full run: inherit's `a.tableoid = pg_class.oid`.)
+        if cols.iter().any(|(_, n)| {
+            matches!(
+                n.as_str(),
+                "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
+            )
+        }) {
+            continue;
+        }
+        let mut has_l = false;
+        let mut has_r = false;
+        let mut ok = true;
+        for (q, _) in &cols {
+            let Some(qq) = q else {
+                ok = false;
+                break;
+            };
+            match (lquals.contains(qq.as_str()), rquals.contains(qq.as_str())) {
+                (true, false) => has_l = true,
+                (false, true) => has_r = true,
+                // Outer-scope qualifier, or a qualifier present on both
+                // sides (e.g. the empty merged-column qualifier): the
+                // conjunct is not a clean two-side predicate here.
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || !has_l || !has_r {
+            continue;
+        }
+        pred = Some(match pred {
+            None => c.clone(),
+            Some(p) => Expr::And(Box::new(p), Box::new(c.clone())),
+        });
+    }
+    let pred = pred?;
+    if !join_fast_path(&pred, lschema, rschema) {
+        return None;
+    }
+    Some(pred)
+}
+
 /// v0.93: run the hash equi-join. Builds the hash table over the right
 /// rows, then probes in left-row order; every candidate pair is
 /// re-checked against the full ON predicate `pred` (the same two-frame
@@ -4551,8 +4633,33 @@ pub(crate) fn build_source(
             alias,
             col_aliases,
         } => {
+            // v2.52: WHERE pushdown must not cross an outer-join
+            // boundary into the side that join null-extends. A conjunct
+            // referencing only the left subtree is still pushed within
+            // it when this join preserves the left side (INNER/CROSS/
+            // LEFT), but under RIGHT/FULL the left rows can be replaced
+            // by NULL extension, where a non-strict conjunct such as
+            // `coalesce(t1.a, 0) % 5 != 3` evaluates differently than on
+            // the real rows: filtering the subtree first would remove
+            // rows the FULL JOIN must match against, and their partners
+            // would reappear as null-extended rows that pass the
+            // post-join WHERE (the plt1_adv/plt2_adv/plt3_adv FULL JOIN
+            // returning 25 rows instead of 15). Symmetrically for the
+            // right side under LEFT/FULL. The full WHERE still applies
+            // after the join, so withholding it here is only a lost
+            // optimization, never a changed result.
+            let left_where = if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                None
+            } else {
+                where_
+            };
+            let right_where = if matches!(kind, JoinKind::Left | JoinKind::Full) {
+                None
+            } else {
+                where_
+            };
             let (lschema0, mut lrows0) = build_source(
-                q, outer, left, where_, need_prov, for_update, any_lock, None, None, prefix,
+                q, outer, left, left_where, need_prov, for_update, any_lock, None, None, prefix,
             )?;
             // v1.10: LATERAL evaluation. PG19 (`LATERAL_P
             // select_with_parens` / `LATERAL_P func_table`) evaluates a
@@ -4719,7 +4826,16 @@ pub(crate) fn build_source(
                 );
             }
             let (rschema0, rrows0) = build_source(
-                q, outer, right, where_, need_prov, for_update, any_lock, None, None, prefix,
+                q,
+                outer,
+                right,
+                right_where,
+                need_prov,
+                for_update,
+                any_lock,
+                None,
+                None,
+                prefix,
             )?;
             // v0.23: resolve merged columns and the output layout (shared
             // with the describe path so both agree exactly).
@@ -4816,7 +4932,21 @@ pub(crate) fn build_source(
             // pair) — correctness is never at risk.
             let mut rows = Vec::new();
             let is_cross = *kind == JoinKind::Cross;
-            let on_pred: Option<&Expr> = if is_cross { None } else { on_expr.as_ref() };
+            // v2.52: a comma join with no ON/USING of its own borrows
+            // the both-sides WHERE conjuncts as a join predicate (see
+            // `cross_join_pred`); the full WHERE is re-applied after
+            // the join by the caller, so this only prunes pairs early
+            // (and enables the hash path below for equi conjuncts).
+            let cross_pred: Option<Expr> = if is_cross && on_expr.is_none() {
+                cross_join_pred(&q.eng.db, where_, &lschema, &rschema)
+            } else {
+                None
+            };
+            let on_pred: Option<&Expr> = if is_cross {
+                cross_pred.as_ref()
+            } else {
+                on_expr.as_ref()
+            };
             // v0.20.1: native preservation flags — LEFT keeps unmatched
             // left rows, RIGHT keeps unmatched right rows, FULL keeps
             // both, INNER/CROSS keep neither.
@@ -4824,7 +4954,16 @@ pub(crate) fn build_source(
             let preserve_right = matches!(kind, JoinKind::Right | JoinKind::Full);
             // v0.20: RIGHT/FULL JOIN track which right rows matched.
             let mut matched_right = vec![false; rrows.len()];
-            let fast = is_cross || on_pred.map_or(false, |p| join_fast_path(p, &lschema, &rschema));
+            let fast = if is_cross {
+                // No borrowed predicate: every pair is kept, as before.
+                // With one, it was already fast-path checked at
+                // construction; re-checking is cheap insurance.
+                cross_pred
+                    .as_ref()
+                    .map_or(true, |p| join_fast_path(p, &lschema, &rschema))
+            } else {
+                on_pred.map_or(false, |p| join_fast_path(p, &lschema, &rschema))
+            };
             // Pre-resolve the ON predicate's column references once: the
             // scope shape is fixed for the whole loop, so per-pair name
             // resolution is pure overhead (~20% of join instructions per
@@ -4853,8 +4992,11 @@ pub(crate) fn build_source(
             // reads. A runtime `None` (unexpected value variant) falls
             // back to the nested loop below — correctness never depends
             // on the hash path succeeding.
+            // v2.52: a CROSS join may also take the hash path, but only
+            // on a borrowed WHERE predicate (`cross_pred`): a plain
+            // Cartesian product has no predicate to hash on.
             let hash_keys: Option<Vec<(usize, usize, HashFam)>> =
-                if *kind == JoinKind::Inner && fast && !is_cross {
+                if fast && (*kind == JoinKind::Inner || cross_pred.is_some()) {
                     on_fast.and_then(|p| hash_join_keys(p, outer.len(), &lschema, &rschema))
                 } else {
                     None

@@ -4471,8 +4471,8 @@ pub(crate) fn match_hashable_in(sub: &SelectStmt) -> Option<Vec<(String, String)
 /// the subquery's own single range: qualified refs must name the inner
 /// qualifier, and unqualified refs must name one of the inner table's
 /// own columns (the innermost scope wins, so they resolve inside).
-/// Nested subqueries fail closed — they could correlate past the inner
-/// range to an outer scope.
+/// v2.52: nested subqueries are walked through with the same checks
+/// (see the match arm below) instead of failing closed.
 pub(crate) fn subquery_refs_only_inner(
     q: &Q,
     sub: &SelectStmt,
@@ -4509,11 +4509,25 @@ pub(crate) fn subquery_refs_only_inner(
                     ok = false;
                 }
             }
-            Expr::ScalarSub(_)
-            | Expr::ArraySubquery(_)
-            | Expr::InSub { .. }
-            | Expr::Exists { .. }
-            | Expr::ResolvedCol { .. } => {
+            // v2.52: nested subqueries no longer fail closed by their
+            // mere presence. The walker descends into them, and every
+            // column reference inside is still checked against this
+            // level's tables/columns: a reference escaping to the real
+            // outer query must name a qualifier (or, unqualified, a
+            // column) that this level does not provide, which fails
+            // the check. A reference naming this level's qualifier
+            // resolves here at runtime too (innermost scope wins), and
+            // one naming only the nested level's own tables is
+            // internal to the materialized execution either way — so
+            // the subquery as a whole still cannot observe the outer
+            // scopes, which is all the once-per-statement
+            // materialization requires. This makes chained IN
+            // subqueries (the partition_join three-level
+            // `t1.a IN (SELECT t1.b ... IN (SELECT ...))` shape, where
+            // every level shadows the same alias) hashable at every
+            // level instead of re-running the middle query per outer
+            // row and the inner query per middle row.
+            Expr::ResolvedCol { .. } => {
                 ok = false;
             }
             _ => {}

@@ -1888,6 +1888,20 @@ pub(crate) fn eval_wholerow(scopes: &[Scope], qual: &str) -> Result<Value, ExecE
                 (c.name.clone(), sc.row[i].clone())
             })
             .collect();
+        // v2.52: a whole-row reference whose fields are all NULL is the
+        // SQL NULL datum, not a record of NULLs (PG19: a whole-row Var
+        // over a null-extended outer-join row yields NULL — the
+        // varnullingrels rule — and this engine's aggregate path has
+        // treated an all-NULL record as null since v0.73 via
+        // `value_is_null`). Rendering the record instead produced
+        // `(,,)` where PG prints an empty (NULL) field. The engine does
+        // not track null-extension provenance, so the rule is limited
+        // to multi-field records: a genuine single-field all-NULL
+        // record (e.g. `SELECT foo FROM (SELECT NULL) foo`) is a real
+        // record datum in PG and renders `()`, not NULL.
+        if fields.len() > 1 && fields.iter().all(|(_, v)| crate::storage::value_is_null(v)) {
+            return Ok(Value::Null);
+        }
         return Ok(Value::Record(fields));
     }
     Err(exec_err(
@@ -2459,18 +2473,41 @@ pub(crate) fn resolve_col(
                 if !sc.schema.iter().any(|c| c.qual == q) {
                     continue; // qualifier not in this scope: try outward
                 }
-                let mut found = None;
+                // v2.52: a visible column wins over hidden duplicates
+                // with the same (qual, name). The one real source of
+                // such duplicates is a nested USING/NATURAL join: the
+                // preserved hidden original of a merged key whose side
+                // column is itself a merged column carries the merged
+                // column's empty qualifier, so the schema holds both
+                // the visible merged column and a hidden copy as
+                // `("", name)`. PostgreSQL has a single namespace
+                // entry there (the merged column), so a qualified
+                // reference (e.g. the next USING level's generated
+                // equality, whose left column has an empty qualifier)
+                // resolves to it instead of raising 42702. Hidden-only
+                // matches keep the old first-match/ambiguity behavior.
+                let mut vis: Vec<usize> = Vec::new();
+                let mut hid: Vec<usize> = Vec::new();
                 for (ci, c) in sc.schema.iter().enumerate() {
                     if c.qual == q && c.name == name {
-                        if found.is_some() {
-                            return Err(exec_err(
-                                "42702",
-                                format!("column reference \"{}.{}\" is ambiguous", q, name),
-                            ));
+                        if c.hidden {
+                            hid.push(ci);
+                        } else {
+                            vis.push(ci);
                         }
-                        found = Some(ci);
                     }
                 }
+                let found = match (vis.len(), hid.len()) {
+                    (1, _) => Some(vis[0]),
+                    (0, 1) => Some(hid[0]),
+                    (0, 0) => None,
+                    _ => {
+                        return Err(exec_err(
+                            "42702",
+                            format!("column reference \"{}.{}\" is ambiguous", q, name),
+                        ));
+                    }
+                };
                 return found
                     .map(|ci| (si, ci))
                     .ok_or_else(|| exec_err("42703", format!("column {q}.{name} does not exist")));

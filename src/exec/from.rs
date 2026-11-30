@@ -674,10 +674,20 @@ pub(crate) fn join_fast_path(on: &Expr, lschema: &[QCol], rschema: &[QCol]) -> b
     let mut refs = Vec::new();
     collect_column_refs(on, &mut refs);
     refs.iter().all(|(q, name)| {
+        // v2.52: count like `resolve_col` resolves — a visible match
+        // shadows hidden duplicates of the same (qual, name) (nested
+        // USING merged-key originals), and unqualified references never
+        // see hidden columns at all. Counting the hidden copies made
+        // chained USING joins take the slow path (and, before the
+        // resolve_col fix, raise a spurious 42702).
         let count = |s: &[QCol]| {
-            s.iter()
-                .filter(|c| c.name == *name && q.as_deref().map_or(true, |qq| c.qual == qq))
-                .count()
+            let m = |c: &QCol| c.name == *name && q.as_deref().map_or(true, |qq| c.qual == qq);
+            let vis = s.iter().filter(|c| !c.hidden && m(c)).count();
+            if vis > 0 || q.is_none() {
+                vis
+            } else {
+                s.iter().filter(|c| c.hidden && m(c)).count()
+            }
         };
         count(lschema) + count(rschema) < 2
     })
