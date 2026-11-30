@@ -1343,6 +1343,7 @@ pub(crate) fn resolve_frame(
     idxs: &[usize],
     pos: usize,
     peer_id: &[usize],
+    cursor: &mut RangeFrameCursor,
 ) -> Result<(usize, usize), ExecError> {
     let n = idxs.len();
     if n == 0 {
@@ -1527,7 +1528,31 @@ pub(crate) fn resolve_frame(
             }
         }
     }
-    range_offset_frame(spec, input, idxs, pos, peer_id, &start, &end, &cur)
+    range_offset_frame(spec, input, idxs, pos, peer_id, &start, &end, &cur, cursor)
+}
+
+/// Bolt: incremental state for `range_offset_frame`'s head/tail scans
+/// across one partition. PG19's own `update_frameheadpos` /
+/// `update_frametailpos` never rescan from the partition start: for a
+/// fixed (non-volatile-per-row) offset, the head and tail indices are
+/// monotonically non-decreasing as `pos` advances (the order-key
+/// sequence is monotonic in the ORDER BY direction, so the `cur ±
+/// offset` threshold moves the same way regardless of ASC/DESC, and
+/// NULLs sit in one contiguous run at a fixed end of that sequence).
+/// Each `resolve_frame` call for the same spec+partition therefore
+/// resumes the scan from the previous call's result instead of
+/// restarting at 0, turning the former O(n) rescan per row (O(n^2)
+/// per partition) into an amortized O(1) per row.
+#[derive(Default)]
+pub(crate) struct RangeFrameCursor {
+    head: usize,
+    tail: i64,
+}
+
+impl RangeFrameCursor {
+    pub(crate) fn new() -> Self {
+        Self { head: 0, tail: -1 }
+    }
 }
 
 /// v2.51: resolve a RANGE frame with at least one offset bound by
@@ -1543,6 +1568,7 @@ pub(crate) fn range_offset_frame(
     start: &FrameBound,
     end: &FrameBound,
     cur: &Value,
+    cursor: &mut RangeFrameCursor,
 ) -> Result<(usize, usize), ExecError> {
     let n = idxs.len();
     let term = &spec.order_by[0];
@@ -1588,12 +1614,15 @@ pub(crate) fn range_offset_frame(
             }
             let off = eff_off(start, &input.off_start);
             let mut s = n as i64;
-            for p in 0..n {
+            let mut p = cursor.head.min(n);
+            while p < n {
                 if range_head_stops(key(p), cur, &off, sub, less, nulls_first)? {
                     s = p as i64;
                     break;
                 }
+                p += 1;
             }
+            cursor.head = s.max(0) as usize;
             s
         }
     };
@@ -1618,14 +1647,17 @@ pub(crate) fn range_offset_frame(
                 less = false;
             }
             let off = eff_off(end, &input.off_end);
-            let mut e = -1i64;
-            for p in 0..n {
+            let mut e = cursor.tail;
+            let mut p = (cursor.tail + 1).max(0) as usize;
+            while p < n {
                 if range_tail_advances(key(p), cur, &off, sub, less, nulls_first)? {
                     e = p as i64;
+                    p += 1;
                 } else {
                     break;
                 }
             }
+            cursor.tail = e;
             e
         }
     };
@@ -2748,6 +2780,12 @@ pub(crate) fn compute_partition(
             peer_id[i] = p;
         }
     }
+    // Bolt: shared across every `resolve_frame` call below (only one
+    // of the match arms' `for j in 0..n` loops runs per call, always
+    // in increasing `j` order), so a RANGE-offset frame's head/tail
+    // scan can resume where the previous row left off instead of
+    // rescanning the partition from 0 each time.
+    let mut range_cursor = RangeFrameCursor::new();
     let arg = |pos: usize, k: usize| -> Value {
         input
             .arg_vals
@@ -2940,7 +2978,7 @@ pub(crate) fn compute_partition(
             // v2.39: IGNORE NULLS additionally skips NULL-valued rows.
             let ignore_nulls = spec.null_treatment == NullTreatment::Ignore;
             for j in 0..n {
-                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                 // v1.31: PG19 `WindowGetFuncArgInFrame` HEAD adjustment —
                 // the first *non-excluded* row of the frame.
                 let mut v = Value::Null;
@@ -2962,7 +3000,7 @@ pub(crate) fn compute_partition(
         WindowFunc::LastValue => {
             let ignore_nulls = spec.null_treatment == NullTreatment::Ignore;
             for j in 0..n {
-                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                 // v1.31: PG19 TAIL adjustment — the last non-excluded
                 // row of the frame.
                 let mut v = Value::Null;
@@ -2984,7 +3022,7 @@ pub(crate) fn compute_partition(
         WindowFunc::NthValue => {
             let ignore_nulls = spec.null_treatment == NullTreatment::Ignore;
             for j in 0..n {
-                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                 // v2.51: PG19 window_nth_value — the offset argument
                 // is evaluated per row (WinGetFuncArgCurrent) BEFORE
                 // the frame is consulted: NULL yields a NULL result,
@@ -3072,7 +3110,7 @@ pub(crate) fn compute_partition(
                 // v1.29: with FILTER, count only the passing rows.
                 // v1.31: with EXCLUDE, count only the non-excluded rows.
                 for j in 0..n {
-                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                     let c = if s <= e {
                         (s..=e).filter(|&p| !filt(p) && !excl(j, p)).count() as i64
                     } else {
@@ -3084,7 +3122,7 @@ pub(crate) fn compute_partition(
                 let mut count: i64 = 0;
                 let mut next = 0usize;
                 for j in 0..n {
-                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                     debug_assert_eq!(s, 0);
                     while next <= e {
                         if !matches!(arg(next, 0), Value::Null) && !excl(j, next) {
@@ -3104,7 +3142,7 @@ pub(crate) fn compute_partition(
                 let mut any = false;
                 let mut next = 0usize;
                 for j in 0..n {
-                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                     debug_assert_eq!(s, 0);
                     while next <= e {
                         let v = arg(next, 0);
@@ -3133,7 +3171,7 @@ pub(crate) fn compute_partition(
                         .first()
                         .is_some_and(|a| expr_is_statically_array(a, None));
                 for j in 0..n {
-                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id)?;
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
                     // v1.90: windowed SQL/JSON constructor aggregates
                     // need their marker options and (for
                     // JSON_OBJECTAGG) both argument streams, which
