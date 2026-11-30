@@ -2,6 +2,98 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: RANGE-offset window frames rescan the partition from 0 on every row — fix — 2026-11-30
+
+### Workload
+
+New harness, `benches/profile_window_range.py` (self-contained
+launch-under-valgrind pattern): a single-partition time-series table
+(`sensor_t`, no `PARTITION BY`), bulk-loaded with `--rows` rows, then
+driven through `--queries` rounds of the textbook RANGE-offset moving
+aggregate — `sum(val) OVER (ORDER BY ts RANGE BETWEEN 300 PRECEDING
+AND CURRENT ROW)` — over the real wire protocol. v2.51 (WINDOW
+REMAINDER, 2026-11-29) added PG19 `in_range` RANGE-offset frame
+semantics (`src/exec/window.rs::range_offset_frame`) but it had never
+been profiled — a moving sum/average over a numeric or time axis is
+the standard real-world use of a RANGE-offset frame, and
+`resolve_frame` calls `range_offset_frame` once per output row, so the
+harness is dominated by the per-row frame-resolution cost rather than
+one-time DDL/INSERT setup.
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--rows 2000 --queries 10`, kept log
+`benches/profiles/callgrind.out.winrange-base-n2000q10-2026-11-30`
+(PROGRAM TOTALS Ir 16,679,187,497): `callgrind_annotate --auto=no
+--threshold=100`, the functions belonging to the per-row offset-frame
+scan sum to **38.63%** of the whole profile (`in_range` 17.51%,
+`in_range::{closure#1}` 8.58%, `range_head_stops` 5.81%,
+`range_offset_frame` 4.18%, `range_offset_frame::{closure#0}` 2.51%,
+`resolve_frame` 0.04%) — comfortably over the 5% floor, and the
+single largest cost in the workload.
+
+`--sizes` (rows=500/1000/2000) gives the growth curve directly from
+Ir: 1,289,732,764 / 4,591,526,535 / 16,875,124,040 — 3.56x then 3.68x
+per doubling of rows, matching O(n²) (a linear cost would show ~2x).
+
+### Hypothesis
+
+`range_offset_frame`'s doc comment already says it "simulat[es]
+PG19's frame head/tail scans", but the scans themselves restart from
+partition position 0 on every call: `for p in 0..n { if
+range_head_stops(...) { s = p; break } }` for the head, and the
+mirror-image loop for the tail. PG19's real `update_frameheadpos` /
+`update_frametailpos` never rescan from the start — for a fixed
+(non-volatile, evaluated once per partition) offset, the head and
+tail indices are monotonically non-decreasing as the current row
+advances: the order-key sequence is monotonic in the ORDER BY
+direction, so the `cur ± offset` threshold used by `in_range` moves
+the same way regardless of ASC/DESC, and NULLs sit in one contiguous
+run at a fixed end of that sequence. Resuming each scan from the
+previous call's result instead of 0 removes the O(n) rescan without
+changing which rows land in the frame.
+
+### Change
+
+`src/exec/window.rs`: added `RangeFrameCursor { head: usize, tail:
+i64 }`, created once per `compute_partition` call (one spec, one
+partition) and threaded through `resolve_frame` into
+`range_offset_frame`. The head scan now starts at `cursor.head`
+instead of `0`; the tail scan resumes at `cursor.tail + 1` instead of
+`0`. All seven `resolve_frame` call sites in `compute_partition` run
+a single `for j in 0..n` loop in increasing `j` order for one
+spec+partition, so each index is visited an amortized O(1) times
+across the whole partition instead of being rescanned by every row
+after it. `ROWS`/`GROUPS`/peer-based `RANGE` frames (closed-form
+position math, not an iterative scan) are untouched.
+
+### Measurement
+
+Same harness/workload, same machine, same session. `callgrind`
+(`Ir`), `--rows` 500/1000/2000, `--queries 10`:
+
+| rows | before Ir | after Ir | delta |
+|---|---|---|---|
+| 500 | 1,289,732,764 | 1,138,570,968 | -11.7% |
+| 1000 | 4,591,526,535 | 2,733,210,498 | -40.5% |
+| 2000 | 16,875,124,040 | 5,698,428,568 | -66.2% |
+
+Scaling per doubling of rows: before 3.56x / 3.68x (O(n²)); after
+2.40x / 2.08x (O(n), the fix's intended class). Kept after-log
+`benches/profiles/callgrind.out.winrange-after-n2000q10-2026-11-30`
+(PROGRAM TOTALS Ir 5,671,491,513): the same functions that summed to
+38.63% before now sum to well under 1% (`in_range` 17.51%->0.13%,
+`range_head_stops` 5.81%->0.04%, `range_offset_frame` 4.18%->0.09%,
+`resolve_frame` 0.04%->0.12%).
+
+Correctness: `cargo test --all-features` — 1602 passed, 0 failed,
+including the DESC/NULL/temporal/float RANGE-offset edge-case tests
+(`v239_range_offset_null_keys_peer_group`,
+`v251_range_offset_desc_and_overflow_edges`,
+`v251_range_temporal_and_infinite_interval_offsets`,
+`v251_range_float_nan_and_infinity_keys`).
+
 ## Bolt: enum comparisons (`WHERE`/`ORDER BY`) deep-clone the full label list on every row — fix — 2026-11-29
 
 ### Workload
