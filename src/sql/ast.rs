@@ -3156,6 +3156,9 @@ pub enum AlterAction {
     OfType {
         type_name: String,
     },
+    /// v2.54: ALTER TABLE name NOT OF (PG19 AT_NotOf — dissociates
+    /// a typed table from its type; 42809 when not typed).
+    NotOfType,
     AlterColumnDropDefault {
         name: String,
     },
@@ -4278,7 +4281,7 @@ pub(crate) fn build_table_def(
                             &c.name,
                             *nv,
                             *enf,
-                            !inherits.is_empty(),
+                            !inherits.is_empty() || has_like,
                             *noinh,
                         )?,
                         ColCon::References { name: n, tail } => def_add_fk(
@@ -4380,7 +4383,7 @@ pub(crate) fn build_table_def(
                     &mut def,
                     n.clone(),
                     cols,
-                    !inherits.is_empty(),
+                    !inherits.is_empty() || has_like,
                     *df,
                     *idf,
                     inc,
@@ -4394,7 +4397,7 @@ pub(crate) fn build_table_def(
                         n.clone(),
                         cols,
                         &first,
-                        !inherits.is_empty(),
+                        !inherits.is_empty() || has_like,
                         *df,
                         *idf,
                         *nnd,
@@ -4410,7 +4413,7 @@ pub(crate) fn build_table_def(
                     table,
                     *nv,
                     *enf,
-                    !inherits.is_empty(),
+                    !inherits.is_empty() || has_like,
                     *noinh,
                 )?,
                 // v0.76: `CONSTRAINT name NOT NULL col` in CREATE TABLE —
@@ -4556,7 +4559,7 @@ pub(crate) fn build_table_def(
                         enforced: tail.enforced,
                         not_valid: tail.not_valid,
                     },
-                    !inherits.is_empty(),
+                    !inherits.is_empty() || has_like,
                 )?,
             },
         }
@@ -5131,6 +5134,11 @@ pub enum AlterDomainAction {
     ValidateConstraint {
         name: String,
     },
+    /// v2.54: `ALTER DOMAIN name SET SCHEMA new_schema` (PG19
+    /// AlterObjectSchemaStmt).
+    SetSchema {
+        schema: String,
+    },
 }
 
 /// v1.97: one `ALTER TYPE` attribute action (PG19 AT_AddColumn /
@@ -5174,6 +5182,9 @@ pub enum AlterTypeAction {
     RenameValue { old: String, new: String },
     /// v2.50: `ALTER TYPE name RENAME TO newname`.
     RenameTo { new_name: String },
+    /// v2.54: `ALTER TYPE name SET SCHEMA new_schema` (PG19
+    /// AlterObjectSchemaStmt).
+    SetSchema { schema: String },
 }
 
 /// v0.97: desugar a bounded-plpgsql function body to a SQL SELECT body.
@@ -10056,6 +10067,7 @@ pub fn parse_trigger_body(body: &str) -> Result<TriggerBody, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };
@@ -10878,6 +10890,11 @@ pub enum Stmt {
         /// ColType drops it, so it travels beside the base like
         /// the bit typmod does.
         base_numeric_typmod: Option<(u32, i32)>,
+        /// v2.54 fix round: char/varchar typmod of the base type
+        /// (or of its element type when the base is an array) —
+        /// `(length, varying)`; travels beside the base for the
+        /// same reason as the numeric typmod.
+        base_char_typmod: Option<(i32, bool)>,
         /// v2.21: the domain's declared `COLLATE name`, when written
         /// (PG19 DefineDomain: a domain carries a default collation
         /// for its columns).
@@ -10925,6 +10942,8 @@ pub enum Stmt {
     DropDomain {
         names: Vec<String>,
         if_exists: bool,
+        /// v2.54: CASCADE | RESTRICT (was parsed and discarded).
+        cascade: bool,
     },
     // --- v0.97: ALTER DOMAIN (PG19 AlterDomainStmt, bounded) ---
     AlterDomain {
@@ -10946,6 +10965,10 @@ pub enum Stmt {
         /// v2.16: `SET SCHEMA new_schema` action (PG19
         /// AlterObjectSchemaStmt); None for other actions.
         set_schema: Option<String>,
+        /// v2.54: strictness action — `STRICT` / `RETURNS NULL ON
+        /// NULL INPUT` (Some(true)), `CALLED ON NULL INPUT`
+        /// (Some(false)); None for other actions.
+        strict: Option<bool>,
     },
     // --- v0.86: CREATE FUNCTION (bounded): SQL-language and internal
     // functions, plus bounded plpgsql (v0.97: single-RETURN bodies
@@ -11085,9 +11108,12 @@ pub enum Stmt {
     },
     /// v2.15: `COMMENT ON CONSTRAINT name ON table IS ...` — same
     /// no-op-with-validation treatment as CommentOnTrigger.
+    /// v2.54: the comment text is carried (and stored in
+    /// Database::obj_comments, read back by obj_description).
     CommentOnConstraint {
         name: String,
         table: String,
+        comment: Option<String>,
     },
     /// v2.16: `COMMENT ON <object> ... IS 'text' | NULL` for the
     /// general object family (PG19 gram.y CommentStmt). `target` is

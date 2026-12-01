@@ -441,6 +441,39 @@ pub(crate) fn exec_create(
                 }
             }
         }
+        // v2.54: the same deferral (extended to LIKE at parse time)
+        // covers PRIMARY KEY / UNIQUE / FK column lists: validate
+        // them against the merged, LIKE-expanded column list.
+        {
+            let mut key_defs: Vec<&UniqueDef> = Vec::new();
+            if let Some(pk) = &eff_def.pkey {
+                key_defs.push(pk);
+            }
+            key_defs.extend(eff_def.uniques.iter());
+            for kd in key_defs {
+                for c in kd.cols.iter().chain(kd.include.iter()) {
+                    if !eff_def.columns.iter().any(|(n, _)| n == c) {
+                        return Err(exec_err(
+                            "42703",
+                            format!("column \"{}\" named in key does not exist", c),
+                        ));
+                    }
+                }
+            }
+            for fk in &eff_def.fks {
+                for c in &fk.cols {
+                    if !eff_def.columns.iter().any(|(n, _)| n == c) {
+                        return Err(exec_err(
+                            "42703",
+                            format!(
+                                "column \"{}\" referenced in foreign key constraint does not exist",
+                                c
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         for d in eff_def.defaults.iter().flatten() {
             if let crate::sql::DefaultExpr::Expr(e) = d {
                 check_expr_cast_usages(eng, ctx, e)?;

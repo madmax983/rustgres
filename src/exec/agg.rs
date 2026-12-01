@@ -4939,7 +4939,7 @@ pub(crate) fn agg_transition_multi(
                 raw.push(state);
                 raw.extend(vals.iter().cloned());
                 let colls: Vec<Option<String>> = vec![None; raw.len()];
-                return call_user_function(q, scopes, &fdef, &raw, &colls);
+                return call_user_function(q, scopes, &fdef, &raw, &colls, &[]);
             }
         }
     }

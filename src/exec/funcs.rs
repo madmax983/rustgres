@@ -5226,6 +5226,11 @@ pub(crate) fn call_user_function(
     args: &[Value],
     // v2.22: call-site argument collations parallel to `args`.
     arg_colls: &[Option<String>],
+    // v2.54 fix round: declared (static) types of the argument
+    // expressions, parallel to `args`, where the caller can supply
+    // them (PG19 resolves polymorphic types statically). Empty when
+    // unknown.
+    statics: &[Option<ColType>],
 ) -> Result<Value, ExecError> {
     // v2.45: PG19 stack-depth check analogue (check_stack_depth):
     // unbounded function recursion must fail with 54001, never
@@ -5251,7 +5256,25 @@ pub(crate) fn call_user_function(
         return eval_internal_function(&fdef.body, args);
     }
     // v2.40: PG19 polymorphic binding rules (see check_polymorphic_args).
-    check_polymorphic_args(fdef, args)?;
+    // v2.54 fix round: PG19 binds polymorphic types from the argument
+    // expressions' declared types, so a NULL datum of known type
+    // (a domain check's VALUE, declared as the domain base type)
+    // still determines anyelement instead of raising 42P13. For the
+    // binding gate only, such a NULL stands in as a dummy value of
+    // its static type; the real call below keeps the actual NULL.
+    if statics.iter().any(|s| s.is_some()) {
+        let gate_args: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match (a, statics.get(i)) {
+                (Value::Null, Some(Some(ct))) => super::ddl_func::dummy_value_of(ct),
+                _ => a.clone(),
+            })
+            .collect();
+        check_polymorphic_args(fdef, &gate_args)?;
+    } else {
+        check_polymorphic_args(fdef, args)?;
+    }
     if fdef.returns_set {
         return Err(exec_err(
             "0A000",
@@ -7467,6 +7490,11 @@ pub(crate) fn eval_func(
             }
             if cat.as_ref() == "pg_class" {
                 if let Value::Int(oid) = &v0 {
+                    // v2.54: COMMENT ON TABLE / INDEX text, stored
+                    // by relation OID (Database::obj_comments).
+                    if let Some(c) = q.eng.db.obj_comments.get(&format!("rel:{}", oid)) {
+                        return Ok(Value::text(c.clone()));
+                    }
                     for (k, meta) in &q.eng.db.foreign_tables {
                         if let Some(t) = q.eng.db.find_table(k, q.snap, &q.all_xids, q.session) {
                             if t.oid as i64 == *oid {
@@ -7477,10 +7505,73 @@ pub(crate) fn eval_func(
                             }
                         }
                     }
+                    // v2.54: no pg_description row → NULL (PG
+                    // semantics), not a 42883 fall-through.
+                    return Ok(Value::Null);
                 }
+            }
+            // v2.54: pg_constraint comments (COMMENT ON CONSTRAINT,
+            // stored by (table key, constraint name); the OID is
+            // resolved through the same pg_constraint scan that
+            // produced it, so the positional OIDs agree).
+            if cat.as_ref() == "pg_constraint" {
+                if let Value::Int(oid) = &v0 {
+                    let (_, rows) = crate::exec::catalog::pg_constraint_scan(
+                        &q.eng.db, q.snap, q.own, q.session,
+                    );
+                    for r in &rows {
+                        if r.cells[0] == Value::Int(*oid) {
+                            let (Value::Text(conname), Value::Int(conrelid)) =
+                                (&r.cells[1], &r.cells[8])
+                            else {
+                                return Ok(Value::Null);
+                            };
+                            let found =
+                                q.eng.db.table_name_by_oid(*conrelid as u32).and_then(|k| {
+                                    q.eng
+                                        .db
+                                        .obj_comments
+                                        .get(&format!("con:{}:{}", k, conname))
+                                        .cloned()
+                                });
+                            return Ok(match found {
+                                Some(c) => Value::text(c),
+                                None => Value::Null,
+                            });
+                        }
+                    }
+                }
+                return Ok(Value::Null);
             }
         }
         // Other catalogs keep the pre-v2.04 behavior (fall through).
+    }
+    // v2.54: col_description(table_oid, attnum) — COMMENT ON COLUMN
+    // text from Database::obj_comments; NULL when none (PG). The
+    // first argument usually arrives as a regclass display value
+    // (Text relation name), not a bare OID integer.
+    if name == "col_description" && args.len() == 2 {
+        let v0 = eval_expr(q, scopes, &args[0])?;
+        let v1 = eval_expr(q, scopes, &args[1])?;
+        let oid: Option<i64> = match &v0 {
+            Value::Int(i) => Some(*i),
+            Value::Text(s) | Value::BpChar(s) => q
+                .eng
+                .db
+                .find_table(s, q.snap, &q.all_xids, q.session)
+                .map(|t| t.oid as i64),
+            _ => None,
+        };
+        return Ok(match (oid, &v1) {
+            (Some(oid), Value::Int(att)) => q
+                .eng
+                .db
+                .obj_comments
+                .get(&format!("col:{}:{}", oid, att))
+                .map(|c| Value::text(c.clone()))
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        });
     }
     // v0.97: pg_typeof is statically typed (PG19 resolves it at parse
     // analysis): a cast to a domain, or a reference to a domain-typed
@@ -7772,6 +7863,37 @@ pub(crate) fn eval_func(
         check_builtin_arity(name, &vals)?;
         return eval_pg_relation_size(q, &vals);
     }
+    // v2.54: pg_relation_filenode(oid) / pg_filenode_relation(
+    // tablespace, filenode) (PG19 misc.c). This engine's relfilenode
+    // IS the relation OID (see pg_class_scan), so both are the
+    // identity over the pg_class OID space: pg_relation_filenode
+    // errors 42P01 for an unknown OID (PG's relation_open does),
+    // pg_filenode_relation returns NULL for an unknown filenode.
+    if name == "pg_relation_filenode" || name == "pg_filenode_relation" {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(eval_expr(q, scopes, a)?);
+        }
+        check_builtin_arity(name, &vals)?;
+        let (_, rows) = crate::exec::catalog::pg_class_scan(&q.eng.db, q.snap, q.own, q.session);
+        let known = |oid: i64| rows.iter().any(|r| r.cells[0] == Value::Int(oid));
+        if name == "pg_relation_filenode" {
+            return match &vals[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Int(oid) if known(*oid) => Ok(Value::Int(*oid)),
+                Value::Int(oid) => Err(exec_err(
+                    "42P01",
+                    format!("relation with OID {} does not exist", oid),
+                )),
+                _ => Ok(Value::Null),
+            };
+        }
+        return Ok(match (&vals[0], &vals[1]) {
+            (Value::Null, _) | (_, Value::Null) => Value::Null,
+            (_, Value::Int(fnode)) if known(*fnode) => Value::Int(*fnode),
+            _ => Value::Null,
+        });
+    }
     // v2.18: updatability introspection needs engine access.
     if name == "pg_relation_is_updatable" || name == "pg_column_is_updatable" {
         let mut vals = Vec::with_capacity(args.len());
@@ -8060,6 +8182,24 @@ pub(crate) fn eval_func(
             // `select_refs_caller_cte`); a folded call also populates
             // the call-site memo, substituting the evaluated Const into
             // the plan for the rest of the statement.
+            // v2.54 fix round: declared types of the argument
+            // expressions for polymorphic binding (PG19 resolves
+            // statically): column references resolve through the
+            // scopes, casts through their target type; anything else
+            // stays unknown.
+            let arg_statics: Vec<Option<ColType>> = args
+                .iter()
+                .map(|a| match a {
+                    Expr::Column { table, name } => {
+                        super::catalog::resolve_col(scopes, table.as_deref(), name)
+                            .ok()
+                            .map(|(si, ci)| scopes[si].schema[ci].ty)
+                    }
+                    Expr::Cast { to, .. } => Some(*to),
+                    Expr::CastNamed { name, .. } => crate::sql::coltype_by_name(name).ok(),
+                    _ => None,
+                })
+                .collect();
             if immutable_fold_eligible(&q.eng.db, scopes, args, &fdef, &q.ctes) {
                 let key = ImmutableFnKey {
                     name: fdef.name.clone(),
@@ -8073,7 +8213,7 @@ pub(crate) fn eval_func(
                     .iter()
                     .map(|a| arg_expr_collation(&q.eng.db, a))
                     .collect();
-                let v = call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls)?;
+                let v = call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, &arg_statics)?;
                 q.immutable_fn_cache.borrow_mut().insert(key, v.clone());
                 q.plan_fold_memo.borrow_mut().insert(node, v.clone());
                 return Ok(v);
@@ -8082,7 +8222,7 @@ pub(crate) fn eval_func(
                 .iter()
                 .map(|a| arg_expr_collation(&q.eng.db, a))
                 .collect();
-            return call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls);
+            return call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, &arg_statics);
         }
         let mut vals = Vec::with_capacity(raw_vals.len());
         for v in raw_vals {
@@ -8439,6 +8579,7 @@ pub(crate) fn pg_typlen_align(ty: &ColType) -> (i32, usize) {
         ColType::Xid => (4, 4),          // xid: 4/'i'
         ColType::Oid => (4, 4),          // oid: 4/'i' (v2.15)
         ColType::Inet => (-1, 4),        // inet: varlena (v2.15)
+        ColType::Cidr => (-1, 4),        // cidr: varlena (v2.54)
         ColType::PgLsn => (8, 8),        // pg_lsn: 8/'d'
         ColType::Tid => (6, 2),          // tid: 6/'s'
         // v1.88: ranges are varlena; int/num/date align 'i',
@@ -9018,6 +9159,9 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         "pg_column_size" => n == 1,
         "pg_my_temp_schema" => n == 0,
         "pg_relation_size" => n == 1 || n == 2,
+        // v2.54: filenode introspection (PG19 misc.c).
+        "pg_relation_filenode" => n == 1,
+        "pg_filenode_relation" => n == 2,
         "pg_get_serial_sequence" => n == 2,
         // v2.18: updatability introspection (PG19 misc.c).
         "pg_relation_is_updatable" => n == 2,
@@ -18627,6 +18771,8 @@ pub(crate) fn func_result_type(
         "pg_column_size" => Ok(ColType::Int),
         "pg_my_temp_schema" => Ok(ColType::Int),
         "pg_relation_size" => Ok(ColType::BigInt),
+        // v2.54: filenode introspection returns OID.
+        "pg_relation_filenode" | "pg_filenode_relation" => Ok(ColType::Int),
         // v2.28: pg_get_serial_sequence(text, text) -> text.
         "pg_get_serial_sequence" => Ok(ColType::Text),
         // v2.18: updatability introspection (PG19 misc.c).
@@ -18905,6 +19051,7 @@ pub(crate) fn func_result_type(
         // v2.04: catalog description helpers used by the publication
         // suite (pg_get_expr deparses our stored filter text form).
         "pg_get_expr" | "pg_describe_object" | "obj_description" | "shobj_description"
+        | "col_description"
         | "pg_get_triggerdef" | "pg_get_constraintdef" | "pg_get_statisticsobjdef"
         | "pg_get_ruledef" | "pg_get_indexdef" => Ok(ColType::Text),
         // v2.17: pg_statistics_obj_is_visible(oid) -> boolean.

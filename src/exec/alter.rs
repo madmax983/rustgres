@@ -1118,14 +1118,26 @@ pub(crate) fn exec_alter_one(
     // v0.77: ALTER TABLE on temp tables is supported — `alter_swap`
     // branches to a temp-safe path (`alter_swap_temp`) since the
     // versioned-catalog machinery only knows permanent tables.
-    // ATTACH PARTITION still needs the versioned catalog
-    // (`commit_table_version` / `parent_link_child`), so it stays
-    // 0A000 on temp tables (either side).
+    // v2.54: ATTACH PARTITION's commit path (commit_table_version)
+    // has been temp-safe since v1.80, so temp+temp attaches run;
+    // PG19 bars only the MIXED cases, with 42809 either way
+    // (tablecmds.c ATExecAttachPartition).
     if let AlterAction::AttachPartition { child, .. } = action {
-        if eng.db.is_temp_table(ctx.session, name) || eng.db.is_temp_table(ctx.session, child) {
+        let parent_temp = eng.db.is_temp_table(ctx.session, name);
+        let child_temp = eng.db.is_temp_table(ctx.session, child);
+        if parent_temp != child_temp {
             return Err(exec_err(
-                "0A000",
-                "ALTER TABLE ... ATTACH PARTITION on temporary tables is not supported in this version",
+                "42809",
+                format!(
+                    "cannot attach a {} relation as partition of {} relation \"{}\"",
+                    if child_temp { "temporary" } else { "permanent" },
+                    if parent_temp {
+                        "temporary"
+                    } else {
+                        "permanent"
+                    },
+                    name.rsplit('.').next().unwrap_or(name)
+                ),
             ));
         }
     }
@@ -1483,6 +1495,7 @@ pub(crate) fn exec_alter_one(
             res
         }
         AlterAction::OfType { type_name } => alter_of_type(eng, ctx, name, type_name),
+        AlterAction::NotOfType => alter_not_of_type(eng, ctx, name),
         AlterAction::DropColumn {
             name: col,
             cascade,
@@ -1521,6 +1534,31 @@ pub(crate) fn exec_alter_one(
                     // child's inherited-column guard (PG's recursing
                     // case) must not fire.
                     drop_column_partition_tree(eng, ctx, child, col, *cascade)?;
+                }
+                // v2.54: propagate to plain-inheritance children
+                // too (PG19 ATExecDropColumn recursion). With ONLY,
+                // children keep the column but it becomes locally
+                // defined there (attislocal = true; the inhcount
+                // drop is by derivation).
+                if only {
+                    for child in direct_inheritance_children(eng, ctx, name) {
+                        let Some(ct) = eng
+                            .db
+                            .find_table(&child, ctx.snap, &ctx.all_xids, ctx.session)
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        if let Some(ci) = ct.column_index(col) {
+                            if !ct.att_is_local(ci) {
+                                let mut next = ct.clone();
+                                next.set_att_local(ci, true);
+                                alter_swap(eng, ctx, &child, None, next, None)?;
+                            }
+                        }
+                    }
+                } else {
+                    drop_column_inheritance_tree(eng, ctx, name, col, *cascade)?;
                 }
             }
             res
@@ -2892,6 +2930,31 @@ pub(crate) fn alter_of_type(
             format!("table \"{}\" does not match type \"{}\"", name, type_name),
         ));
     }
+    // v2.54: record the association (CREATE TABLE OF does the
+    // same) so the typed-table guards and NOT OF see it.
+    eng.db
+        .typed_tables
+        .insert(name.to_string(), type_name.to_string());
+    Ok(ExecResult::Command {
+        tag: "ALTER TABLE".to_string(),
+    })
+}
+
+/// v2.54: ALTER TABLE name NOT OF — dissociate a typed table from
+/// its type (PG19 ATExecAlterOfType's mirror; 42809 when the table
+/// is not typed).
+pub(crate) fn alter_not_of_type(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+) -> Result<ExecResult, ExecError> {
+    let _ = ctx;
+    if eng.db.typed_tables.remove(name).is_none() {
+        return Err(exec_err(
+            "42809",
+            format!("\"{}\" is not a typed table", name),
+        ));
+    }
     Ok(ExecResult::Command {
         tag: "ALTER TABLE".to_string(),
     })
@@ -3854,7 +3917,9 @@ pub(crate) fn alter_add_column_ext(
     // Validate FKs against the new table shape.
     let next_meta = TableMeta::of(&next);
     for fk in fks {
-        validate_fk_def(eng, ctx, name, fk)?;
+        // v2.54: shape-aware validation — a REFERENCES on the
+        // column being added names the new column itself.
+        validate_fk_def_next(eng, ctx, name, &next, fk)?;
     }
     next.fks.extend(fks.iter().map(|f| {
         let mut f = f.clone();
@@ -4055,6 +4120,49 @@ pub(crate) fn alter_drop_column_propagate(
     cascade: bool,
 ) -> Result<ExecResult, ExecError> {
     alter_drop_column_ext(eng, ctx, name, col, cascade, false, true)
+}
+
+/// v2.54: PG19 ATExecDropColumn recursion for plain inheritance —
+/// dropping a column from a parent drops it from every descendant
+/// that holds it only by inheritance through this parent. A child
+/// with a local (merged) definition keeps the column (it becomes
+/// purely local, inhcount dropping to 0 by derivation); a child
+/// inheriting it from another parent as well keeps it too.
+/// Recursion continues only into children the column was actually
+/// dropped from (a kept column still passes it to grandchildren).
+pub(crate) fn drop_column_inheritance_tree(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    parent: &str,
+    col: &str,
+    cascade: bool,
+) -> Result<(), ExecError> {
+    for child in direct_inheritance_children(eng, ctx, parent) {
+        let Some(ct) = eng
+            .db
+            .find_table(&child, ctx.snap, &ctx.all_xids, ctx.session)
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(ci) = ct.column_index(col) else {
+            continue;
+        };
+        let inh = crate::exec::locality::att_inhcount(
+            &eng.db,
+            ctx.snap,
+            &ctx.all_xids,
+            ctx.session,
+            &ct,
+            col,
+        );
+        if ct.att_is_local(ci) || inh > 1 {
+            continue;
+        }
+        alter_drop_column_ext(eng, ctx, &child, col, cascade, false, true)?;
+        drop_column_inheritance_tree(eng, ctx, &child, col, cascade)?;
+    }
+    Ok(())
 }
 
 /// v1.97: `bypass_typed` serves ALTER TYPE ... CASCADE propagation.
@@ -5937,6 +6045,25 @@ fn set_not_null_impl(
         ));
     }
     if set {
+        // v2.54: PG19 ATExecSetNotNull — SET NOT NULL with ONLY on a
+        // PARTITIONED table that has children is refused: the
+        // not-null constraint must be added to child tables too
+        // (42P16, ERRCODE_INVALID_TABLE_DEFINITION). For plain
+        // inheritance PG19 does NOT refuse: the constraint is simply
+        // created NO INHERIT (children keep their own state), so an
+        // ONLY SET on an inheritance parent succeeds locally.
+        if top && only {
+            let partitioned_with_children = t
+                .partition
+                .as_ref()
+                .is_some_and(|p| p.is_partitioned && !p.children.is_empty());
+            if partitioned_with_children {
+                return Err(exec_err(
+                    "42P16",
+                    "constraint must be added to child tables too".to_string(),
+                ));
+            }
+        }
         // v2.43: PG19 ATExecSetNotNull — an existing NO INHERIT
         // not-null constraint on the column cannot be made
         // inheritable by SET NOT NULL (or by the ADD PRIMARY KEY /
@@ -6628,6 +6755,26 @@ pub(crate) fn alter_set_identity(
     })
 }
 
+/// v2.54: is this DEFAULT expression a compile-time constant (no
+/// column refs, params, or function calls)? Only constants are
+/// type-checked eagerly by PG19's cookDefault path here; anything
+/// else keeps the historical lazy evaluation.
+pub(crate) fn default_expr_is_constant(e: &crate::sql::Expr) -> bool {
+    use crate::sql::Expr;
+    match e {
+        Expr::Literal(_) => true,
+        Expr::Cast { expr, .. } | Expr::CastNamed { expr, .. } | Expr::Collate { expr, .. } => {
+            default_expr_is_constant(expr)
+        }
+        Expr::Arith { left, right, .. } => {
+            default_expr_is_constant(left) && default_expr_is_constant(right)
+        }
+        Expr::Concat(l, r) => default_expr_is_constant(l) && default_expr_is_constant(r),
+        Expr::Row(items) => items.iter().all(default_expr_is_constant),
+        _ => false,
+    }
+}
+
 pub(crate) fn alter_set_default(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -6664,6 +6811,33 @@ pub(crate) fn alter_set_default(
         check_expr_cast_usages(eng, ctx, e)?;
     }
     let mut next = t.clone();
+    // v2.54: PG19 cookDefault validates a CONSTANT default against
+    // the column type at ALTER time — `SET DEFAULT 'wrong_datatype'`
+    // on an integer column is an error here, not at first INSERT.
+    // Non-constant expressions keep the lazy behavior. (Runs after
+    // the clone so `t`'s borrow of eng.db is released.)
+    if let Some(d) = &default {
+        let col_ty = next.columns[ci].1.clone();
+        let cname = next.columns[ci].0.clone();
+        match d {
+            DefaultExpr::Lit(lit) => {
+                coerce_literal(lit, &col_ty, &cname)?;
+            }
+            DefaultExpr::Expr(e) if default_expr_is_constant(e) => {
+                eval_default(
+                    eng,
+                    ctx.snap,
+                    ctx.own,
+                    ctx.session,
+                    &ctx.role,
+                    d,
+                    &col_ty,
+                    &cname,
+                )?;
+            }
+            _ => {}
+        }
+    }
     next.defaults[ci] = default;
     alter_swap(eng, ctx, name, None, next, None)?;
     Ok(ExecResult::Command {
@@ -7446,6 +7620,21 @@ pub(crate) fn alter_rename_constraint(
 /// catalog here (collations, conversions, text search, event
 /// triggers, rules, statistics, large objects, subscriptions,
 /// foreign wrappers/servers) are accepted as catalog no-ops.
+/// v2.54: write (or, for None, remove) one pg_description text in
+/// the in-memory store (see Database::obj_comments for the key
+/// discipline). Shared by exec_comment_on and the dedicated
+/// COMMENT ON CONSTRAINT dispatch arm.
+pub(crate) fn set_obj_comment(db: &mut Database, key: String, comment: Option<&str>) {
+    match comment {
+        Some(c) => {
+            db.obj_comments.insert(key, c.to_string());
+        }
+        None => {
+            db.obj_comments.remove(&key);
+        }
+    }
+}
+
 pub(crate) fn exec_comment_on(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -7477,6 +7666,17 @@ pub(crate) fn exec_comment_on(
                     }
                 }
             }
+            // v2.54: plain-table comments are stored by relation
+            // OID (read back via obj_description(oid, 'pg_class')).
+            if target == "table" {
+                if let Some(t) = eng
+                    .db
+                    .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+                {
+                    let oid = t.oid;
+                    set_obj_comment(&mut eng.db, format!("rel:{}", oid), _comment);
+                }
+            }
         }
         "view" => {
             if eng.db.find_view(name, ctx.snap, ctx.own).is_none()
@@ -7497,6 +7697,12 @@ pub(crate) fn exec_comment_on(
                     .is_some_and(|m| m.contains_key(name))
             {
                 return Err(rel_missing());
+            }
+            // v2.54: store by the index's pg_class OID (the shared
+            // synthetic index_oid_map, so obj_description agrees).
+            let oids = crate::exec::catalog::index_oid_map(&eng.db, ctx.snap, ctx.own, ctx.session);
+            if let Some(oid) = oids.get(name) {
+                set_obj_comment(&mut eng.db, format!("rel:{}", oid), _comment);
             }
         }
         "column" => {
@@ -7521,6 +7727,14 @@ pub(crate) fn exec_comment_on(
                         format!("column \"{}\" of relation \"{}\" does not exist", col, name),
                     ));
                 }
+            }
+            // v2.54: store by (relation OID, attnum) — the
+            // col_description key. Composite-type fields have no
+            // relation OID and stay unstored.
+            if let Some(i) = t.column_index(col) {
+                let attnum = t.attnums.get(i).copied().unwrap_or(i as i16 + 1);
+                let key = format!("col:{}:{}", t.oid, attnum);
+                set_obj_comment(&mut eng.db, key, _comment);
             }
         }
         "sequence" => {

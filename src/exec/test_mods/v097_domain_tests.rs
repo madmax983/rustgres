@@ -654,3 +654,126 @@ fn alter_domain_persists() {
         vec![vec!["50"]]
     );
 }
+
+/// v2.54 fix round: PG19 domain_check evaluates CHECK constraints
+/// on NULL values too — a check that is FALSE for NULL (VALUE IS
+/// DISTINCT FROM NULL) rejects the null with 23514, while a check
+/// that is NULL for NULL (VALUE > 0) passes it.
+#[test]
+fn domain_checks_run_on_null_values() {
+    let mut eng = engine();
+    run(
+        &mut eng,
+        "CREATE FUNCTION isdf(anyelement, anyelement) RETURNS boolean LANGUAGE sql AS 'select $1 is distinct from $2 limit 1'",
+    )
+    .unwrap();
+    run(
+        &mut eng,
+        "CREATE DOMAIN inotnull AS int CHECK (isdf(value, null))",
+    )
+    .unwrap();
+    assert_eq!(err_code(&mut eng, "SELECT null::inotnull"), "23514");
+    run(&mut eng, "CREATE TABLE dom_table (x inotnull)").unwrap();
+    run(&mut eng, "INSERT INTO dom_table VALUES (1)").unwrap();
+    assert_eq!(
+        err_code(&mut eng, "INSERT INTO dom_table VALUES (null)"),
+        "23514"
+    );
+    // A plain comparison check yields NULL for NULL: passes.
+    run(&mut eng, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)").unwrap();
+    assert_eq!(
+        rows_of(run(&mut eng, "SELECT null::posint").unwrap()),
+        vec![vec!["NULL"]]
+    );
+}
+
+/// v2.54 fix round: PG19 validateDomainNotNullConstraint — ALTER
+/// DOMAIN SET NOT NULL scans columns of the domain for stored
+/// NULLs and refuses (23502) until they are gone.
+#[test]
+fn alter_domain_set_not_null_validates_existing_rows() {
+    let mut eng = engine();
+    run(&mut eng, "CREATE DOMAIN dnn AS integer").unwrap();
+    run(&mut eng, "CREATE TABLE domnn (a dnn, b dnn)").unwrap();
+    run(&mut eng, "INSERT INTO domnn DEFAULT VALUES").unwrap();
+    assert_eq!(err_code(&mut eng, "ALTER DOMAIN dnn SET NOT NULL"), "23502");
+    run(&mut eng, "UPDATE domnn SET a = 5").unwrap();
+    assert_eq!(err_code(&mut eng, "ALTER DOMAIN dnn SET NOT NULL"), "23502");
+    run(&mut eng, "UPDATE domnn SET b = 6").unwrap();
+    run(&mut eng, "ALTER DOMAIN dnn SET NOT NULL").unwrap();
+    assert_eq!(err_code(&mut eng, "UPDATE domnn SET a = null"), "23502");
+    run(&mut eng, "ALTER DOMAIN dnn DROP NOT NULL").unwrap();
+    run(&mut eng, "UPDATE domnn SET a = null").unwrap();
+}
+
+/// v2.54 fix round: a domain over an array of varchar(n) enforces
+/// the element typmod (22001) — the array ColType drops it, so the
+/// domain carries it (PG19 domarrtest 'toolong' case).
+#[test]
+fn domain_over_varchar_array_enforces_element_length() {
+    let mut eng = engine();
+    run(&mut eng, "CREATE DOMAIN dvcarr AS varchar(4)[2][3]").unwrap();
+    run(&mut eng, "CREATE TABLE darr (x dvcarr)").unwrap();
+    run(
+        &mut eng,
+        "INSERT INTO darr VALUES ('{{\"a\",\"b\"},{\"c\",\"d\"}}')",
+    )
+    .unwrap();
+    assert_eq!(
+        err_code(
+            &mut eng,
+            "INSERT INTO darr VALUES ('{{\"toolong\",\"b\"},{\"c\",\"d\"}}')"
+        ),
+        "22001"
+    );
+}
+
+/// v2.54 fix round: PG19 tidin rejects an offset above 65535
+/// (USHRT_MAX) with 22P02; the boundary value is accepted.
+#[test]
+fn tid_cast_rejects_offset_above_65535() {
+    let mut eng = engine();
+    assert_eq!(err_code(&mut eng, "SELECT '(1,65536)'::tid"), "22P02");
+    assert_eq!(
+        rows_of(run(&mut eng, "SELECT '(1,65535)'::tid").unwrap()),
+        vec![vec!["(1,65535)"]]
+    );
+}
+
+/// v2.54 fix round: PG19 cidr_in rejects host bits set to the right
+/// of the mask (22P02) instead of masking them.
+#[test]
+fn cidr_cast_rejects_host_bits() {
+    let mut eng = engine();
+    assert_eq!(err_code(&mut eng, "SELECT '192.168.1.2/30'::cidr"), "22P02");
+    assert_eq!(
+        rows_of(run(&mut eng, "SELECT '192.168.1.0/30'::cidr").unwrap()),
+        vec![vec!["192.168.1.0/30"]]
+    );
+}
+
+/// v2.54 fix round: PG19 ATExecSetNotNull — ONLY SET NOT NULL on a
+/// plain inheritance parent succeeds (the constraint is NO INHERIT;
+/// children keep their own state), while a partitioned table with
+/// children refuses with 42P16.
+#[test]
+fn only_set_not_null_inheritance_parent_ok_partitioned_refused() {
+    let mut eng = engine();
+    run(&mut eng, "CREATE TABLE pred_parent (a int)").unwrap();
+    run(
+        &mut eng,
+        "CREATE TABLE pred_child () INHERITS (pred_parent)",
+    )
+    .unwrap();
+    run(
+        &mut eng,
+        "ALTER TABLE ONLY pred_parent ALTER a SET NOT NULL",
+    )
+    .unwrap();
+    // NO INHERIT: the child still accepts NULL, the parent does not.
+    run(&mut eng, "INSERT INTO pred_child VALUES (NULL)").unwrap();
+    assert_eq!(
+        err_code(&mut eng, "INSERT INTO pred_parent VALUES (NULL)"),
+        "23502"
+    );
+}

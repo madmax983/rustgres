@@ -22,6 +22,7 @@ pub(crate) fn exec_alter_function(
     owner: Option<&str>,
     security: Option<bool>,
     set_schema: Option<&str>,
+    strict: Option<bool>,
 ) -> Result<ExecResult, ExecError> {
     // v2.16: ALTER FUNCTION name(args) SET SCHEMA s (PG19
     // AlterObjectSchemaStmt). Functions are keyed by their
@@ -158,7 +159,8 @@ pub(crate) fn exec_alter_function(
     }
     // v2.09: a SECURITY-only ALTER passes the Volatile default from
     // the parser; it must not clobber a stored STABLE/IMMUTABLE.
-    if security.is_none() {
+    // v2.54: same for a strictness-only ALTER.
+    if security.is_none() && strict.is_none() {
         slot.volatility = volatility;
     }
     // v2.09: SECURITY DEFINER/INVOKER flips the stored flag (the flag
@@ -166,6 +168,11 @@ pub(crate) fn exec_alter_function(
     // was missing).
     if let Some(definer) = security {
         slot.security_definer = definer;
+    }
+    // v2.54: STRICT / RETURNS NULL ON NULL INPUT set the strict
+    // flag; CALLED ON NULL INPUT clears it (PG19 AlterFunctionStmt).
+    if let Some(s) = strict {
+        slot.strict = s;
     }
     Ok(ExecResult::Command {
         tag: "ALTER FUNCTION".to_string(),
@@ -530,6 +537,7 @@ pub(crate) fn dummy_value_of(ty: &ColType) -> Value {
         ColType::Xid => Value::Int(1),
         ColType::Oid => Value::Int(1),
         ColType::Inet => Value::text("0.0.0.0"),
+        ColType::Cidr => Value::text("0.0.0.0/32"),
         ColType::Tid => Value::Tid(0, 0), // v1.40
         ColType::Record | ColType::Composite => Value::Record(vec![]),
         ColType::Array(elem) => Value::Array(Box::new(crate::storage::ArrayVal {
@@ -2607,7 +2615,7 @@ pub(crate) fn exec_call_proc(
     for a in args {
         vals.push(eval_expr(&mut q, &[], a)?);
     }
-    let _ = call_user_function(&mut q, &[], &fdef, &vals, &[])?;
+    let _ = call_user_function(&mut q, &[], &fdef, &vals, &[], &[])?;
     Ok(ExecResult::Command {
         tag: "CALL".to_string(),
     })

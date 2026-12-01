@@ -668,6 +668,11 @@ impl Enc {
                 self.u8(46);
                 return;
             }
+            // v2.54: cidr; tag appends after enum's.
+            ColType::Cidr => {
+                self.u8(47);
+                return;
+            }
             // v1.94: tsvector / tsquery; tags append after v1.88's.
             ColType::TsVector => {
                 self.u8(34);
@@ -2072,6 +2077,8 @@ impl<'a> Dec<'a> {
             45 => Ok(ColType::Polygon),
             // v2.50: named enum (WAL v40+ only).
             46 => Ok(ColType::Enum),
+            // v2.54: cidr.
+            47 => Ok(ColType::Cidr),
             // v0.78: array, then the PG array OID identifying the
             // element type.
             22 => {

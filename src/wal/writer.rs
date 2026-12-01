@@ -1879,6 +1879,8 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
                 bit_typmod: None,
                 // v2.45: nor the numeric typmod (same gap class).
                 numeric_typmod: None,
+                // v2.54: nor the char typmod (same gap class).
+                char_typmod: None,
                 // v2.21: nor the domain collation (same gap class).
                 collation: None,
                 // v2.40: nor the declared array-base shape.

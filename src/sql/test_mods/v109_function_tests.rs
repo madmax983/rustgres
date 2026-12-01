@@ -93,6 +93,9 @@ fn alter_function_volatile_parses() {
 #[test]
 fn alter_function_other_action_rejected() {
     // v1.09: only volatility actions are supported; STRICT etc. are 0A000.
-    let err = parse_statement("ALTER FUNCTION f(int) STRICT;").expect_err("should fail");
+    // v2.54: STRICT / RETURNS NULL ON NULL INPUT / CALLED ON NULL
+    // INPUT are implemented now (see v254_alter_table_tests);
+    // COST remains an unsupported action and keeps the 0A000.
+    let err = parse_statement("ALTER FUNCTION f(int) COST 10;").expect_err("should fail");
     assert_eq!(err.code, "0A000", "message: {}", err.message);
 }

@@ -29,6 +29,7 @@ pub(crate) fn parse_stat_expr(text: &str) -> Result<Expr, ExecError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };

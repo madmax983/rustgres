@@ -844,6 +844,10 @@ pub(crate) fn parse_param_value(bytes: &[u8], t: &ColType, n: usize) -> Result<V
                 .ok_or_else(|| bad(format!("\"{s}\"")))?;
             let b: u32 = bs.trim().parse().map_err(|_| bad(format!("\"{s}\"")))?;
             let o: u32 = os.trim().parse().map_err(|_| bad(format!("\"{s}\"")))?;
+            // v2.54 fix round: PG19 tidin rejects offset > USHRT_MAX.
+            if o > 65535 {
+                return Err(bad(format!("\"{s}\"")));
+            }
             Ok(Value::Tid(b, o))
         }
         // v1.17: parameter input for xid goes through xidin (unsigned
@@ -868,6 +872,14 @@ pub(crate) fn parse_param_value(bytes: &[u8], t: &ColType, n: usize) -> Result<V
         ColType::Inet => {
             let s = std::str::from_utf8(bytes).map_err(|_| bad("not valid UTF-8".into()))?;
             match crate::exec::cast::parse_inet(s.trim()) {
+                Ok(c) => Ok(Value::text(c)),
+                Err(m) => Err(bad(format!("\"{}\"", m))),
+            }
+        }
+        // v2.54: cidr parameters go through cidr_in validation.
+        ColType::Cidr => {
+            let s = std::str::from_utf8(bytes).map_err(|_| bad("not valid UTF-8".into()))?;
+            match crate::exec::cast::parse_cidr(s.trim()) {
                 Ok(c) => Ok(Value::text(c)),
                 Err(m) => Err(bad(format!("\"{}\"", m))),
             }
@@ -1612,6 +1624,7 @@ pub(crate) fn dummy_value(t: &ColType) -> Value {
         ColType::Xid => Value::Int(0),
         ColType::Oid => Value::Int(0),
         ColType::Inet => Value::text("0.0.0.0"),
+        ColType::Cidr => Value::text("0.0.0.0/32"),
         ColType::Tid => Value::Tid(0, 0), // v1.40
         // v0.73: records never appear as parameter types in practice;
         // the empty record is the honest dummy.

@@ -2056,14 +2056,50 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
 /// catalog name hash, the same scheme as `catalog::name_oid`.
 pub(crate) fn type_oid_for_name(db: &Database, raw: &str) -> Option<u32> {
     let name = raw.rsplit('.').next().unwrap_or(raw);
-    if let Some(elem) = name.strip_suffix("[]") {
-        let ect = crate::sql::coltype_by_name(elem).ok()?;
-        return Some(crate::storage::ArrayElem::of(&ect).array_oid());
+    // v2.54: trailing `[]` groups (PG19 regtypein): each wraps one
+    // array level, but PG has a single array type per element type,
+    // so any positive number of `[]`s resolves to the same OID.
+    let mut base = name;
+    let mut dims = 0usize;
+    while let Some(b) = base.strip_suffix("[]") {
+        base = b;
+        dims += 1;
+    }
+    let is_user_type = |n: &str| db.find_type(n).is_some();
+    let is_table = |n: &str| {
+        db.tables
+            .keys()
+            .any(|k| k.rsplit('.').next().unwrap_or(k) == n)
+    };
+    if dims > 0 {
+        if let Ok(ect) = crate::sql::coltype_by_name(base) {
+            return Some(crate::storage::ArrayElem::of(&ect).array_oid());
+        }
+        // A base that is itself an array-type name (`_foo`) names
+        // foo's array type; `[]` of it is that same type (PG
+        // array-of-array collapses to one array type).
+        let elem = if is_user_type(base) || is_table(base) {
+            base
+        } else if let Some(stripped) = base.strip_prefix('_')
+            && (is_user_type(stripped) || is_table(stripped))
+        {
+            stripped
+        } else {
+            return None;
+        };
+        return Some(crate::exec::catalog::name_oid(
+            &crate::exec::catalog::array_type_name(db, elem),
+        ));
     }
     if let Ok(ct) = crate::sql::coltype_by_name(name) {
         return Some(ct.oid() as u32);
     }
     if db.find_type(name).is_some() {
+        return Some(crate::exec::catalog::name_oid(name));
+    }
+    // v2.54: a table's rowtype resolves too (PG19: every relation
+    // has a composite type), with the pg_type_scan rowtype OID.
+    if is_table(name) {
         return Some(crate::exec::catalog::name_oid(name));
     }
     None
@@ -2248,6 +2284,54 @@ pub(crate) fn parse_inet(s: &str) -> Result<String, String> {
         Some(n) if n != bits => Ok(format!("{}/{}", ip, n)),
         _ => Ok(ip.to_string()),
     }
+}
+
+/// v2.54: PG19 cidr_in (network.c network_in with is_cidr=true) —
+/// like inet_in, but the value must be a network address: host bits
+/// set to the right of the mask are REJECTED (22P02, "Value has bits
+/// set to right of mask"), not masked, and cidr_out always shows
+/// the prefix length. (Masking is what the network() function does,
+/// not what cidr input does.)
+pub(crate) fn parse_cidr(s: &str) -> Result<String, String> {
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let ip: std::net::IpAddr = addr.trim().parse().map_err(|_| s.to_string())?;
+    let bits: i64 = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    let pfx: i64 = match prefix {
+        Some(p) => {
+            let n: i64 = p.trim().parse().map_err(|_| s.to_string())?;
+            if !(0..=bits).contains(&n) {
+                return Err(s.to_string());
+            }
+            n
+        }
+        None => bits,
+    };
+    // PG19 network_in: a cidr value must not have bits set to the
+    // right of the mask — error, not masking.
+    let host_bits_set = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let m: u32 = if pfx == 0 { 0 } else { u32::MAX << (32 - pfx) };
+            u32::from(v4) & !m != 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            let m: u128 = if pfx == 0 {
+                0
+            } else {
+                u128::MAX << (128 - pfx)
+            };
+            u128::from(v6) & !m != 0
+        }
+    };
+    if host_bits_set {
+        return Err(s.to_string());
+    }
+    Ok(format!("{}/{}", ip, pfx))
 }
 
 pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
@@ -2470,6 +2554,15 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
                         format!("invalid input syntax for type tid: \"{s}\""),
                     )
                 })?;
+                // v2.54 fix round: PG19 tidin rejects an offset above
+                // USHRT_MAX (MaxOffsetNumber fits in 65535) — the
+                // bare u32 parse let '(1,65536)' through.
+                if o > 65535 {
+                    return Err(exec_err(
+                        "22P02",
+                        format!("invalid input syntax for type tid: \"{s}\""),
+                    ));
+                }
                 return Ok(Value::Tid(b, o));
             }
             return Err(exec_err("42846", "cannot cast to tid"));
@@ -2571,6 +2664,20 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
                 };
             }
             return Err(exec_err("42846", "cannot cast to inet"));
+        }
+        // v2.54: cast to cidr (PG cidr_in on the text form).
+        ColType::Cidr => {
+            let t = text_value_of(&[v]);
+            if let Value::Text(s) = &t {
+                return match parse_cidr(s.trim()) {
+                    Ok(c) => Ok(Value::text(c)),
+                    Err(m) => Err(exec_err(
+                        "22P02",
+                        format!("invalid input syntax for type cidr: \"{m}\""),
+                    )),
+                };
+            }
+            return Err(exec_err("42846", "cannot cast to cidr"));
         }
         // v0.35: explicit casts to character(n) / varchar(n): silent
         // truncation of any excess, blank-padding for char. A bpchar

@@ -1345,6 +1345,52 @@ pub(crate) fn attach_partition(
             }
         }
     }
+    // v2.54: PG19 ATExecAttachPartition — when a DEFAULT partition
+    // exists, attaching a new bound shrinks the default's implicit
+    // constraint; any default-partition row the new bound captures
+    // violates it (23514, tablecmds.c ValidateDefaultPartition /
+    // the check in ATExecAttachPartition).
+    if !matches!(bound_def, PartBoundDef::Default) {
+        let default_child: Option<String> = pinfo.children.iter().find_map(|cname| {
+            eng.db
+                .find_table(cname, ctx.snap, &ctx.all_xids, ctx.session)
+                .and_then(|t| t.partition.as_ref())
+                .filter(|p| p.is_default)
+                .map(|_| cname.clone())
+        });
+        if let Some(dname) = default_child {
+            if dname != child_name {
+                let dt = eng
+                    .db
+                    .find_table(&dname, ctx.snap, &ctx.all_xids, ctx.session)
+                    .expect("default child resolved above")
+                    .clone();
+                for rv in dt
+                    .rows
+                    .iter()
+                    .filter(|rv| row_visible(rv, ctx.snap, &ctx.all_xids))
+                {
+                    let prow = remap_row_to_parent(&dt.columns, &parent_cols, &rv.values);
+                    let key =
+                        eval_table_part_key(eng, ctx, parent_name, &pinfo, &parent_cols, &prow)?;
+                    let row_hash = if pinfo.method == crate::storage::PartMethod::Hash {
+                        Some(partition_row_hash(eng, ctx, &pinfo, &parent_cols, &key)?)
+                    } else {
+                        None
+                    };
+                    if bound_contains_hash(&pinfo.method, &bound, &key, row_hash) {
+                        return Err(exec_err(
+                            "23514",
+                            format!(
+                                "updated partition constraint for default partition \"{}\" would be violated by some row",
+                                dname.rsplit('.').next().unwrap_or(&dname)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // v2.15: PG19 ATExecAttachPartition merges the parent's FK
     // constraints into the child tree. A matching NOT VALID clone
     // is validated against the child's existing rows (a violation
@@ -2571,6 +2617,7 @@ pub(crate) fn partition_key_hash(
             &fdef,
             &[value.clone(), Value::BigInt(HASH_PARTITION_SEED as i64)],
             &[None, None],
+            &[],
         )?;
         return match out {
             Value::BigInt(x) => Ok(x as u64),
@@ -6869,7 +6916,58 @@ pub(crate) fn validate_fk_def(
                 "42P01",
                 format!("relation \"{}\" does not exist", child_table),
             )
-        })?;
+        })?
+        .clone();
+    let parent = eng
+        .db
+        .find_table(&fk.ref_table, ctx.snap, &ctx.all_xids, ctx.session)
+        .ok_or_else(|| {
+            exec_err(
+                "42P01",
+                format!("relation \"{}\" does not exist", fk.ref_table),
+            )
+        })?
+        .clone();
+    validate_fk_def_tables(eng, ctx, child_table, &child, &parent, fk)
+}
+
+/// v2.54: shape-aware variant for ALTER TABLE ADD COLUMN — the FK
+/// is validated against the POST-ADD table shape, because a
+/// column-level REFERENCES on the column being added names the new
+/// column itself (invisible in the stored table), and a
+/// self-reference resolves its parent side to the same new shape
+/// (PG19 validates the finished definition).
+pub(crate) fn validate_fk_def_next(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    child_table: &str,
+    next: &Table,
+    fk: &FkDef,
+) -> Result<(), ExecError> {
+    let parent = if fk.ref_table == child_table {
+        next.clone()
+    } else {
+        eng.db
+            .find_table(&fk.ref_table, ctx.snap, &ctx.all_xids, ctx.session)
+            .ok_or_else(|| {
+                exec_err(
+                    "42P01",
+                    format!("relation \"{}\" does not exist", fk.ref_table),
+                )
+            })?
+            .clone()
+    };
+    validate_fk_def_tables(eng, ctx, child_table, next, &parent, fk)
+}
+
+pub(crate) fn validate_fk_def_tables(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    child_table: &str,
+    child: &Table,
+    parent: &Table,
+    fk: &FkDef,
+) -> Result<(), ExecError> {
     for c in &fk.cols {
         if child.column_index(c).is_none() {
             return Err(exec_err(
@@ -6881,15 +6979,6 @@ pub(crate) fn validate_fk_def(
             ));
         }
     }
-    let parent = eng
-        .db
-        .find_table(&fk.ref_table, ctx.snap, &ctx.all_xids, ctx.session)
-        .ok_or_else(|| {
-            exec_err(
-                "42P01",
-                format!("relation \"{}\" does not exist", fk.ref_table),
-            )
-        })?;
     let ref_cols: Vec<String> = if fk.ref_cols.is_empty() {
         match &parent.pkey {
             Some(pk) => pk.cols.clone(),
@@ -7712,9 +7801,33 @@ pub(crate) fn detach_partition(
     ctx: &mut StmtCtx,
     parent_name: &str,
     child_name: &str,
-    _mode: u8,
+    mode: u8,
 ) -> Result<ExecResult, ExecError> {
     require_table_owner(eng, ctx, parent_name)?;
+    // v2.54: PG19 ATExecDetachPartition — DETACH CONCURRENTLY is
+    // refused while a default partition exists (its constraint
+    // would need revalidation against the detached bound).
+    if mode == 1 {
+        let has_default = eng
+            .db
+            .find_table(parent_name, ctx.snap, &ctx.all_xids, ctx.session)
+            .and_then(|p| p.partition.as_ref())
+            .map(|pi| {
+                pi.children.iter().any(|c| {
+                    eng.db
+                        .find_table(c, ctx.snap, &ctx.all_xids, ctx.session)
+                        .and_then(|t| t.partition.as_ref())
+                        .is_some_and(|cp| cp.is_default)
+                })
+            })
+            .unwrap_or(false);
+        if has_default {
+            return Err(exec_err(
+                "55000",
+                "cannot detach partitions concurrently when a default partition exists".to_string(),
+            ));
+        }
+    }
     let parent = eng
         .db
         .find_table(parent_name, ctx.snap, &ctx.all_xids, ctx.session)

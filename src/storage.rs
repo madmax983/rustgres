@@ -90,6 +90,10 @@ pub enum ColType {
     // holding the canonical inet_out form (full-length prefix
     // omitted), so equality is exact on canonical text.
     Inet, // OID 869
+    // v2.54: PG's `cidr` type (OID 650) — a network address;
+    // values carried as Value::Text holding the canonical cidr_out
+    // form (host bits zeroed, prefix always shown), mirroring Inet.
+    Cidr, // OID 650
     // v0.57: PG's `name` internal identifier type (OID 19,
     // NAMEDATALEN-1 = 63 bytes). Values are stored as text truncated
     // to 63 bytes on input (PG19 namein); comparison is plain byte
@@ -475,6 +479,7 @@ impl ArrayElem {
             ColType::Regnamespace => ArrayElem::Int,
             ColType::Oid => ArrayElem::Int,
             ColType::Inet => ArrayElem::Text,
+            ColType::Cidr => ArrayElem::Text,
             // v2.44: geometric arrays degrade to the text element kind.
             ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon => {
                 ArrayElem::Text
@@ -738,6 +743,7 @@ impl ColType {
             ColType::Regnamespace => 4089, // REGNAMESPACE (v2.35)
             ColType::Oid => 26,            // OID (v2.15)
             ColType::Inet => 869,          // INET (v2.15)
+            ColType::Cidr => 650,          // CIDR (v2.54)
             ColType::Name => 19,           // NAME (v0.57)
             ColType::Record => 2249,       // RECORD (v0.73)
             // v0.81: named composite; PG uses the rowtype OID, we use record's.
@@ -821,6 +827,7 @@ impl ColType {
             ColType::Regnamespace => "regnamespace", // v2.35
             ColType::Oid => "oid",                   // v2.15
             ColType::Inet => "inet",                 // v2.15
+            ColType::Cidr => "cidr",                 // v2.54
             ColType::Name => "name",
             ColType::Record => "record", // v0.73
             // v0.81: resolved to the actual name at execution time.
@@ -898,6 +905,7 @@ impl ColType {
             ColType::Regnamespace => "regnamespace", // v2.35
             ColType::Oid => "oid",                   // v2.15
             ColType::Inet => "inet",                 // v2.15
+            ColType::Cidr => "cidr",                 // v2.54
             ColType::Name => "name",
             ColType::Record => "record", // v0.73
             // v0.81: resolved to the actual name at execution time.
@@ -6245,6 +6253,13 @@ pub struct DomainDef {
     /// check_domain_value enforces it, like bit_typmod).
     /// Runtime-only (same durability class as `bit_typmod`).
     pub numeric_typmod: Option<(u32, i32)>,
+    /// v2.54 fix round: char/varchar typmod of the base type — or of
+    /// its element type when the domain is over `varchar(n)[...]` /
+    /// `char(n)[...]` (the array ColType drops the element typmod,
+    /// so the domain carries it and check_domain_value enforces it,
+    /// like numeric_typmod). `(length, varying)`. Runtime-only (same
+    /// durability class as `numeric_typmod`).
+    pub char_typmod: Option<(i32, bool)>,
     /// v2.21: the domain's own collation (`CREATE DOMAIN ... AS text
     /// COLLATE name`); columns of this domain type inherit it unless
     /// they carry an explicit COLLATE. Runtime-only in v2.21 (same
@@ -6480,6 +6495,16 @@ pub struct Database {
     /// v2.34: COMMENT ON DATABASE text (pg_shdescription for the
     /// one database this engine hosts; shobj_description reads it).
     pub db_comment: Option<String>,
+    /// v2.54: pg_description texts for the object families
+    /// obj_description / col_description read back (COMMENT ON
+    /// TABLE / INDEX / COLUMN / CONSTRAINT). In-memory like
+    /// db_comment (a rolled-back COMMENT leaks; documented
+    /// divergence, same precedent). Keys: `rel:<oid>` for pg_class
+    /// objects, `col:<rel_oid>:<attnum>` for columns,
+    /// `con:<table storage key>:<constraint name>` for constraints
+    /// (constraint OIDs are positional in this engine's pg_constraint
+    /// scan, so they cannot key the store directly).
+    pub obj_comments: std::collections::HashMap<String, String>,
     /// v2.34: CREATE TABLESPACE registry (names only; tablespace
     /// placement is not modeled — SET TABLESPACE validates against
     /// this set plus the built-in pg_default / pg_global).
@@ -7005,6 +7030,7 @@ impl Database {
             pgstat_shared: PgSharedStat::default(),
             pgstat_func: HashMap::default(),
             db_comment: None,
+            obj_comments: std::collections::HashMap::new(),
             tablespaces: std::collections::HashSet::new(),
             index_oid_gen: HashMap::default(),
             ext_stats: Vec::new(),

@@ -23,6 +23,12 @@ pub(crate) struct Parser {
     /// read by CREATE DOMAIN, whose array base (`numeric(4,2)[1]`)
     /// drops the typmod from the ColType entirely.
     pub(crate) last_numeric_typmod: Option<(u32, i32)>,
+    /// v2.54 fix round: the (length, varying) typmod of the most
+    /// recent char/varchar type name parsed by
+    /// parse_type_name_rest — read by CREATE DOMAIN, whose array
+    /// base (`varchar(4)[2]`) drops the element typmod from the
+    /// ColType entirely.
+    pub(crate) last_char_typmod: Option<(i32, bool)>,
     /// v2.53: the fractional-seconds precision of the most recent
     /// timestamp/timestamptz type name parsed by
     /// parse_type_name_rest — ColType::Timestamp/Timestamptz carry
@@ -1388,6 +1394,8 @@ impl Parser {
         self.last_bit_typmod = None;
         // v2.45: same reset for the numeric-typmod side channel.
         self.last_numeric_typmod = None;
+        // v2.54 fix round: same reset for the char-typmod channel.
+        self.last_char_typmod = None;
         // v2.53: same reset for the timestamp-typmod side channel.
         self.last_ts_typmod = None;
         let base: ColType = match name.as_str() {
@@ -1418,22 +1426,28 @@ impl Parser {
             // bare `char` means `char(1)`.
             "varchar" => {
                 let n = self.parse_opt_typmod()?;
+                // v2.54 fix round: side channel for CREATE DOMAIN
+                // (an array base loses the element typmod).
+                self.last_char_typmod = n.map(|n| (n, true));
                 Ok(ColType::Varchar(n))
             }
             // v0.75: `information_schema.sql_identifier` is a domain over
             // varchar; for casts we treat it as varchar.
             "sql_identifier" => {
                 let n = self.parse_opt_typmod()?;
+                self.last_char_typmod = n.map(|n| (n, true));
                 Ok(ColType::Varchar(n))
             }
             "char" => {
                 let n = self.parse_opt_typmod()?;
+                self.last_char_typmod = Some((n.unwrap_or(1), false));
                 Ok(ColType::Char(n.or(Some(1))))
             }
             // v0.35: internal `bpchar` name; bare means typmod -1 (no
             // padding, no limit), like PG.
             "bpchar" => {
                 let n = self.parse_opt_typmod()?;
+                self.last_char_typmod = n.map(|n| (n, false));
                 Ok(ColType::Char(n))
             }
             "character" => {
@@ -1441,8 +1455,10 @@ impl Parser {
                 let varying = self.eat_keyword("varying");
                 let n = self.parse_opt_typmod()?;
                 if varying {
+                    self.last_char_typmod = n.map(|n| (n, true));
                     Ok(ColType::Varchar(n))
                 } else {
+                    self.last_char_typmod = Some((n.unwrap_or(1), false));
                     Ok(ColType::Char(n.or(Some(1))))
                 }
             }
@@ -1634,10 +1650,12 @@ impl Parser {
             "xid" => Ok(ColType::Xid),                   // v1.17
             "oid" => Ok(ColType::Oid),                   // v2.15
             "inet" => Ok(ColType::Inet),                 // v2.15
-            "point" => Ok(ColType::Point),               // v2.44
-            "polygon" => Ok(ColType::Polygon),           // v2.49
-            "box" => Ok(ColType::BoxGeo),                // v2.44
-            "circle" => Ok(ColType::Circle),             // v2.44
+            "tid" => Ok(ColType::Tid), // v2.54 (variant existed; the name was unmapped)
+            "cidr" => Ok(ColType::Cidr), // v2.54
+            "point" => Ok(ColType::Point), // v2.44
+            "polygon" => Ok(ColType::Polygon), // v2.49
+            "box" => Ok(ColType::BoxGeo), // v2.44
+            "circle" => Ok(ColType::Circle), // v2.44
             // v2.13: PG's internal array type names (`_int4` is the
             // int4[] type, pg_type typarray naming) — they appear in
             // column definition lists (`AS x(ia _int4)`) and casts.
@@ -1793,6 +1811,8 @@ impl Parser {
                 | "xid" // v1.17
                 | "oid" // v2.15
                 | "inet" // v2.15
+                | "tid" // v2.54
+                | "cidr" // v2.54
                 | "point" // v2.44
                 | "box" // v2.44
                 | "circle" // v2.44
@@ -4057,11 +4077,24 @@ impl Parser {
         let mut not_valid = false;
         let mut enforced = true;
         let mut no_inherit = false;
+        // v2.54: PG19 gram.y ConstraintAttributeSpec — ENFORCED /
+        // NOT ENFORCED may appear at most once across both forms
+        // (42601 "multiple ENFORCED/NOT ENFORCED clauses not
+        // allowed").
+        let mut seen_enforced = false;
         loop {
             if self.eat_keyword("not") {
                 if self.eat_keyword("valid") {
                     not_valid = true;
                 } else if self.eat_keyword("enforced") {
+                    if seen_enforced {
+                        return Err(SqlError {
+                            code: "42601",
+                            message: "multiple ENFORCED/NOT ENFORCED clauses not allowed"
+                                .to_string(),
+                        });
+                    }
+                    seen_enforced = true;
                     enforced = false;
                 } else {
                     return Err(err(
@@ -4072,6 +4105,13 @@ impl Parser {
                 self.expect_keyword("inherit")?;
                 no_inherit = true;
             } else if self.eat_keyword("enforced") {
+                if seen_enforced {
+                    return Err(SqlError {
+                        code: "42601",
+                        message: "multiple ENFORCED/NOT ENFORCED clauses not allowed".to_string(),
+                    });
+                }
+                seen_enforced = true;
                 enforced = true;
             } else {
                 break;
@@ -4545,6 +4585,14 @@ impl Parser {
                 kind: crate::sql::ReplicaKind::Index,
                 index: Some(idx),
             });
+        }
+        // v2.54: ALTER TABLE t NOT OF (typed-table dissociation).
+        if matches!(self.peek(), Token::Ident(s) if s == "not")
+            && matches!(self.peek2(), Token::Ident(s) if s == "of")
+        {
+            self.next();
+            self.next();
+            return Ok(AlterAction::NotOfType);
         }
         // v1.96: ALTER TABLE t OF TYPE type_name (the suite's PG19
         // spelling omits TYPE: `OF priv_testtype1`).
@@ -8105,21 +8153,13 @@ impl Parser {
                 });
             }
             let table = self.parse_table_name()?;
-            self.expect_keyword("is")?;
-            match self.peek().clone() {
-                Token::Str(_) => {
-                    self.next();
-                }
-                Token::Ident(s) if s == "null" => {
-                    self.next();
-                }
-                _ => {
-                    return Err(err(
-                        "syntax error: expected string literal or NULL".to_string()
-                    ));
-                }
-            }
-            return Ok(Stmt::CommentOnConstraint { name, table });
+            // v2.54: capture the text (stored for obj_description).
+            let comment = self.parse_comment_text()?;
+            return Ok(Stmt::CommentOnConstraint {
+                name,
+                table,
+                comment,
+            });
         }
         // v2.16: the general COMMENT ON family (PG19 CommentStmt) —
         // everything except TRIGGER / CONSTRAINT / PUBLICATION,
@@ -8726,6 +8766,7 @@ impl Parser {
             allow_similar_to: true,
             last_bit_typmod: None,
             last_numeric_typmod: None,
+            last_char_typmod: None,
             last_ts_typmod: None,
             select_into: None,
         };
@@ -10198,7 +10239,8 @@ impl Parser {
     pub(crate) fn parse_create_domain(&mut self) -> Result<Stmt, SqlError> {
         self.expect_keyword("domain")?;
         let name = self.parse_table_name()?;
-        self.expect_keyword("as")?;
+        // v2.54: PG19 DomainSpec — the AS keyword is optional.
+        let _ = self.eat_keyword("as");
         let (base, base_named) = self.parse_type_name()?;
         // v1.92: capture a bit base's typmod before anything else
         // parses a type (parse_type_name_rest recorded it).
@@ -10212,6 +10254,16 @@ impl Parser {
         let base_numeric_typmod = match &base {
             ColType::Numeric(tm) => *tm,
             ColType::Array(crate::storage::ArrayElem::Numeric) => self.last_numeric_typmod,
+            _ => None,
+        };
+        // v2.54 fix round: same capture for a char/varchar base —
+        // (length, varying); scalar bases carry it in the ColType,
+        // array bases lose the element typmod entirely.
+        let base_char_typmod = match &base {
+            ColType::Varchar(Some(n)) => Some((*n, true)),
+            ColType::Char(Some(n)) => Some((*n, false)),
+            ColType::Array(crate::storage::ArrayElem::Varchar)
+            | ColType::Array(crate::storage::ArrayElem::Char) => self.last_char_typmod,
             _ => None,
         };
         let mut checks = Vec::new();
@@ -10298,6 +10350,7 @@ impl Parser {
             default,
             base_bit_typmod,
             base_numeric_typmod,
+            base_char_typmod,
             collate,
         })
     }
@@ -10338,6 +10391,15 @@ impl Parser {
         self.expect_keyword("type")?;
         let tname = self.parse_table_name()?;
         let name = tname.rsplit('.').next().unwrap_or(&tname).to_string();
+        // v2.54: ALTER TYPE name SET SCHEMA new_schema.
+        if self.eat_keyword("set") {
+            self.expect_keyword("schema")?;
+            let schema = self.expect_ident()?;
+            return Ok(Stmt::AlterType {
+                name,
+                actions: vec![AlterTypeAction::SetSchema { schema }],
+            });
+        }
         if self.eat_keyword("rename") {
             // v2.50: `ALTER TYPE name RENAME TO newname`.
             if self.eat_keyword("to") {
@@ -10712,7 +10774,8 @@ impl Parser {
 
     pub(crate) fn parse_alter_domain(&mut self) -> Result<Stmt, SqlError> {
         self.expect_keyword("domain")?;
-        let name = self.expect_ident()?;
+        // v2.54: schema-qualified domain names (alter1.posint).
+        let name = self.parse_table_name()?;
         let action = if self.eat_keyword("validate") {
             self.expect_keyword("constraint")?;
             let cname = self.expect_ident()?;
@@ -10765,7 +10828,11 @@ impl Parser {
                 ));
             }
         } else if self.eat_keyword("set") {
-            if self.eat_keyword("not") {
+            if self.eat_keyword("schema") {
+                // v2.54: ALTER DOMAIN name SET SCHEMA new_schema.
+                let schema = self.expect_ident()?;
+                AlterDomainAction::SetSchema { schema }
+            } else if self.eat_keyword("not") {
                 self.expect_keyword("null")?;
                 AlterDomainAction::SetNotNull
             } else if self.eat_keyword("default") {
@@ -10864,6 +10931,7 @@ impl Parser {
                     owner: Some(new_owner),
                     security: None,
                     set_schema: None,
+                    strict: None,
                 });
             }
             return Err(err(
@@ -10916,6 +10984,7 @@ impl Parser {
                 owner: Some(new_owner),
                 security: None,
                 set_schema: None,
+                strict: None,
             });
         }
         // v2.16: ALTER FUNCTION name(args) SET SCHEMA new_schema.
@@ -10929,6 +10998,7 @@ impl Parser {
                 owner: None,
                 security: None,
                 set_schema: Some(schema),
+                strict: None,
             });
         }
         // v2.09: SECURITY DEFINER|INVOKER (PG19 AlterFunctionStmt).
@@ -10949,6 +11019,37 @@ impl Parser {
                 owner: None,
                 security: Some(definer),
                 set_schema: None,
+                strict: None,
+            });
+        }
+        // v2.54: strictness actions (PG19 AlterFunctionStmt):
+        // CALLED ON NULL INPUT clears strict; RETURNS NULL ON NULL
+        // INPUT and STRICT set it.
+        let strict = if self.eat_keyword("called") {
+            self.expect_keyword("on")?;
+            self.expect_keyword("null")?;
+            self.expect_keyword("input")?;
+            Some(false)
+        } else if self.eat_keyword("returns") {
+            self.expect_keyword("null")?;
+            self.expect_keyword("on")?;
+            self.expect_keyword("null")?;
+            self.expect_keyword("input")?;
+            Some(true)
+        } else if self.eat_keyword("strict") {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(s) = strict {
+            return Ok(Stmt::AlterFunction {
+                name,
+                arg_types,
+                volatility: FuncVolatility::Volatile,
+                owner: None,
+                security: None,
+                set_schema: None,
+                strict: Some(s),
             });
         }
         let volatility = if self.eat_keyword("immutable") {
@@ -10972,6 +11073,7 @@ impl Parser {
             owner: None,
             security: None,
             set_schema: None,
+            strict: None,
         })
     }
 
@@ -21271,8 +21373,12 @@ impl Parser {
                 }
                 self.next();
             }
-            self.parse_cascade_opt()?;
-            return Ok(Stmt::DropDomain { names, if_exists });
+            let cascade = self.parse_cascade_opt()?;
+            return Ok(Stmt::DropDomain {
+                names,
+                if_exists,
+                cascade,
+            });
         }
         // v2.21: DROP COLLATION [IF EXISTS] name [, ...] [CASCADE|RESTRICT].
         if self.eat_keyword("collation") {
@@ -23151,6 +23257,7 @@ pub(crate) fn expr_from_tokens(toks: &[Token]) -> Result<Expr, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };
@@ -23401,6 +23508,7 @@ pub(crate) fn parse_statement_inner(text: &str) -> Result<Stmt, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };
@@ -23514,6 +23622,7 @@ pub(crate) fn parse_expr_str(text: &str) -> Result<Expr, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };
@@ -24718,6 +24827,7 @@ pub(crate) fn coltype_from_sql_spelling(name: &str) -> Result<ColType, String> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_char_typmod: None,
         last_ts_typmod: None,
         select_into: None,
     };
@@ -24763,6 +24873,8 @@ pub(crate) fn coltype_by_name(name: &str) -> Result<ColType, String> {
         "uuid" => ColType::Uuid,
         "oid" => ColType::Oid,
         "inet" => ColType::Inet,
+        "tid" => ColType::Tid,
+        "cidr" => ColType::Cidr,
         "point" => ColType::Point,     // v2.44
         "polygon" => ColType::Polygon, // v2.49
         "box" => ColType::BoxGeo,      // v2.44

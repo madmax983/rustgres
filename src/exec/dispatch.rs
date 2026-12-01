@@ -745,6 +745,7 @@ pub(crate) fn execute_inner(
             default,
             base_bit_typmod,
             base_numeric_typmod,
+            base_char_typmod,
             collate,
         } => exec_create_domain(
             eng,
@@ -757,9 +758,14 @@ pub(crate) fn execute_inner(
             default.as_ref(),
             *base_bit_typmod,
             *base_numeric_typmod,
+            *base_char_typmod,
             collate.as_deref(),
         ),
-        Stmt::DropDomain { names, if_exists } => exec_drop_domain(eng, ctx, names, *if_exists),
+        Stmt::DropDomain {
+            names,
+            if_exists,
+            cascade,
+        } => exec_drop_domain(eng, ctx, names, *if_exists, *cascade),
         // --- v2.21: CREATE/DROP/ALTER COLLATION ---
         Stmt::CreateCollation {
             name,
@@ -815,6 +821,7 @@ pub(crate) fn execute_inner(
             owner,
             security,
             set_schema,
+            strict,
         } => exec_alter_function(
             eng,
             ctx,
@@ -824,6 +831,7 @@ pub(crate) fn execute_inner(
             owner.as_deref(),
             *security,
             set_schema.as_deref(),
+            *strict,
         ),
         // --- v2.16: ALTER INDEX ---
         Stmt::AlterIndex {
@@ -1121,10 +1129,16 @@ pub(crate) fn execute_inner(
                 tag: "COMMENT".to_string(),
             })
         }
-        Stmt::CommentOnConstraint { name, table } => {
+        Stmt::CommentOnConstraint {
+            name,
+            table,
+            comment,
+        } => {
             // v2.15: PG19 validates the constraint exists on the
-            // relation (42704; 42P01 when the relation is missing);
-            // the comment itself is not stored.
+            // relation (42704; 42P01 when the relation is missing).
+            // v2.54: the comment is stored (obj_description reads it
+            // back); keyed by (table storage key, constraint name)
+            // because pg_constraint OIDs are positional here.
             let t = eng
                 .db
                 .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
@@ -1156,6 +1170,16 @@ pub(crate) fn execute_inner(
                     format!("must be owner of relation \"{}\"", table),
                 ));
             }
+            // v2.54: store the comment under the table's storage key.
+            let tkey = eng
+                .db
+                .table_name_by_oid(t.oid)
+                .unwrap_or_else(|| table.clone());
+            crate::exec::alter::set_obj_comment(
+                &mut eng.db,
+                format!("con:{}:{}", tkey, name),
+                comment.as_deref(),
+            );
             Ok(ExecResult::Command {
                 tag: "COMMENT".to_string(),
             })

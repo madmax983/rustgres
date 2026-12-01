@@ -3360,6 +3360,7 @@ pub(crate) fn coltype_typ_string(ct: &ColType) -> String {
         ColType::Xid => "xid".into(),
         ColType::Oid => "oid".into(),
         ColType::Inet => "inet".into(),
+        ColType::Cidr => "cidr".into(),
         ColType::Tid => "tid".into(),
         ColType::Json => "json".into(),
         ColType::Jsonb => "jsonb".into(),

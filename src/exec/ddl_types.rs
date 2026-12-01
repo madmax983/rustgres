@@ -752,6 +752,38 @@ pub(crate) fn exec_drop_type(
     cascade: bool,
 ) -> Result<ExecResult, ExecError> {
     for name in names {
+        // v2.54: typed tables OF this type depend on it (PG19
+        // dependency graph): RESTRICT refuses with 2BP01, CASCADE
+        // drops the tables first.
+        if eng.db.types.contains_key(name) {
+            let typed: Vec<String> = eng
+                .db
+                .typed_tables
+                .iter()
+                .filter(|(_, ty)| ty.as_str() == name.as_str())
+                // typed_tables entries are not pruned by DROP TABLE
+                // (and the version map keeps dropped tables as
+                // keys); only currently-visible tables count.
+                .filter(|(t, _)| {
+                    eng.db
+                        .find_table(t, ctx.snap, &ctx.all_xids, ctx.session)
+                        .is_some()
+                })
+                .map(|(t, _)| t.clone())
+                .collect();
+            if !typed.is_empty() {
+                if !cascade {
+                    return Err(exec_err(
+                        "2BP01",
+                        format!(
+                            "cannot drop type {} because other objects depend on it",
+                            name
+                        ),
+                    ));
+                }
+                crate::exec::dml::exec_drop(eng, ctx, &typed, false, true)?;
+            }
+        }
         let prev = eng.db.types.remove(name);
         if prev.is_none() && !if_exists {
             return Err(exec_err(
@@ -1688,6 +1720,21 @@ pub(crate) fn exec_alter_type(
     if let Some(AlterTypeAction::RenameTo { new_name }) = actions.first() {
         return exec_alter_type_rename_to(eng, ctx, name, new_name);
     }
+    // v2.54: SET SCHEMA applies to every type kind (PG19
+    // AlterObjectSchemaStmt): validate the schema, then record the
+    // attribution the schema-contents scans consult.
+    if let Some(AlterTypeAction::SetSchema { schema }) = actions.first() {
+        if !eng.db.schemas.iter().any(|s| s == schema) {
+            return Err(exec_err(
+                "3F000",
+                format!("schema \"{}\" does not exist", schema),
+            ));
+        }
+        crate::exec::alter::set_obj_schema_to(eng, ctx, name, schema);
+        return Ok(ExecResult::Command {
+            tag: "ALTER TYPE".to_string(),
+        });
+    }
     // v2.50: enum actions on an enum type.
     if orig.enum_labels.is_some() {
         for action in actions {
@@ -2150,8 +2197,10 @@ pub(crate) fn exec_alter_type(
             }
             // v2.50: enum actions and RENAME TO are handled by the
             // early branches above and never reach the composite path.
+            // v2.54: SET SCHEMA likewise.
             AlterTypeAction::AddValue { .. }
             | AlterTypeAction::RenameValue { .. }
+            | AlterTypeAction::SetSchema { .. }
             | AlterTypeAction::RenameTo { .. } => {
                 return Err(exec_err("42809", format!("{} is not an enum", name)));
             }
@@ -2395,6 +2444,7 @@ pub(crate) fn exec_create_domain(
     default: Option<&DefaultExpr>,
     base_bit_typmod: Option<(i32, bool)>,
     base_numeric_typmod: Option<(u32, i32)>,
+    base_char_typmod: Option<(i32, bool)>,
     collate: Option<&str>,
 ) -> Result<ExecResult, ExecError> {
     if eng.db.types.contains_key(name) {
@@ -2428,6 +2478,19 @@ pub(crate) fn exec_create_domain(
     if let Some(crate::sql::DefaultExpr::Expr(e)) = default {
         check_expr_cast_usages(eng, ctx, e)?;
     }
+    // v2.54: a builtin base written by name (`CREATE DOMAIN d oid`)
+    // arrives with base_named = the builtin's own name; that is not
+    // a user type to resolve — only Composite-marker bases and
+    // array-of-named bases carry a real named reference.
+    let base_named: Option<&str> = match base_named {
+        Some(bn)
+            if *base != ColType::Composite
+                && crate::sql::coltype_by_name(bn).ok().as_ref() == Some(base) =>
+        {
+            None
+        }
+        other => other,
+    };
     let (base_ty, resolved_named, base_domain) = match base_named {
         None => (base.clone(), None, None),
         Some(bn) => match eng.db.find_type(bn) {
@@ -2528,6 +2591,12 @@ pub(crate) fn exec_create_domain(
     } else {
         base_numeric_typmod
     };
+    // v2.54 fix round: char base typmod, same suppression rule.
+    let domain_char_typmod = if base_domain.is_some() {
+        None
+    } else {
+        base_char_typmod
+    };
     eng.db.types.insert(
         name.to_string(),
         ShellType {
@@ -2544,6 +2613,7 @@ pub(crate) fn exec_create_domain(
                 default: default.cloned(),
                 bit_typmod: base_bit_typmod,
                 numeric_typmod: domain_numeric_typmod,
+                char_typmod: domain_char_typmod,
                 // v2.21: runtime-only (not carried by the WAL
                 // record), like the other post-hoc fields.
                 collation: collate.map(|s| s.to_string()),
@@ -2567,13 +2637,120 @@ pub(crate) fn exec_create_domain(
 
 /// v0.85: DROP DOMAIN [IF EXISTS] name [, ...] — mirrors DROP TYPE
 /// (dependents are not tracked, like the bounded type support).
+/// v2.54: dependency handling — a column declared with the domain
+/// (Table::domain_types) or a sub-domain based on it blocks a
+/// RESTRICT drop with 2BP01 (PG19 deleteOneObject); CASCADE drops
+/// those columns (and recursively the sub-domains) first.
 pub(crate) fn exec_drop_domain(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
     names: &[String],
     if_exists: bool,
+    cascade: bool,
 ) -> Result<ExecResult, ExecError> {
-    for name in names {
+    // Worklist: CASCADE pulls dependent sub-domains in behind the
+    // explicitly named ones.
+    let mut worklist: Vec<String> = names.to_vec();
+    let mut wi = 0;
+    while wi < worklist.len() {
+        let name = worklist[wi].clone();
+        wi += 1;
+        let mut dep_cols: Vec<(String, String)> = Vec::new();
+        let mut scan_tables: Vec<(String, Vec<Option<String>>, Vec<String>)> = Vec::new();
+        for (tname, vers) in eng.db.tables.iter() {
+            if let Some(t) = vers.iter().rev().find(|t| t.dropped_xmax == 0) {
+                scan_tables.push((
+                    tname.clone(),
+                    t.domain_types.clone(),
+                    t.columns.iter().map(|c| c.0.clone()).collect(),
+                ));
+            }
+        }
+        if let Some(tmps) = eng.db.temp_tables.get(&ctx.session) {
+            for (tname, t) in tmps.iter() {
+                scan_tables.push((
+                    tname.clone(),
+                    t.domain_types.clone(),
+                    t.columns.iter().map(|c| c.0.clone()).collect(),
+                ));
+            }
+        }
+        for (tname, dts, cols) in &scan_tables {
+            for (i, dt) in dts.iter().enumerate() {
+                if dt.as_deref() == Some(name.as_str()) {
+                    dep_cols.push((tname.clone(), cols[i].clone()));
+                }
+            }
+        }
+        let dep_domains: Vec<String> = eng
+            .db
+            .types
+            .iter()
+            .filter(|(_, st)| {
+                st.domain.as_ref().and_then(|d| d.base_domain.as_deref()) == Some(name.as_str())
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        if !dep_cols.is_empty() || !dep_domains.is_empty() {
+            if !cascade {
+                return Err(exec_err(
+                    "2BP01",
+                    format!(
+                        "cannot drop type {} because other objects depend on it",
+                        name
+                    ),
+                ));
+            }
+            for (tname, col) in &dep_cols {
+                let dropped = crate::exec::alter::alter_drop_column_ext(
+                    eng, ctx, tname, col, true, false, true,
+                );
+                if dropped.is_err() {
+                    // v2.54: PG19 dependency deletion escalates —
+                    // a domain column that cannot be dropped in
+                    // isolation (a partition-key column, or one a
+                    // partition expression reads) takes its whole
+                    // partitioned table with it under CASCADE
+                    // (create_table.sql intdom1: `table partitioned`
+                    // is gone afterwards).
+                    let is_partitioned = eng
+                        .db
+                        .find_table(tname, ctx.snap, &ctx.all_xids, ctx.session)
+                        .and_then(|t| t.partition.as_ref())
+                        .is_some_and(|p| p.is_partitioned);
+                    if is_partitioned {
+                        crate::exec::dml::exec_drop(
+                            eng,
+                            ctx,
+                            std::slice::from_ref(tname),
+                            false,
+                            true,
+                        )?;
+                    } else {
+                        dropped?;
+                    }
+                }
+            }
+            for d in dep_domains {
+                if !worklist.contains(&d) {
+                    worklist.push(d);
+                }
+            }
+        }
+        drop_one_domain(eng, ctx, &name, if_exists)?;
+    }
+    Ok(ExecResult::Command {
+        tag: "DROP DOMAIN".to_string(),
+    })
+}
+
+fn drop_one_domain(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &String,
+    if_exists: bool,
+) -> Result<(), ExecError> {
+    {
         let prev = eng.db.types.remove(name);
         let is_domain = prev.as_ref().is_some_and(|st| st.domain.is_some());
         if !is_domain {
@@ -2589,7 +2766,7 @@ pub(crate) fn exec_drop_domain(
                     format!("type \"{}\" does not exist", name),
                 ));
             }
-            continue;
+            return Ok(());
         }
         ctx.writes.push(WriteOp::DropType {
             name: name.clone(),
@@ -2597,9 +2774,7 @@ pub(crate) fn exec_drop_domain(
         });
         clean_type_owner_acl(eng, ctx, name);
     }
-    Ok(ExecResult::Command {
-        tag: "DROP DOMAIN".to_string(),
-    })
+    Ok(())
 }
 
 /// v0.97: ALTER DOMAIN (PG19 AlterDomainStmt, bounded). Mutates the
@@ -2802,6 +2977,56 @@ fn validate_domain_new_check(
     Ok(())
 }
 
+/// v2.54 fix round: PG19 validateDomainNotNullConstraint — scan
+/// every column typed by domain `dname` (or by a domain derived
+/// from it) for stored NULLs; the first one found refuses the
+/// ALTER DOMAIN ... SET NOT NULL with 23502.
+fn validate_domain_not_null(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    dname: &str,
+) -> Result<(), ExecError> {
+    let tables = all_tables_snapshot(eng, ctx);
+    for (tname, t) in &tables {
+        for i in 0..t.columns.len() {
+            let Some(Some(cd)) = t.domain_types.get(i) else {
+                continue;
+            };
+            if !domain_chain_includes(&eng.db, cd, dname) {
+                continue;
+            }
+            let is_elem = t.domain_elem.get(i).copied().unwrap_or(false);
+            for rv in t
+                .rows
+                .iter()
+                .filter(|r| row_visible(r, ctx.snap, &ctx.all_xids))
+            {
+                let Some(cell) = rv.values.get(i) else {
+                    continue;
+                };
+                let has_null = if is_elem {
+                    match cell {
+                        Value::Array(a) => a.elems.iter().any(|e| matches!(e, Value::Null)),
+                        _ => false,
+                    }
+                } else {
+                    matches!(cell, Value::Null)
+                };
+                if has_null {
+                    return Err(exec_err(
+                        "23502",
+                        format!(
+                            "column \"{}\" of table \"{}\" contains null values",
+                            t.columns[i].0, tname
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_alter_domain(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -2820,6 +3045,20 @@ pub(crate) fn exec_alter_domain(
         .clone()
         .ok_or_else(|| exec_err("42809", format!("\"{}\" is not a domain", name)))?;
     match action {
+        // v2.54: SET SCHEMA — schema attribution only; the domain
+        // definition itself is untouched.
+        AlterDomainAction::SetSchema { schema } => {
+            if !eng.db.schemas.iter().any(|s| s == schema) {
+                return Err(exec_err(
+                    "3F000",
+                    format!("schema \"{}\" does not exist", schema),
+                ));
+            }
+            crate::exec::alter::set_obj_schema_to(eng, ctx, name, schema);
+            return Ok(ExecResult::Command {
+                tag: "ALTER DOMAIN".to_string(),
+            });
+        }
         AlterDomainAction::AddConstraint {
             name: cname,
             expr,
@@ -2920,6 +3159,18 @@ pub(crate) fn exec_alter_domain(
             }
         }
         AlterDomainAction::SetNotNull => {
+            // v2.54 fix round: PG19 AlterDomain validates existing
+            // data before setting NOT NULL (typecmds.c
+            // validateDomainNotNullConstraint): any column whose
+            // type is this domain (or a domain derived from it)
+            // holding a NULL — or, for an array-of-domain column, a
+            // NULL element — refuses with 23502 naming the first
+            // offending column. The flag used to be flipped blindly,
+            // so `alter domain dnotnulltest set not null` succeeded
+            // over stored NULLs.
+            if !dom.not_null {
+                validate_domain_not_null(eng, ctx, name)?;
+            }
             dom.not_null = true;
         }
         AlterDomainAction::DropNotNull => {

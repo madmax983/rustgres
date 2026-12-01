@@ -46,6 +46,15 @@ pub(crate) fn pg_class_schema() -> Vec<QCol> {
         // filenode numbering; REINDEX generation changes are not
         // modeled, so before/after comparisons see it unchanged).
         ("relfilenode", ColType::Int),
+        // v2.54: relpersistence (appended; PG19 pg_class) — 'p'
+        // permanent, 't' temporary, 'u' unlogged (Database::
+        // unlogged_tables, maintained by CREATE / SET LOGGED /
+        // SET UNLOGGED).
+        ("relpersistence", ColType::SingleChar),
+        // v2.54: reltablespace (appended; PG19 pg_class) — 0 for
+        // every relation (all objects live in the database's
+        // default tablespace in this engine).
+        ("reltablespace", ColType::Int),
     ]
     .into_iter()
     .map(|(n, ty)| QCol {
@@ -172,6 +181,13 @@ pub(crate) fn pg_class_scan(
         ];
         cells.extend(rel_stats_cells(db, name, kind_byte));
         cells.push(Value::Int(t.oid as i64));
+        // v2.54: relpersistence — unlogged tables report 'u'.
+        cells.push(Value::SingleChar(if db.unlogged_tables.contains(name) {
+            b'u'
+        } else {
+            b'p'
+        }));
+        cells.push(Value::Int(0));
         rows.push(QRow {
             cells: Row::new(cells),
             prov: Vec::new(),
@@ -198,6 +214,8 @@ pub(crate) fn pg_class_scan(
             ];
             cells.extend(rel_stats_cells(db, name, b'r'));
             cells.push(Value::Int(t.oid as i64));
+            cells.push(Value::SingleChar(b't'));
+            cells.push(Value::Int(0));
             rows.push(QRow {
                 cells: Row::new(cells),
                 prov: Vec::new(),
@@ -238,6 +256,20 @@ pub(crate) fn pg_class_scan(
             ];
             cells.extend(rel_stats_cells(db, &d.name, kind_byte));
             cells.push(Value::Int(oids.get(&d.name).copied().unwrap_or(0)));
+            // v2.54: relpersistence — this session's temp indexes
+            // report 't', everything else 'p'.
+            cells.push(Value::SingleChar(
+                if db
+                    .temp_indexes
+                    .get(&session)
+                    .is_some_and(|m| m.contains_key(&d.name))
+                {
+                    b't'
+                } else {
+                    b'p'
+                },
+            ));
+            cells.push(Value::Int(0));
             rows.push(QRow {
                 cells: Row::new(cells),
                 prov: Vec::new(),
@@ -275,6 +307,8 @@ pub(crate) fn pg_class_scan(
             ];
             cells.extend(rel_stats_cells(db, cname, b'r'));
             cells.push(Value::Int(coid));
+            cells.push(Value::SingleChar(b'p'));
+            cells.push(Value::Int(0));
             rows.push(QRow {
                 cells: Row::new(cells),
                 prov: Vec::new(),
@@ -302,6 +336,8 @@ pub(crate) fn pg_class_scan(
         ];
         cells.extend(rel_stats_cells(db, "pg_class", b'r'));
         cells.push(Value::Int(1259));
+        cells.push(Value::SingleChar(b'p'));
+        cells.push(Value::Int(0));
         rows.push(QRow {
             cells: Row::new(cells),
             prov: Vec::new(),
@@ -344,6 +380,10 @@ pub(crate) fn pg_attribute_schema() -> Vec<QCol> {
         // v2.28: attidentity ('' / 'a' / 'd'), appended like the
         // v2.27 columns.
         ("attidentity", ColType::Text),
+        // v2.54: attisdropped (appended; PG19 pg_attribute). This
+        // engine physically removes dropped columns from the table
+        // definition, so every scanned attribute is live: false.
+        ("attisdropped", ColType::Bool),
     ]
     .into_iter()
     .map(|(n, ty)| QCol {
@@ -392,6 +432,7 @@ pub(crate) fn pg_attribute_scan(
                         Value::Bool(true),
                         Value::Int(0),
                         Value::text(""),
+                        Value::Bool(false),
                     ]),
                     prov: Vec::new(),
                 });
@@ -427,6 +468,9 @@ pub(crate) fn pg_attribute_scan(
                         b'd' => "d",
                         _ => "",
                     }),
+                    // v2.54: attisdropped — scanned attributes are
+                    // live by construction.
+                    Value::Bool(false),
                 ]),
                 prov: Vec::new(),
             });
@@ -5718,6 +5762,26 @@ pub(crate) fn pg_type_schema() -> Vec<QCol> {
     .collect()
 }
 
+/// v2.54: PG19 makeArrayTypeName — the array type of `base` is
+/// `_<base>`, with extra leading underscores prepended until the
+/// name is free among type and relation names (after
+/// `ALTER TABLE attmp_array2 RENAME TO _attmp_array`, attmp_array's
+/// array type is `__attmp_array`, exactly as PG reports it).
+pub(crate) fn array_type_name(db: &Database, base: &str) -> String {
+    let mut taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for k in db.types.keys() {
+        taken.insert(k.as_str());
+    }
+    for k in db.tables.keys() {
+        taken.insert(k.rsplit('.').next().unwrap_or(k));
+    }
+    let mut cand = format!("_{}", base);
+    while taken.contains(cand.as_str()) {
+        cand = format!("_{}", cand);
+    }
+    cand
+}
+
 pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
     let schema = pg_type_schema();
     let mut names: Vec<&String> = db.types.keys().collect();
@@ -5787,7 +5851,7 @@ pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
                 Value::SingleChar(b','),
                 Value::Int(0),
                 Value::Int(0),
-                Value::Int(name_oid(&format!("_{}", name)) as i64),
+                Value::Int(name_oid(&array_type_name(db, name)) as i64),
                 Value::Int(0),
                 Value::Int(0),
                 Value::Int(0),
@@ -5808,6 +5872,101 @@ pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
             ]),
             prov: Vec::new(),
         });
+    }
+    // v2.54: array-type rows for user types, plus rowtype + array
+    // rows for tables (PG19: every relation's composite type and
+    // its array type live in pg_type). OIDs use the name_oid
+    // scheme, matching type_oid_for_name / array_type_name.
+    let array_row = |elem_oid: i64, arr_name: &str, align: u8| QRow {
+        cells: Row::new(vec![
+            Value::Int(name_oid(arr_name) as i64),
+            Value::text(arr_name.to_string()),
+            Value::Int(2200),
+            Value::Int(role_oid_pub(&db.db_owner) as i64),
+            Value::SmallInt(-1),
+            Value::Bool(false),
+            Value::SingleChar(b'b'),
+            Value::SingleChar(b'A'),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::SingleChar(b','),
+            Value::Int(0),
+            Value::Int(elem_oid),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::SingleChar(align),
+            Value::SingleChar(b'x'),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]),
+        prov: Vec::new(),
+    };
+    for name in db.types.keys() {
+        let st = &db.types[name];
+        let align = if st.composite.is_some() { b'd' } else { b'i' };
+        out.push(array_row(
+            name_oid(name) as i64,
+            &array_type_name(db, name),
+            align,
+        ));
+    }
+    let mut tnames: Vec<&String> = db.tables.keys().collect();
+    tnames.sort();
+    for key in tnames {
+        let Some(t) = db.tables[key].iter().rev().find(|t| t.dropped_xmax == 0) else {
+            continue;
+        };
+        let base = key.rsplit('.').next().unwrap_or(key);
+        let arr = array_type_name(db, base);
+        out.push(QRow {
+            cells: Row::new(vec![
+                Value::Int(name_oid(base) as i64),
+                Value::text(base.to_string()),
+                Value::Int(2200),
+                Value::Int(role_oid_pub(&t.owner) as i64),
+                Value::SmallInt(-1),
+                Value::Bool(false),
+                Value::SingleChar(b'c'),
+                Value::SingleChar(b'U'),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::SingleChar(b','),
+                Value::Int(t.oid as i64),
+                Value::Int(0),
+                Value::Int(name_oid(&arr) as i64),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::SingleChar(b'd'),
+                Value::SingleChar(b'x'),
+                Value::Bool(false),
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]),
+            prov: Vec::new(),
+        });
+        out.push(array_row(name_oid(base) as i64, &arr, b'd'));
     }
     (schema, out)
 }

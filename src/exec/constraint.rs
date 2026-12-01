@@ -182,6 +182,14 @@ pub(crate) fn check_domain_value(
         if let Some(inner) = &dom.base_domain {
             check_domain_value(q, inner, value, false)?;
         }
+        // v2.54 fix round: PG19 domain_check evaluates the domain's
+        // CHECK constraints on NULL values too — a check that
+        // returns FALSE for NULL (e.g. `VALUE IS DISTINCT FROM
+        // NULL`) rejects the null (23514); a check returning NULL
+        // passes, like any other value. The early return here used
+        // to skip the checks entirely, so `null::inotnull` and
+        // `INSERT INTO dom_table VALUES (null)` wrongly succeeded.
+        run_domain_checks(q, &dom, dname, value)?;
         return Ok(Value::Null);
     }
     // Domain over domain: the inner domain's constraints run first
@@ -230,8 +238,65 @@ pub(crate) fn check_domain_value(
     } else {
         value
     };
+    // v2.54 fix round: a char/varchar typmod of the base — for a
+    // domain over an array of varchar(n)/char(n) the ColType drops
+    // the element typmod, so the domain carries it and the coercion
+    // happens here, before the CHECKs (PG's coerce_to_domain applies
+    // the base typmod the same way). Scalar bases carry the typmod
+    // in the ColType and mostly arrive pre-coerced; applying the
+    // assignment cast again is a no-op for them. Overlong non-blank
+    // excess is 22001 ("value too long for type character
+    // varying(n)") — this is what rejects the domarrtest 'toolong'
+    // element for `domainchar4arr varchar(4)[2][3]`.
+    let char_coerced_holder: Value;
+    let value = if let Some((n, varying)) = dom.char_typmod {
+        let target = if varying {
+            ColType::Varchar(Some(n))
+        } else {
+            ColType::Char(Some(n))
+        };
+        match value {
+            Value::Text(_) | Value::BpChar(_) => {
+                char_coerced_holder = super::cast::eval_assign_cast(value, &target)?;
+                &char_coerced_holder
+            }
+            Value::Array(a)
+                if matches!(
+                    a.elem,
+                    crate::storage::ArrayElem::Varchar | crate::storage::ArrayElem::Char
+                ) =>
+            {
+                let mut a2 = (**a).clone();
+                for e in &mut a2.elems {
+                    if matches!(e, Value::Text(_) | Value::BpChar(_)) {
+                        *e = super::cast::eval_assign_cast(e, &target)?;
+                    }
+                }
+                char_coerced_holder = Value::Array(Box::new(a2));
+                &char_coerced_holder
+            }
+            _ => value,
+        }
+    } else {
+        value
+    };
     // This domain's CHECKs see a one-column scope named `value` (PG19's
     // VALUE pseudo-column).
+    run_domain_checks(q, &dom, dname, value)?;
+    Ok(value.clone())
+}
+
+/// v0.85: evaluate one domain's CHECK constraints against one value
+/// (PG19 domain_check). Only a FALSE result violates (23514); TRUE
+/// and NULL pass. Runs for NULL values as well as non-null ones —
+/// PG evaluates domain checks with a NULL datum, which is what makes
+/// `CHECK (VALUE IS DISTINCT FROM NULL)` domains reject nulls.
+fn run_domain_checks(
+    q: &mut Q,
+    dom: &crate::storage::DomainDef,
+    dname: &str,
+    value: &Value,
+) -> Result<(), ExecError> {
     for c in &dom.checks {
         let schema = vec![QCol {
             qual: String::new(),
@@ -256,7 +321,7 @@ pub(crate) fn check_domain_value(
             ));
         }
     }
-    Ok(value.clone())
+    Ok(())
 }
 
 /// v0.97: the domain name for a `pg_typeof(arg)` argument that is

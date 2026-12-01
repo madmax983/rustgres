@@ -3633,6 +3633,9 @@ fn is_generic_guc(name: &str) -> bool {
             | "timezone"
             | "search_path"
             | "default_table_access_method"
+            // v2.54: PG19 developer GUC (boot val off); the
+            // alter_table suite SHOWs it.
+            | "allow_system_table_mods"
     )
 }
 
@@ -3777,6 +3780,8 @@ fn guc_default(name: &str) -> &'static str {
         "fsync" => "on",
         "wal_sync_method" => "fdatasync",
         "allow_in_place_tablespaces" => "off",
+        // v2.54: PG19 boot val for allow_system_table_mods.
+        "allow_system_table_mods" => "off",
         "password_encryption" => "scram-sha-256",
         "datestyle" => "ISO, MDY",
         "client_encoding" => "UTF8",
@@ -5171,6 +5176,18 @@ fn run_statement(
             } => {
                 return Err(err_25001(
                     "DROP INDEX CONCURRENTLY cannot run inside a transaction block",
+                ));
+            }
+            // v2.54: ALTER TABLE ... DETACH PARTITION CONCURRENTLY
+            // is likewise barred from transaction blocks (PG19
+            // PreventInTransactionBlock, 25001).
+            Stmt::AlterTable { actions, .. }
+                if actions.iter().any(|a| {
+                    matches!(a, crate::sql::AlterAction::DetachPartition { mode: 1, .. })
+                }) =>
+            {
+                return Err(err_25001(
+                    "ALTER TABLE ... DETACH PARTITION CONCURRENTLY cannot run inside a transaction block",
                 ));
             }
             _ => {}

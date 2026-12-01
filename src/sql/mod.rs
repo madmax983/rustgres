@@ -64,6 +64,9 @@ mod v180_cast_encoding_tests;
 #[path = "test_mods/v182_jsonop_encoding_tests.rs"]
 mod v182_jsonop_encoding_tests;
 #[cfg(test)]
+#[path = "test_mods/v254_alter_table_tests.rs"]
+mod v254_alter_table_tests;
+#[cfg(test)]
 #[path = "test_mods/v72_ddl_tests.rs"]
 mod v72_ddl_tests;
 
