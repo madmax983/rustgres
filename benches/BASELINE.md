@@ -2,6 +2,119 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: session TimeZone lookups clone a String just to borrow it — fix — 2026-12-01
+
+### Workload
+
+New harness, `benches/profile_timestamptz.py` (self-contained
+launch-under-valgrind pattern, same shape as `profile_window_range.py`):
+a table with two `timestamptz` columns (`created_at`/`updated_at`,
+the common audit-column pair), bulk-loaded with `--rows` rows spread
+across ~30 years so every row renders a distinct instant, session
+`TimeZone` set to `America/New_York` (a named zone with DST rules —
+the realistic "server stores UTC, session renders local time"
+deployment, not the trivial fixed-offset/UTC no-op path), then driven
+through `--queries` rounds of `SELECT id, created_at, updated_at FROM
+bench_tstz` over the real wire protocol. v2.53 (TIMESTAMPTZ, landed
+2026-12-01) added the zone-lookup machinery in `src/datetime.rs`
+(`session_tz_name`, `tz_lookup_utc`/`tz_lookup_local`, `zone_def`) but
+it had never been profiled; every timestamptz cell of every row goes
+through `Value::to_text` (`src/storage.rs:5057`) ->
+`format_timestamptz`, so the harness is dominated by the per-cell
+zone-resolution cost, not one-time DDL/INSERT setup.
+
+### Profile
+
+dhat (valgrind 3.22.0), `--rows 2000 --queries 10`, kept log
+`benches/profiles/dhat.out.tstz-base-n2000q10-2026-12-01`: of
+826,265 total allocated blocks, every call stack containing
+`format_timestamptz` sums to **51.24%** (423,380 blocks) — comfortably
+over the 5% floor and the single largest attributable group in the
+workload. Breaking that down by call stack: `session_tz_name`
+(`SESSION_TZ.with(|c| c.borrow().clone()...)`, `datetime.rs:141`)
+accounts for 92,000 of those blocks and `tz_lookup_utc`/
+`tz_lookup_local` (which calls `session_tz_name` again internally via
+`session_bare_numeric_offset`, plus its own `abbr.to_string()`)
+accounts for 116,000 — together **25.2%** of all allocations in the
+workload are a `String` clone of a thread-local GUC value that every
+call site immediately borrows as `&str` and drops.
+
+Callgrind (`--rows` 500/1000/2000, `--queries 10`) confirms linear
+growth (no algorithmic issue, inherent per-row cost): Ir 435,793,964 /
+867,060,907 / 1,734,749,523 — ~1.99x then ~2.00x per doubling of rows.
+
+### Hypothesis
+
+`session_tz_name() -> String` (`datetime.rs:140`) clones the session
+`TimeZone` GUC out of a `RefCell<Option<String>>` thread-local on
+every call, but essentially every call site in `src/datetime.rs`
+(`format_timestamptz`, `format_timestamptz_iso`,
+`timestamptz_to_local`, `timestamptz_timetz`,
+`session_bare_numeric_offset`, `session_abbrev_offset`,
+`is_session_zone_abbrev`, `zone_offset_for_extract`, the `'now'`/
+`'today'` special-value resolvers, zone-less timestamp/timetz
+parsing, `timestamptz_add_interval`) only ever borrows the result as
+`&str` for the duration of one lookup call and then drops it — the
+owned `String` never outlives that one expression. Reading the
+thread-local directly and handing the lookup a borrowed `&str`
+removes the clone with no change to which zone is resolved or what it
+resolves to.
+
+### Change
+
+`src/datetime.rs`: added `with_session_tz<R>(f: impl FnOnce(&str) ->
+R) -> R`, a borrow-only accessor that reads `SESSION_TZ` without
+cloning (`SESSION_TZ.with(|c| f(c.borrow().as_deref().unwrap_or("UTC")))`).
+Replaced the `session_tz_name()`-then-immediately-borrow pattern with
+`with_session_tz(|z| ...)` at the ~20 internal call sites where the
+owned `String` was never used beyond that one borrow (listed in the
+Hypothesis section above). `session_tz_name()` itself is unchanged
+and still used as-is by the handful of external callers
+(`src/exec/cast.rs`, `src/exec/eval.rs`, `src/exec/funcs.rs`,
+`src/exec/json.rs`, `src/exec/jsonpath.rs`) and by
+`date_trunc_tz`/`format_with_pattern`, where the zone reference is
+threaded across more than one subsequent call and converting it would
+have required a larger restructure for no measured benefit in this
+workload — left alone per the smallest-change rule. No behavior
+changed: same zone resolved, same offset/abbreviation returned, same
+`Option`/`Result` shape. Full suite (1629 tests) passes unchanged.
+
+### Measurement
+
+dhat (`benches/profile_timestamptz.py --tool dhat`), total allocated
+blocks/bytes, same harness/workload/machine/session, `--queries 10`:
+
+| rows | base blocks | after blocks | delta | base bytes | after bytes | delta |
+|---|---|---|---|---|---|---|
+| 500 | 208,551 | 185,551 | **-11.03%** | 12,866,994 | 12,498,994 | -2.86% |
+| 1000 | 414,461 | 368,461 | **-11.10%** | 25,494,200 | 24,758,200 | -2.89% |
+| 2000 | 826,265 | 734,265 | **-11.13%** | 50,886,532 | 49,414,532 | -2.89% |
+
+The block-count delta clears the floor (≥10% reduction in allocation
+count) on its own at every size tested. The byte-count delta does not
+(each removed allocation is a short zone-name string, so the average
+freed block is small) — reported for completeness, not as the
+clearing claim.
+
+Callgrind (`Ir`), same sizes, for context (does **not** clear the 5%
+floor and is not the basis for this change — a thread-local-clone-vs-
+borrow swap mostly moves heap-allocator instructions, and this debug
+build's bounds-check/parsing overhead dominates the total):
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 500 | 435,793,964 | 430,847,742 | -1.14% |
+| 1000 | 867,060,907 | 857,305,025 | -1.12% |
+| 2000 | 1,734,749,523 | 1,715,009,961 | -1.14% |
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_timestamptz.py --tool dhat --rows 2000 --queries 10
+python3 benches/profile_timestamptz.py --tool callgrind --sizes --queries 10
+```
+
 ## Bolt: RANGE-offset window frames rescan the partition from 0 on every row — fix — 2026-11-30
 
 ### Workload
