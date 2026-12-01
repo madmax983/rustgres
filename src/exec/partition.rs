@@ -4055,12 +4055,18 @@ fn rewrite_ref_expr(
         Expr::BitNot(a) => Expr::BitNot(Box::new(rewrite_ref_expr(
             a, tctx, cols, new_vals, old_vals, run, slots,
         ))),
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: Box::new(rewrite_ref_expr(
                 expr, tctx, cols, new_vals, old_vals, run, slots,
             )),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::IsNull { expr, neg } => Expr::IsNull {
             expr: Box::new(rewrite_ref_expr(
@@ -7918,10 +7924,16 @@ fn subst_tg_vars(e: &Expr, tctx: &TrigCtx) -> Expr {
         Expr::Not(a) => Expr::Not(Box::new(subst_tg_vars(a, tctx))),
         Expr::Neg(a) => Expr::Neg(Box::new(subst_tg_vars(a, tctx))),
         Expr::BitNot(a) => Expr::BitNot(Box::new(subst_tg_vars(a, tctx))),
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: Box::new(subst_tg_vars(expr, tctx)),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::IsNull { expr, neg } => Expr::IsNull {
             expr: Box::new(subst_tg_vars(expr, tctx)),

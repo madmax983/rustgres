@@ -1240,10 +1240,12 @@ pub(crate) fn replace_subquery_refs(
             expr: e,
             to,
             written,
+            ts_typmod,
         } => Expr::Cast {
             expr: Box::new(replace_subquery_refs(e, alias, items, out_names, pulled)),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::CastNamed { expr: e, name } => Expr::CastNamed {
             expr: Box::new(replace_subquery_refs(e, alias, items, out_names, pulled)),
@@ -1688,10 +1690,12 @@ pub(crate) fn qualify_expr_cols(
             expr: e,
             to,
             written,
+            ts_typmod,
         } => Expr::Cast {
             expr: Box::new(qualify_expr_cols(e, from, eng, snap, own, session)),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         // v1.56: recurse into Func args, Cmp sides, And/Or so columns
         // inside them get qualified too (previously only Cast was

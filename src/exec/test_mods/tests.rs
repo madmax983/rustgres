@@ -1019,8 +1019,14 @@ fn v17_datetime_functions() {
         one(&mut eng, "SELECT make_timestamp(2026, 1, 1, 0, 0, 0)"),
         "2026-01-01 00:00:00"
     );
+    // v2.53: PG allows hour 24 exactly at 24:00:00 (end of day),
+    // rolling to the next day; 24:01 still errors.
     assert_eq!(
-        err_code(&mut eng, "SELECT make_timestamp(2026, 1, 1, 24, 0, 0)"),
+        one(&mut eng, "SELECT make_timestamp(2026, 1, 1, 24, 0, 0)"),
+        "2026-01-02 00:00:00"
+    );
+    assert_eq!(
+        err_code(&mut eng, "SELECT make_timestamp(2026, 1, 1, 24, 1, 0)"),
         "22008"
     );
     assert_eq!(

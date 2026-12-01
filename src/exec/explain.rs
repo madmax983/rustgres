@@ -1163,6 +1163,7 @@ pub(crate) fn pg_rewrite_coercions(e: &Expr, pctx: &PgPlanCtx) -> Option<Expr> {
                         expr: Box::new(rw),
                         to: *want,
                         written: Some(PG_SYNTH_COERCE_WRITTEN.to_string()),
+                        ts_typmod: None,
                     }
                 });
             }
@@ -1201,6 +1202,7 @@ pub(crate) fn pg_rewrite_coercions(e: &Expr, pctx: &PgPlanCtx) -> Option<Expr> {
                         expr: Box::new(rw),
                         to: common,
                         written: Some(PG_SYNTH_COERCE_WRITTEN.to_string()),
+                        ts_typmod: None,
                     })
                 } else {
                     // Unreachable (common is the max rank); fail closed.
@@ -1769,7 +1771,9 @@ pub(crate) fn pg_expr_target(
             op.sql(),
             pg_expr_text(right, pctx, qualify)?
         )),
-        Expr::Cast { expr, to, written } => {
+        Expr::Cast {
+            expr, to, written, ..
+        } => {
             let label = pg_type_label(*to)?;
             // v1.57: synthesized implicit-coercion casts (see
             // pg_rewrite_coercions) render PG19's get_coercion_expr form

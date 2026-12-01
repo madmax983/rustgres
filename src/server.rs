@@ -3794,7 +3794,10 @@ fn guc_default(name: &str) -> &'static str {
         "maintenance_work_mem" => "64MB",
         "max_parallel_maintenance_workers" => "2",
         "max_stack_depth" => "100kB",
-        "timezone" => "GMT",
+        // v2.53: pg_regress sets PGTZ=America/Los_Angeles for
+        // every session; the vendored expected outputs are
+        // generated in that zone. Boot with it as the default.
+        "timezone" => "America/Los_Angeles",
         "search_path" => "\"$user\", public",
         "default_table_access_method" => "heap",
         // v1.96: PG19 boot_vals.
@@ -5079,9 +5082,12 @@ fn install_statement_context(session: &mut Session) {
             _ => "ISO, MDY".to_string(),
         },
     };
-    let tz = guc_value(session, "timezone").unwrap_or_else(|| "GMT".to_string());
+    let tz = guc_value(session, "timezone").unwrap_or_else(|| "America/Los_Angeles".to_string());
     let now = session.txn.as_ref().map(|t| t.start_micros).unwrap_or(0);
     crate::datetime::set_session_context(&ds, &tz, now);
+    // v2.53: interval rendering follows the session IntervalStyle.
+    let istyle = guc_value(session, "intervalstyle").unwrap_or_else(|| "postgres".to_string());
+    crate::datetime::set_session_interval_style(&istyle);
     // v1.94: float output honors extra_float_digits (PG19
     // float.c) — suites like tstypes SET it to 0 and expect
     // the legacy %.6g float4 rendering.

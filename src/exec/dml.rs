@@ -2062,6 +2062,7 @@ pub(crate) fn exec_create_table_as(
         domain_types: vec![None; ncols],
         enum_types: vec![None; ncols],
         bit_typmods: vec![None; ncols],
+        ts_typmods: vec![None; ncols],
         domain_elem: vec![false; ncols],
         not_null: vec![false; ncols],
         nn_local: vec![true; ncols],
@@ -3720,6 +3721,8 @@ pub(crate) fn exec_insert_inner(
                     &gen_schema,
                     &mut values,
                 )?;
+                // v2.53: timestamp typmod rounding at assignment.
+                apply_ts_typmods(&meta, &mut values);
                 check_row_constraints(
                     eng,
                     ctx.snap,
@@ -3946,6 +3949,8 @@ pub(crate) fn exec_insert_inner(
                     &gen_schema,
                     &mut values,
                 )?;
+                // v2.53: timestamp typmod rounding at assignment.
+                apply_ts_typmods(&meta, &mut values);
                 // v0.9: NOT NULL + CHECK.
                 check_row_constraints(
                     q.eng,
@@ -4759,6 +4764,8 @@ pub(crate) fn exec_insert_inner(
                         &meta_for_upsert,
                         &mut new_values,
                     )?;
+                    // v2.53: timestamp typmod rounding at assignment.
+                    apply_ts_typmods(&meta_for_upsert, &mut new_values);
                     check_row_constraints(
                         eng,
                         ctx.snap,
@@ -6045,6 +6052,8 @@ pub(crate) fn exec_update_inner(
                 let assigned = std::mem::replace(&mut new_values[ci], Value::Null);
                 new_values[ci] = coerce_assign_composite(eng, assigned, comp)?;
             }
+            // v2.53: timestamp typmod rounding at assignment.
+            apply_ts_typmods(&meta, &mut new_values);
             // v0.70: route the new row through the partitioned target. A
             // changed partition key moves the row to another leaf
             // (delete old version + insert new), like PostgreSQL.
@@ -6113,6 +6122,8 @@ pub(crate) fn exec_update_inner(
                 &dst_meta,
                 &mut new_dst,
             )?;
+            // v2.53: timestamp typmod rounding at assignment.
+            apply_ts_typmods(&dst_meta, &mut new_dst);
             // v0.9: NOT NULL + CHECK on the new row (destination metadata).
             check_row_constraints(
                 eng,

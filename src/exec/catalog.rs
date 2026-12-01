@@ -2761,10 +2761,16 @@ pub(crate) fn resolve_predicate_columns_in(
             expr: Box::new(r(expr)?),
             zone: zone.as_deref().map(r).transpose()?.map(Box::new),
         }),
-        Expr::Cast { expr, to, written } => Ok(Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Ok(Expr::Cast {
             expr: Box::new(r(expr)?),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         }),
         // v0.81: named casts, row constructors and field accesses
         // rebuild with resolved operands.

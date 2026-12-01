@@ -5782,6 +5782,11 @@ pub struct Table {
     /// (`Some((n, varying))` for `bit(n)` / `bit varying(n)`; bare
     /// `bit` is `(1, false)`). Enforced on row writes (varbit.c).
     pub bit_typmods: Vec<Option<(i32, bool)>>,
+    /// v2.53: declared timestamp precision per column, parallel
+    /// to `columns` (`Some(p)` for `timestamp(p)` /
+    /// `timestamptz(p)` columns). Enforced (rounding) on row
+    /// writes (PG's AdjustTimestampForTypmod).
+    pub ts_typmods: Vec<Option<i32>>,
     /// v0.85: iff `domain_types[i]` is `Some` and the column was
     /// declared as `d[]`: the domain applies per array element.
     pub domain_elem: Vec<bool>,
@@ -5946,6 +5951,8 @@ impl Table {
             enum_types: vec![None; n],
             // v1.93: no declared bit typmods by default.
             bit_typmods: vec![None; n],
+            // v2.53: no declared timestamp precisions by default.
+            ts_typmods: vec![None; n],
             domain_elem: vec![false; n],
             rows: Vec::new(),
             row_index: HashMap::default(),
@@ -6051,6 +6058,11 @@ impl Table {
         t.domain_elem = def.domain_elem.clone();
         // v1.93: declared bit typmods per column.
         t.bit_typmods = def.bit_typmods.clone();
+        // v2.53: declared timestamp precisions per column
+        // (defensive resize like enum_types: older def paths may
+        // be short).
+        t.ts_typmods = def.ts_typmods.clone();
+        t.ts_typmods.resize(t.columns.len(), None);
         // v0.72: per-column STORAGE overrides (LIKE ... INCLUDING
         // STORAGE); `None` keeps the type default from `Table::new`.
         for (i, s) in def.storage.iter().enumerate() {

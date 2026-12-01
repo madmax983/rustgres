@@ -331,6 +331,7 @@ pub(crate) fn exec_create(
             d.composite_types.push(comp);
             d.domain_types.push(dom);
             d.bit_typmods.push(None);
+            d.ts_typmods.push(None);
             d.domain_elem.push(false);
             d.not_null.push(false);
             d.defaults.push(None);

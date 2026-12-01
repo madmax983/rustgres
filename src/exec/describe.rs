@@ -1468,7 +1468,9 @@ pub(crate) fn expr_col_name_strength(e: &Expr) -> (String, u8) {
                 (inner, s)
             }
         }
-        Expr::Cast { expr, to, written } => {
+        Expr::Cast {
+            expr, to, written, ..
+        } => {
             // v0.93: a func-style cast (`float8(q1)`) is named after the
             // type name as written (PG19 treats the type-named call like
             // a function call for output naming).
@@ -1787,6 +1789,9 @@ pub(crate) fn expr_type(
                 ColType::TimeTz => ColType::Time,
                 ColType::Time => ColType::TimeTz,
                 ColType::Date => ColType::Timestamptz,
+                // v2.53: an unknown-typed literal resolves to
+                // timestamptz, so the result is a plain timestamp.
+                ColType::Text | ColType::Char(_) | ColType::Varchar(_) => ColType::Timestamp,
                 other => other,
             })
         }

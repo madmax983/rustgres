@@ -23,6 +23,12 @@ pub(crate) struct Parser {
     /// read by CREATE DOMAIN, whose array base (`numeric(4,2)[1]`)
     /// drops the typmod from the ColType entirely.
     pub(crate) last_numeric_typmod: Option<(u32, i32)>,
+    /// v2.53: the fractional-seconds precision of the most recent
+    /// timestamp/timestamptz type name parsed by
+    /// parse_type_name_rest — ColType::Timestamp/Timestamptz carry
+    /// no typmod, so column definitions read it from here (PG
+    /// rounds stored values to the declared precision).
+    pub(crate) last_ts_typmod: Option<i32>,
     /// v2.37: `SELECT ... INTO name` captured by parse_select_core
     /// (the INTO clause sits between the target list and FROM, deep
     /// inside query parsing); parse_top_kw converts the statement
@@ -83,6 +89,7 @@ pub(crate) fn subscript_assign_expr(col: &str, chain: Vec<TargetBound>, value: E
                             expr: Box::new(e),
                             to: ColType::Int,
                             written: None,
+                            ts_typmod: None,
                         });
                     }
                     None => {
@@ -91,6 +98,7 @@ pub(crate) fn subscript_assign_expr(col: &str, chain: Vec<TargetBound>, value: E
                             expr: Box::new(Expr::Literal(Literal::Null)),
                             to: ColType::Int,
                             written: None,
+                            ts_typmod: None,
                         });
                     }
                 }
@@ -123,6 +131,7 @@ pub(crate) fn subscript_assign_expr(col: &str, chain: Vec<TargetBound>, value: E
                     expr: Box::new(e),
                     to: ColType::Text,
                     written: None,
+                    ts_typmod: None,
                 }),
                 TargetBound::Slice(..) => unreachable!(),
             }
@@ -1379,6 +1388,8 @@ impl Parser {
         self.last_bit_typmod = None;
         // v2.45: same reset for the numeric-typmod side channel.
         self.last_numeric_typmod = None;
+        // v2.53: same reset for the timestamp-typmod side channel.
+        self.last_ts_typmod = None;
         let base: ColType = match name.as_str() {
             "int" | "integer" => Ok(ColType::Int),
             // v0.14: PostgreSQL internal alias names (pg_regress conformance).
@@ -1541,14 +1552,15 @@ impl Parser {
             "text" => Ok(ColType::Text),
             "date" => Ok(ColType::Date),
             "timestamptz" => {
-                // v1.86: optional precision typmod is accepted (the
-                // value model keeps full microsecond precision;
-                // PG rounds on storage — see scope hold-backs).
-                let _ = self.parse_opt_typmod()?;
+                // v1.86: optional precision typmod is accepted.
+                // v2.53: the precision is recorded in the side
+                // channel; column storage rounds to it (PG's
+                // AdjustTimestampForTypmod at assignment).
+                self.last_ts_typmod = self.parse_opt_typmod()?;
                 Ok(ColType::Timestamptz)
             }
             "timestamp" => {
-                let _ = self.parse_opt_typmod()?;
+                self.last_ts_typmod = self.parse_opt_typmod()?;
                 if self.eat_keyword("with") {
                     self.expect_keyword("time")?;
                     self.expect_keyword("zone")?;
@@ -2752,6 +2764,7 @@ impl Parser {
             domain_types: Vec::new(),
             enum_types: Vec::new(),
             bit_typmods: Vec::new(),
+            ts_typmods: Vec::new(),
             domain_elem: Vec::new(),
             not_null: Vec::new(),
             nn_local: Vec::new(),
@@ -2843,6 +2856,7 @@ impl Parser {
             name,
             col_type: ColType::Text,
             bit_typmod: None,
+            ts_typmod: None,
             composite_name: None,
             serial: None,
             compression: None,
@@ -3120,6 +3134,15 @@ impl Parser {
         } else {
             None
         };
+        // v2.53: capture the timestamp-typmod side channel the
+        // same way (out-of-range precisions are ignored, matching
+        // the engine's previous accept-and-keep-full-precision
+        // behavior for those declarations).
+        let ts_typmod = if matches!(col_type, ColType::Timestamp | ColType::Timestamptz) {
+            self.last_ts_typmod.filter(|p| (0..=6).contains(p))
+        } else {
+            None
+        };
         // v2.16: PG19 ColConstraint grammar also allows COLLATE
         // <name> and STORAGE <mode> between the type and the
         // constraints proper. Neither is modeled (no collation or
@@ -3211,6 +3234,7 @@ impl Parser {
             name,
             col_type,
             bit_typmod,
+            ts_typmod,
             composite_name,
             serial,
             compression,
@@ -8702,6 +8726,7 @@ impl Parser {
             allow_similar_to: true,
             last_bit_typmod: None,
             last_numeric_typmod: None,
+            last_ts_typmod: None,
             select_into: None,
         };
         if let Ok(mut e) = ep.parse_or() {
@@ -13702,6 +13727,7 @@ impl Parser {
             self.last_bit_typmod = None;
             let (to, composite_name) = self.parse_type_name()?;
             let bit_tm = self.last_bit_typmod;
+            let ts_tm = self.last_ts_typmod;
             // v0.81: `::named_composite` becomes CastNamed (resolved at
             // execution time); builtins keep the existing Cast path.
             if let Some(name) = composite_name {
@@ -13731,6 +13757,7 @@ impl Parser {
                 expr: Box::new(expr),
                 to,
                 written: None,
+                ts_typmod: ts_tm.filter(|p| (0..=6).contains(p)),
             };
             // v1.93: ::bit(n) / ::varbit(n) (and bare ::bit = bit(1))
             // apply PG's explicit-cast typmod adjustment.
@@ -13786,6 +13813,7 @@ impl Parser {
                         expr: Box::new(z),
                         to,
                         written: None,
+                        ts_typmod: self.last_ts_typmod.filter(|p| (0..=6).contains(p)),
                     };
                     z = self.parse_postfix_subscripts(z)?;
                 }
@@ -14128,6 +14156,7 @@ impl Parser {
                     self.last_bit_typmod = None;
                     let (to, composite_name) = self.parse_type_name()?;
                     let bit_tm = self.last_bit_typmod;
+                    let ts_tm = self.last_ts_typmod;
                     self.expect(Token::RParen, "')'")?;
                     // v0.81: CAST(x AS named_composite).
                     if let Some(name) = composite_name {
@@ -14141,6 +14170,7 @@ impl Parser {
                             expr: Box::new(expr),
                             to,
                             written: None,
+                            ts_typmod: ts_tm.filter(|p| (0..=6).contains(p)),
                         },
                         to,
                         bit_tm,
@@ -14177,6 +14207,7 @@ impl Parser {
                                 expr: Box::new(Expr::Literal(Literal::Text(s.into()))),
                                 to,
                                 written: None,
+                                ts_typmod: self.last_ts_typmod.filter(|p| (0..=6).contains(p)),
                             });
                         }
                     }
@@ -14248,6 +14279,7 @@ impl Parser {
                                 expr: Box::new(Expr::Literal(Literal::Text(s.into()))),
                                 to,
                                 written: None,
+                                ts_typmod: self.last_ts_typmod.filter(|p| (0..=6).contains(p)),
                             });
                         }
                     }
@@ -14263,6 +14295,7 @@ impl Parser {
                         expr: Box::new(expr),
                         to: ColType::SingleChar,
                         written: None,
+                        ts_typmod: None,
                     });
                 }
                 // Quoted function call `"name"(...)`?
@@ -14585,6 +14618,7 @@ impl Parser {
                                 expr: Box::new(expr),
                                 to,
                                 written: Some(name.clone()),
+                                ts_typmod: self.last_ts_typmod.filter(|p| (0..=6).contains(p)),
                             });
                         }
                     }
@@ -15721,8 +15755,12 @@ impl Parser {
                     break;
                 }
             }
+            // v2.53: not plain jsonb_build_object — PG's
+            // JsonItemFromDatum renders timestamptz PASSING values
+            // in UTC (tz = 0), so the vars object is built by the
+            // dedicated __sqljson_vars builtin (exec/json.rs).
             vars = Expr::Func {
-                name: "jsonb_build_object".to_string(),
+                name: "__sqljson_vars".to_string(),
                 args: kv,
             };
         }
@@ -15987,6 +16025,7 @@ impl Parser {
                             expr: Box::new(e),
                             to: *to,
                             written: None,
+                            ts_typmod: None,
                         }
                     }
                 }
@@ -22697,7 +22736,9 @@ pub fn check_builtin_arity(name: &str, n: usize) -> Result<(), SqlError> {
         "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => n == 0,
         "substring" | "substr" => n == 2 || n == 3,
         "trim" => n == 1 || n == 3,
-        "position" | "power" | "mod" | "nullif" | "date_trunc" => n == 2,
+        "position" | "power" | "mod" | "nullif" => n == 2,
+        // PG19 also has date_trunc(text, timestamptz, text).
+        "date_trunc" => n == 2 || n == 3,
         "replace" | "split_part" => n == 3,
         "round" => n == 1 || n == 2,
         // v0.16: concat() with no args is '' (Postgres); concat_ws(sep, ...)
@@ -23110,6 +23151,7 @@ pub(crate) fn expr_from_tokens(toks: &[Token]) -> Result<Expr, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_ts_typmod: None,
         select_into: None,
     };
     let e = p.parse_or()?;
@@ -23359,6 +23401,7 @@ pub(crate) fn parse_statement_inner(text: &str) -> Result<Stmt, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_ts_typmod: None,
         select_into: None,
     };
     let stmt = p.parse_top()?;
@@ -23471,6 +23514,7 @@ pub(crate) fn parse_expr_str(text: &str) -> Result<Expr, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_ts_typmod: None,
         select_into: None,
     };
     p.parse_or()
@@ -24251,6 +24295,7 @@ impl<'a> SexprParser<'a> {
                     expr: Box::new(x),
                     to,
                     written: None,
+                    ts_typmod: None,
                 }
             }
             // v1.86: AT TIME ZONE; the zone operand is an expr or
@@ -24673,6 +24718,7 @@ pub(crate) fn coltype_from_sql_spelling(name: &str) -> Result<ColType, String> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_ts_typmod: None,
         select_into: None,
     };
     let (ty, named) = p

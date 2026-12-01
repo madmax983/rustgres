@@ -1546,7 +1546,7 @@ fn sqljson_path_mutable(args: &[Expr]) -> bool {
     };
     let mut vars: Vec<(String, super::jsonpath::JpDtStatus)> = Vec::new();
     if let Some(Expr::Func { name, args: kv }) = args.get(2) {
-        if name == "jsonb_build_object" {
+        if name == "jsonb_build_object" || name == "__sqljson_vars" {
             for pair in kv.chunks(2) {
                 if let [Expr::Literal(Literal::Text(n)), v] = pair {
                     vars.push((n.to_string(), sqljson_var_dt_status(v)));

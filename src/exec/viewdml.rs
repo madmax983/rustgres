@@ -613,10 +613,16 @@ fn map_children(
             left: Box::new(f(left)?),
             right: Box::new(f(right)?),
         },
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: Box::new(f(expr)?),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::CastNamed { expr, name } => Expr::CastNamed {
             expr: Box::new(f(expr)?),

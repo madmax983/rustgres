@@ -1368,6 +1368,7 @@ pub(crate) fn subst_expr(e: &mut Expr, params: &[Option<Value>]) -> Result<(), E
                         expr: Box::new(Expr::Literal(Literal::Text(a.to_literal().into()))),
                         to: ColType::Array(a.elem),
                         written: None,
+                        ts_typmod: None,
                     };
                 }
                 // v2.45: a bpchar parameter substitutes as a bpchar
@@ -1380,6 +1381,7 @@ pub(crate) fn subst_expr(e: &mut Expr, params: &[Option<Value>]) -> Result<(), E
                         expr: Box::new(Expr::Literal(Literal::Text(s.clone()))),
                         to: ColType::Char(None),
                         written: None,
+                        ts_typmod: None,
                     };
                 }
                 _ => {

@@ -21,6 +21,9 @@ pub(crate) struct TableMeta {
     pub(crate) enum_types: Vec<Option<String>>,
     /// v1.93: declared bit typmod per column, parallel to `columns`.
     pub(crate) bit_typmods: Vec<Option<(i32, bool)>>,
+    /// v2.53: declared timestamp precision per column, parallel
+    /// to `columns`.
+    pub(crate) ts_typmods: Vec<Option<i32>>,
     /// v0.85: iff `domain_types[i]` is `Some` and the column was
     /// declared as `d[]`: the domain applies per array element.
     pub(crate) domain_elem: Vec<bool>,
@@ -44,6 +47,7 @@ impl TableMeta {
             domain_types: t.domain_types.clone(),
             enum_types: t.enum_types.clone(),
             bit_typmods: t.bit_typmods.clone(),
+            ts_typmods: t.ts_typmods.clone(),
             domain_elem: t.domain_elem.clone(),
             not_null: t.not_null.clone(),
             defaults: t.defaults.clone(),
@@ -675,6 +679,25 @@ pub(crate) fn compute_generated_columns_with_schema(
     Ok(())
 }
 
+/// v2.53: PG's AdjustTimestampForTypmod at assignment: round
+/// timestamp/timestamptz values in a finished row to each
+/// column's declared fractional-seconds precision. Called on the
+/// mutable row at the write paths' finalization points (INSERT
+/// VALUES / INSERT..SELECT / UPDATE), mirroring where PG applies
+/// the assignment cast.
+pub(crate) fn apply_ts_typmods(meta: &TableMeta, values: &mut [Value]) {
+    for (i, tm) in meta.ts_typmods.iter().enumerate() {
+        if let (Some(p), Some(v)) = (tm, values.get_mut(i)) {
+            match v {
+                Value::Timestamp(m) | Value::Timestamptz(m) => {
+                    *m = crate::datetime::adjust_ts_for_typmod(*m, *p);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub(crate) fn check_row_constraints(
     eng: &mut Engine,
     snap: &Snapshot,
@@ -696,6 +719,8 @@ pub(crate) fn check_row_constraints(
             ));
         }
     }
+    // v2.53: (rounding itself is applied by apply_ts_typmods on
+    // the mutable row before this validation runs.)
     // v1.93: declared bit typmods (PG19 varbit.c assignment rules):
     // fixed bit requires the exact length, varying only bounds it
     // (22026). This is the shared row-write choke point — INSERT

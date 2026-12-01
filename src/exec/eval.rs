@@ -2678,6 +2678,14 @@ pub(crate) fn eval_at_time_zone(v: &Value, zone: &str) -> Result<Value, ExecErro
     match v {
         // Instant -> wall time in the zone.
         Value::Timestamptz(m) => Ok(Value::Timestamp(dt::timestamptz_to_local_in(*m, zone))),
+        // v2.53: an unknown-typed literal resolves to timestamptz
+        // under PG's type resolution for `literal AT TIME ZONE
+        // zone`, so it takes the instant -> wall-time path too
+        // (`'19970210 173201' AT TIME ZONE 'America/New_York'`).
+        Value::Text(s) | Value::BpChar(s) => {
+            let m = dt::parse_timestamptz(s).map_err(|e| exec_err(dt_sqlstate(&e), e))?;
+            Ok(Value::Timestamp(dt::timestamptz_to_local_in(m, zone)))
+        }
         // Wall time in the zone -> instant.
         Value::Timestamp(m) => {
             if *m == dt::TS_INFINITY {
@@ -3038,7 +3046,12 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             let vb = eval_expr(q, scopes, right)?;
             eval_arith(*op, &va, &vb)
         }
-        Expr::Cast { expr, to, .. } => {
+        Expr::Cast {
+            expr,
+            to,
+            ts_typmod,
+            ..
+        } => {
             if let Some(v) = cast_empty_array_ctor(expr, to) {
                 return Ok(v);
             }
@@ -3081,7 +3094,19 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
                     }
                 }
             }
-            eval_cast(&v, *to)
+            let r = eval_cast(&v, *to)?;
+            // v2.53: a cast written with a precision
+            // (`x::timestamp(2)`, `timestamp(2) '...'`) applies
+            // PG's AdjustTimestampForTypmod to the result.
+            Ok(match (r, ts_typmod) {
+                (Value::Timestamp(m), Some(p)) => {
+                    Value::Timestamp(crate::datetime::adjust_ts_for_typmod(m, *p))
+                }
+                (Value::Timestamptz(m), Some(p)) => {
+                    Value::Timestamptz(crate::datetime::adjust_ts_for_typmod(m, *p))
+                }
+                (r, _) => r,
+            })
         }
         // v1.86: `expr AT TIME ZONE zone` / `AT LOCAL` (PG19
         // timestamp.c timezone conversions; see eval_at_time_zone).
@@ -5838,7 +5863,9 @@ pub(crate) fn parse_as_datetime(t: &str, peer: &Value) -> Result<Value, ExecErro
 /// v1.86: the datetime parsers carry PG message text; range failures
 /// read "out of range" and map to 22008, everything else is 22P02.
 pub(crate) fn dt_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("out of range") || msg.contains("overflow") {
+    if msg.contains("time zone displacement") {
+        "22009"
+    } else if msg.contains("out of range") || msg.contains("overflow") {
         "22008"
     } else {
         "22P02"

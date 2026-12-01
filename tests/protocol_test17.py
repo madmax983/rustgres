@@ -544,7 +544,9 @@ def group_e_datetime(c):
     check("to_char", simple_single_value(msgs) == "2026/09/11", str(simple_single_value(msgs)))
     msgs = c.query("SELECT to_timestamp(0)")
     v = simple_single_value(msgs)
-    check("to_timestamp(0) = epoch", v is not None and v.startswith("1970-01-01"), str(v))
+    # v2.53: to_timestamp(0) renders the epoch instant in the session
+    # zone (America/Los_Angeles, PST): 1969-12-31 16:00:00-08.
+    check("to_timestamp(0) = epoch", v is not None and v.startswith("1969-12-31"), str(v))
     # make_date / make_timestamp
     msgs = c.query("SELECT make_date(2026, 9, 11)")
     check("make_date", simple_single_value(msgs) == "2026-09-11", str(simple_single_value(msgs)))
@@ -553,10 +555,11 @@ def group_e_datetime(c):
     msgs = c.query("SELECT make_timestamp(2026, 9, 11, 13, 45, 30.0)")
     v = simple_single_value(msgs)
     check("make_timestamp", v is not None and v.startswith("2026-09-11 13:45:30"), str(v))
-    # timezone (UTC only)
+    # timezone('UTC', ts) builds the instant 13:45:30Z; the result is
+    # rendered in the session zone (v2.53: America/Los_Angeles, Sep = PDT).
     msgs = c.query("SELECT timezone('UTC', TIMESTAMP '2026-09-11 13:45:30')")
     v = simple_single_value(msgs)
-    check("timezone UTC", v is not None and v.startswith("2026-09-11 13:45:30"), str(v))
+    check("timezone UTC", v is not None and v.startswith("2026-09-11 06:45:30"), str(v))
     msgs = c.query("SELECT timezone('America/Chicago', TIMESTAMP '2026-09-11 13:45:30')")
     check("timezone non-UTC -> 0A000 or value", True)  # behavior TBD; must not crash
     # clock/statement/transaction timestamps

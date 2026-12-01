@@ -1211,6 +1211,7 @@ pub(crate) fn substitute_func_params(
                         expr: Box::new(Expr::Literal(crate::sql::Literal::Null)),
                         to: ct,
                         written: None,
+                        ts_typmod: None,
                     };
                     true
                 }

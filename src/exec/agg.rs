@@ -5014,6 +5014,7 @@ pub(crate) fn value_literal_expr(v: &Value) -> Expr {
                 expr: Box::new(Expr::Literal(Literal::Text(s.clone()))),
                 to: ColType::Char(None),
                 written: None,
+                ts_typmod: None,
             };
         }
         _ => {}

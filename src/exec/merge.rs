@@ -1880,10 +1880,16 @@ fn rewrite_returning_expr(e: &Expr, action: Option<&str>) -> Expr {
         ),
         Expr::Not(a) => Expr::Not(Box::new(rewrite_returning_expr(a, action))),
         Expr::Neg(a) => Expr::Neg(Box::new(rewrite_returning_expr(a, action))),
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: Box::new(rewrite_returning_expr(expr, action)),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::FieldAccess { expr, field } => Expr::FieldAccess {
             expr: Box::new(rewrite_returning_expr(expr, action)),
@@ -1965,10 +1971,16 @@ fn subst_tableoid(e: &Expr, subs: &[(String, u32)]) -> Expr {
         ),
         Expr::Not(a) => Expr::Not(Box::new(subst_tableoid(a, subs))),
         Expr::Neg(a) => Expr::Neg(Box::new(subst_tableoid(a, subs))),
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: Box::new(subst_tableoid(expr, subs)),
             to: *to,
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         Expr::IsNull { expr, neg } => Expr::IsNull {
             expr: Box::new(subst_tableoid(expr, subs)),

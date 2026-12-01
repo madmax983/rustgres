@@ -472,6 +472,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v253_sqljson_tstz_passing_renders_utc() {
+        // PG19 JsonItemFromDatum stores timestamptz PASSING values
+        // with tz = 0: rendered back out they are UTC ISO, whatever
+        // the session zone is (here Los Angeles).
+        crate::datetime::set_session_context("Postgres, MDY", "America/Los_Angeles", 0);
+        let m = crate::datetime::parse_timestamptz("2018-02-21 12:34:56 +10").unwrap();
+        let vars = eval_sqljson_vars(&[Value::text("ts"), Value::Timestamptz(m)]).unwrap();
+        let tree = parse_jsonb(&vars.to_text().unwrap()).unwrap();
+        // The marker recovers the original datum (JSON_VALUE's
+        // no-RETURNING conversion renders it in the session zone).
+        let fake_call = vec![
+            Value::jsonb("null"),
+            Value::text("$ts"),
+            vars.clone(),
+            Value::Int(0),
+            Value::Null,
+            Value::Int(0),
+            Value::Null,
+            Value::Null,
+        ];
+        assert_eq!(sj_lone_var_tstz(&fake_call), Some(m));
+        assert_eq!(
+            crate::datetime::format_timestamptz(m),
+            "Tue Feb 20 18:34:56 2018 PST"
+        );
+        // Unwrapped for path evaluation: the UTC-ISO string.
+        let unwrapped = sj_unwrap_vars(&tree);
+        assert_eq!(
+            unwrapped.field("ts").map(|v| v.render()),
+            Some("\"2018-02-21T02:34:56+00:00\"".to_string())
+        );
+        crate::datetime::set_session_context("Postgres, MDY", "UTC", 0);
+    }
+
+    #[test]
     fn parse_scalars() {
         let d = parse_json("null").unwrap();
         assert!(matches!(d.root.kind, JsonKind::Null));
@@ -2871,6 +2906,147 @@ fn sj_kind(v: &Value) -> i64 {
     }
 }
 
+/// v2.53: SQL/JSON PASSING variables of timestamptz type. PG19's
+/// JsonItemFromDatum (jsonpath_exec.c) builds a jbvDatetime with
+/// tz = 0 for datetime PASSING values, so when the value is
+/// rendered back out (JsonEncodeDateTime with &tz in jsonb_util.c /
+/// jsonpath_exec.c) a timestamptz prints in UTC ISO form,
+/// regardless of the session TimeZone — unlike datum_to_jsonb,
+/// which passes NULL tzp and renders in the session zone. The
+/// engine's vars ride as a plain jsonb object, so
+/// `__sqljson_vars` (the parser's PASSING fold for the SQL/JSON
+/// query functions) stores a timestamptz value as a marker object
+/// {"__rustgres_sj_tstz": "<micros>"}; sqljson_run unwraps markers
+/// to the UTC-ISO string before path evaluation, and the
+/// JSON_VALUE default (no RETURNING) conversion can still recover
+/// the original datum from the marker (see sj_lone_var_tstz).
+const SJ_TSTZ_MARKER: &str = "__rustgres_sj_tstz";
+
+fn sj_tstz_marker(micros: i64) -> JsonbVal {
+    JsonbVal::Object(vec![(
+        SJ_TSTZ_MARKER.to_string(),
+        JsonbVal::Str(micros.to_string()),
+    )])
+}
+
+fn sj_tstz_marker_micros(v: &JsonbVal) -> Option<i64> {
+    let JsonbVal::Object(pairs) = v else {
+        return None;
+    };
+    if pairs.len() != 1 || pairs[0].0 != SJ_TSTZ_MARKER {
+        return None;
+    }
+    match &pairs[0].1 {
+        JsonbVal::Str(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The UTC-ISO rendering of a marked timestamptz PASSING value
+/// (the 'T' separator swap mirrors json_xsd_datetime_text).
+fn sj_tstz_utc_text(micros: i64) -> String {
+    let mut t = crate::datetime::format_timestamptz_iso_at(micros, 0);
+    if t.len() > 10 && t.as_bytes()[10] == b' ' {
+        t.replace_range(10..11, "T");
+    }
+    // Same XSD widening as json_xsd_datetime_text: a bare +HH/-HH
+    // zone suffix becomes +HH:00.
+    let b = t.as_bytes();
+    if b.len() >= 3 {
+        let tail = &t[t.len() - 3..];
+        if (tail.starts_with('+') || tail.starts_with('-'))
+            && tail[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            t.push_str(":00");
+        }
+    }
+    t
+}
+
+/// Replace timestamptz PASSING markers in a vars object with their
+/// UTC-ISO string form for jsonpath evaluation.
+fn sj_unwrap_vars(vars: &JsonbVal) -> JsonbVal {
+    let JsonbVal::Object(pairs) = vars else {
+        return vars.clone();
+    };
+    JsonbVal::Object(
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                let v = match sj_tstz_marker_micros(v) {
+                    Some(m) => JsonbVal::Str(sj_tstz_utc_text(m)),
+                    None => v.clone(),
+                };
+                (k.clone(), v)
+            })
+            .collect(),
+    )
+}
+
+/// The `__sqljson_vars` builtin: build the SQL/JSON PASSING vars
+/// object from (name, value) pairs, like jsonb_build_object except
+/// that timestamptz values become SJ_TSTZ markers (see above).
+pub(crate) fn eval_sqljson_vars(vals: &[Value]) -> Result<Value, ExecError> {
+    let mut pairs: Vec<(String, JsonbVal)> = Vec::with_capacity(vals.len() / 2);
+    for pair in vals.chunks(2) {
+        let key = json_key_text(&pair[0])?;
+        let v = match &pair[1] {
+            Value::Timestamptz(m) => sj_tstz_marker(*m),
+            other => datum_to_jsonb(other)?,
+        };
+        pairs.push((key, v));
+    }
+    Ok(Value::jsonb(jsonb_canon(JsonbVal::Object(pairs)).render()))
+}
+
+/// If the path is exactly `$name` and `name` is a marked
+/// timestamptz PASSING variable, return its micros. Used by the
+/// JSON_VALUE no-RETURNING conversion: PG converts the
+/// jbvDatetime item back to a timestamptz datum and then to the
+/// default varchar via timestamptz_out (session zone + DateStyle),
+/// not via the UTC-ISO jsonpath rendering.
+fn sj_lone_var_tstz(vals: &[Value]) -> Option<i64> {
+    let path = match &vals[1] {
+        Value::Text(t) | Value::BpChar(t) => t.trim(),
+        Value::Jsonpath(p) => p.trim(),
+        _ => return None,
+    };
+    let name = path.strip_prefix('$')?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let vars = jsonb_val_arg("__sqljson_value", &vals[2]).ok()??;
+    vars.field(name).and_then(sj_tstz_marker_micros)
+}
+
+/// Convert a marked timestamptz PASSING datum to a datetime
+/// RETURNING type, the way PG converts the jbvDatetime item
+/// (timestamptz_timestamp / timestamptz_date / ... in the session
+/// zone) instead of re-parsing its UTC-ISO text as a naive value.
+/// `None` = not a datetime spec; use the generic text conversion.
+fn sj_tstz_convert(micros: i64, spec: &str) -> Option<Result<Value, ExecError>> {
+    let base = spec.split('(').next().unwrap_or(spec).trim();
+    let local = crate::datetime::timestamptz_to_local(micros);
+    let tod = local.rem_euclid(86_400_000_000);
+    match base {
+        "timestamp with time zone" => Some(Ok(Value::Timestamptz(micros))),
+        "timestamp without time zone" => Some(Ok(Value::Timestamp(local))),
+        "date" => Some(
+            crate::datetime::timestamptz_to_date(micros)
+                .map(Value::Date)
+                .map_err(|m| exec_err("22008", m)),
+        ),
+        "time without time zone" => Some(Ok(Value::Time(tod))),
+        "time with time zone" => {
+            let zone = crate::datetime::session_tz_name();
+            let (off, _) =
+                crate::datetime::tz_lookup_utc(&zone, micros).unwrap_or((0, String::new()));
+            Some(Ok(Value::TimeTz(tod, off)))
+        }
+        _ => None,
+    }
+}
+
 /// Run a SQL/JSON path for the query functions; apply the ON ERROR
 /// behavior to engine errors. Returns the item sequence.
 #[allow(clippy::too_many_arguments)]
@@ -2889,7 +3065,7 @@ fn sqljson_run(
     let vars = if vals[2] == Value::Null {
         None
     } else {
-        jsonb_val_arg(name, &vals[2])?
+        jsonb_val_arg(name, &vals[2])?.map(|v| sj_unwrap_vars(&v))
     };
     let path = match super::jsonpath::parse_jsonpath(path_text) {
         Ok(p) => p,
@@ -3252,10 +3428,30 @@ pub(crate) fn eval_sqljson_value_q(q: &mut Q, vals_in: &[Value]) -> Result<Value
             SJ_EXPR => Ok(vals[6].clone()),
             _ => Err(exec_err("2203F", "SQL/JSON scalar required".to_string())),
         },
-        scalar => match sqljson_value_convert(q, &scalar, spec.as_deref()) {
-            Ok(v) => Ok(v),
-            Err(e) => on_err(e),
-        },
+        scalar => {
+            // v2.53: a lone timestamptz PASSING variable: PG
+            // converts the jbvDatetime datum, not its UTC-ISO text
+            // rendering (see sj_lone_var_tstz / sj_tstz_convert).
+            if let (JsonbVal::Str(_), Some(m)) = (&scalar, sj_lone_var_tstz(vals)) {
+                match &spec {
+                    None => {
+                        return Ok(Value::text(crate::datetime::format_timestamptz(m)));
+                    }
+                    Some(sp) => {
+                        if let Some(r) = sj_tstz_convert(m, sp) {
+                            return match r {
+                                Ok(v) => Ok(v),
+                                Err(e) => on_err(e),
+                            };
+                        }
+                    }
+                }
+            }
+            match sqljson_value_convert(q, &scalar, spec.as_deref()) {
+                Ok(v) => Ok(v),
+                Err(e) => on_err(e),
+            }
+        }
     }
 }
 
@@ -3949,7 +4145,7 @@ pub(crate) fn eval_sqljson_query_q(q: &mut Q, vals: &[Value]) -> Result<Value, E
     let vars = if vals[2] == Value::Null {
         None
     } else {
-        jsonb_val_arg(name, &vals[2])?
+        jsonb_val_arg(name, &vals[2])?.map(|v| sj_unwrap_vars(&v))
     };
     // v1.92: jsonpath parse errors and unbound PASSING variables
     // are hard errors in PG (the ON ERROR behavior covers path
@@ -4066,7 +4262,7 @@ pub(crate) fn eval_sqljson_func(name: &str, vals: &[Value]) -> Result<Value, Exe
             let vars = if vals[2] == Value::Null {
                 None
             } else {
-                jsonb_val_arg(name, &vals[2])?
+                jsonb_val_arg(name, &vals[2])?.map(|v| sj_unwrap_vars(&v))
             };
             let path = match super::jsonpath::parse_jsonpath(path_text) {
                 Ok(p) => p,
@@ -4126,6 +4322,14 @@ pub(crate) fn eval_sqljson_func(name: &str, vals: &[Value]) -> Result<Value, Exe
                     _ => Err(exec_err("2203F", "SQL/JSON scalar required".to_string())),
                 },
                 scalar => {
+                    // v2.53: lone timestamptz PASSING variable with
+                    // no RETURNING: timestamptz_out rendering (see
+                    // sj_lone_var_tstz).
+                    if !matches!(&vals[7], Value::Text(_)) {
+                        if let (JsonbVal::Str(_), Some(m)) = (&scalar, sj_lone_var_tstz(vals)) {
+                            return Ok(Value::text(crate::datetime::format_timestamptz(m)));
+                        }
+                    }
                     // RETURNING type: PG converts via the target
                     // type's input function (strict — "1.234" to
                     // int is 22P02), not via a cast.

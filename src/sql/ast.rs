@@ -1617,6 +1617,13 @@ pub enum Expr {
         /// output column after the type name as written. `None` for
         /// `x::type` / `CAST(x AS type)` syntax.
         written: Option<String>,
+        /// v2.53: declared fractional-seconds precision when `to`
+        /// is Timestamp/Timestamptz written with one
+        /// (`x::timestamp(2)`): PG applies AdjustTimestampForTypmod
+        /// in the cast. Captured from the parser's ts-typmod side
+        /// channel; rewrite sites that rebuild a cast without
+        /// re-parsing a type name leave it `None`.
+        ts_typmod: Option<i32>,
     },
     /// v0.81: cast to a named composite type (`ROW(...)::t_rec`). The
     /// name is resolved against the type catalog at execution time
@@ -2763,6 +2770,12 @@ pub struct TableDef {
     /// `None`). ColType::Bit is typmod-free, so the declared length
     /// travels here for INSERT-time enforcement (varbit.c).
     pub bit_typmods: Vec<Option<(i32, bool)>>,
+    /// v2.53: timestamp precision per column, parallel to
+    /// `columns` (`Some(p)` for `timestamp(p)` / `timestamptz(p)`
+    /// columns). ColType::Timestamp/Timestamptz are typmod-free,
+    /// so the declared precision travels here for INSERT-time
+    /// rounding (PG's AdjustTimestampForTypmod at assignment).
+    pub ts_typmods: Vec<Option<i32>>,
     /// v0.85: iff `domain_types[i]` is `Some` and the column was
     /// declared as `d[]` (array of domain): the domain applies per
     /// array element, not to the whole column value.
@@ -3455,6 +3468,10 @@ pub(crate) struct ParsedColDef {
     /// is `(1, false)`), captured from the parser's bit-typmod side
     /// channel at column-parse time.
     pub(crate) bit_typmod: Option<(i32, bool)>,
+    /// v2.53: declared fractional-seconds precision when
+    /// `col_type` is Timestamp/Timestamptz, captured from the
+    /// parser's ts-typmod side channel at column-parse time.
+    pub(crate) ts_typmod: Option<i32>,
     /// v0.81: named composite type for `col_type == ColType::Composite`
     /// (`a t_rec`); resolved against the type catalog at execution time.
     pub(crate) composite_name: Option<String>,
@@ -3639,6 +3656,7 @@ impl TableDef {
             domain_types: Vec::new(),
             enum_types: Vec::new(),
             bit_typmods: Vec::new(),
+            ts_typmods: Vec::new(),
             domain_elem: Vec::new(),
             not_null: Vec::new(),
             nn_local: Vec::new(),
@@ -4094,6 +4112,8 @@ pub(crate) fn build_table_def(
             def.composite_types.push(c.composite_name.clone());
             // v1.93: the declared bit typmod travels alongside.
             def.bit_typmods.push(c.bit_typmod);
+            // v2.53: the declared timestamp precision travels too.
+            def.ts_typmods.push(c.ts_typmod);
             // v0.85: domain slots travel alongside; exec resolves the
             // named type to a domain (or not) and fills them in.
             def.domain_types.push(None);
@@ -10036,6 +10056,7 @@ pub fn parse_trigger_body(body: &str) -> Result<TriggerBody, SqlError> {
         allow_similar_to: true,
         last_bit_typmod: None,
         last_numeric_typmod: None,
+        last_ts_typmod: None,
         select_into: None,
     };
     p.parse_trigger_body_stmts()

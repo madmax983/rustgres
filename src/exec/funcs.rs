@@ -535,11 +535,38 @@ pub(crate) fn eval_extract(field: &str, v: &Value) -> Result<Value, ExecError> {
         return Ok(Value::Null);
     }
     let field = field.to_ascii_lowercase();
+    // v2.53: infinite timestamps extract NULL for oscillating
+    // units and +/-Infinity for monotonic ones (PG19
+    // NonFiniteTimestampTzPart), instead of erroring the whole
+    // query. The deltatktbl aliases (msec, usec, qtr, ...) are
+    // canonicalized for the timestamp types only: PG's per-type
+    // unit tables for date/time/interval reject spellings like
+    // `timezone_h` outright ("unit not supported for type date"),
+    // so those arms keep the raw field name.
+    match v {
+        Value::Timestamp(m) => {
+            let field = crate::datetime::canonical_extract_unit(&field);
+            return match crate::datetime::extract_opt(field, *m) {
+                Ok(None) => Ok(Value::Null),
+                Ok(Some(f)) => Numeric::from_f64(f)
+                    .map(Value::Numeric)
+                    .map_err(|_| exec_err("22003", "value out of range for type numeric")),
+                Err(e) => Err(exec_err("22023", e)),
+            };
+        }
+        Value::Timestamptz(m) => {
+            let field = crate::datetime::canonical_extract_unit(&field);
+            return match crate::datetime::extract_tz_opt(field, *m) {
+                Ok(None) => Ok(Value::Null),
+                Ok(Some(f)) => Numeric::from_f64(f)
+                    .map(Value::Numeric)
+                    .map_err(|_| exec_err("22003", "value out of range for type numeric")),
+                Err(e) => Err(exec_err("22023", e)),
+            };
+        }
+        _ => {}
+    }
     let r = match v {
-        Value::Timestamp(m) => crate::datetime::extract(&field, *m),
-        // v1.86: timestamptz extracts in the session zone (PG19
-        // extract_timestamptz); it previously shared the naive path.
-        Value::Timestamptz(m) => crate::datetime::extract_tz(&field, *m),
         Value::Date(d) => {
             // PG19 date_part: oscillating units (day, month,
             // quarter, week, dow, isodow, doy) extract as NULL from
@@ -8066,6 +8093,11 @@ pub(crate) fn eval_func(
         if name == "__sqljson_value" {
             return super::json::eval_sqljson_value_q(q, &vals);
         }
+        // v2.53: SQL/JSON PASSING vars object (timestamptz values
+        // are marked for UTC rendering; see exec/json.rs).
+        if name == "__sqljson_vars" {
+            return super::json::eval_sqljson_vars(&vals);
+        }
         // v1.92: JSON_QUERY likewise (populate-item coercion of the
         // final item to the RETURNING type).
         if name == "__sqljson_query" {
@@ -8941,6 +8973,8 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         // v1.85: SQL/JSON desugar internals (fixed shapes).
         "__sqljson_value" => n == 8,
         "__sqljson_query" => n == 12,
+        // v2.53: PASSING vars fold: (name, value) pairs.
+        "__sqljson_vars" => n >= 2 && n % 2 == 0,
         "__bit_typmod_cast" => n == 3,
         "__sqljson_exists" => n == 4,
         // v0.32: regexp set-returning functions (PG 19).
@@ -8950,7 +8984,10 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         "regexp_split_to_table" => (2..=3).contains(&n),
         // v0.46: generate_series(int,int[,int]) / (bigint,bigint[,bigint])
         // / (numeric,numeric[,numeric]) — PG19 int.c, int8.c, numeric.c.
-        "generate_series" => (2..=3).contains(&n),
+        // v2.53: the timestamptz form takes an optional 4th (zone) arg.
+        "generate_series" => (2..=4).contains(&n),
+        // v2.53: date_add/date_subtract(timestamptz, interval[, text]).
+        "date_add" | "date_subtract" => (2..=3).contains(&n),
         // v0.79: array functions (PG19 arrayfuncs.c) and unnest.
         "array_length" | "array_lower" | "array_upper" => n == 2,
         "cardinality" | "array_dims" | "array_ndims" => n == 1,
@@ -9744,6 +9781,8 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         | "transaction_timestamp"
         // v1.86: datetime function batch 2.
         | "age"
+        | "date_add"
+        | "date_subtract"
         | "date_bin"
         | "justify_days"
         | "justify_hours"
@@ -9805,6 +9844,8 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         "__sqljson_value" | "__sqljson_query" | "__sqljson_exists" => {
             eval_sqljson_func(name, vals)
         }
+        // v2.53: SQL/JSON PASSING vars object (see exec/json.rs).
+        "__sqljson_vars" => super::json::eval_sqljson_vars(&vals),
         // v1.93: explicit bit(n)/varbit(n) cast adjustment (parser wrap
         // of ::bit(n) / CAST AS bit(n)); args are (value, n, varying).
         "__bit_typmod_cast" => {
@@ -11821,6 +11862,103 @@ pub(crate) fn generate_series_numeric(args: &[GsArg]) -> Result<Vec<Vec<Value>>,
     Ok(rows)
 }
 
+/// v2.53: `generate_series` over timestamp/timestamptz with an
+/// interval step (PG19 generate_series_timestamp /
+/// generate_series_timestamptz). The 4-arg form steps on the wall
+/// clock of the named zone; the 3-arg form uses the session zone
+/// (timestamptz) like timestamptz_pl_interval. PG evaluates this
+/// SRF lazily, so `... 'infinity' ... LIMIT n` terminates; this
+/// engine materializes rows, so generation is capped and a step
+/// that would leave the valid range quietly ends an
+/// infinite-finish series instead of erroring.
+pub(crate) fn generate_series_datetime(
+    vals: &[Value],
+    is_tz: bool,
+) -> Result<Vec<Vec<Value>>, ExecError> {
+    use crate::datetime as dt;
+    if vals.iter().any(|v| v == &Value::Null) {
+        return Ok(Vec::new());
+    }
+    let start = match vals[0] {
+        Value::Timestamp(m) | Value::Timestamptz(m) => m,
+        ref other => return Err(func_arg_err("generate_series", other)),
+    };
+    let finish = match vals[1] {
+        Value::Timestamp(m) | Value::Timestamptz(m) => m,
+        ref other => return Err(func_arg_err("generate_series", other)),
+    };
+    let step = match &vals[2] {
+        Value::Interval(iv) => iv.clone(),
+        other => return Err(func_arg_err("generate_series", other)),
+    };
+    if step.months == 0 && step.days == 0 && step.micros == 0 {
+        return Err(exec_err("22023", "step size cannot equal zero"));
+    }
+    if !step.is_finite() {
+        return Err(exec_err("22023", "step size cannot be infinite"));
+    }
+    let zone = if vals.len() == 4 {
+        match &vals[3] {
+            Value::Text(s) | Value::BpChar(s) => {
+                if !dt::tz_valid(s) {
+                    return Err(exec_err(
+                        "42704",
+                        format!("time zone \"{}\" not recognized", s),
+                    ));
+                }
+                s.to_string()
+            }
+            other => return Err(func_arg_err("generate_series", other)),
+        }
+    } else {
+        dt::session_tz_name()
+    };
+    // PG's interval_cmp sign: months weigh 30 days each.
+    let span = step.months as i128 * 30 * 86_400_000_000
+        + step.days as i128 * 86_400_000_000
+        + step.micros as i128;
+    let step_pos = span > 0;
+    let finish_infinite = finish == dt::TS_INFINITY || finish == dt::TS_NEG_INFINITY;
+    let mut rows = Vec::new();
+    let mut cur = start;
+    loop {
+        if step_pos && cur > finish {
+            break;
+        }
+        if !step_pos && cur < finish {
+            break;
+        }
+        rows.push(vec![if is_tz {
+            Value::Timestamptz(cur)
+        } else {
+            Value::Timestamp(cur)
+        }]);
+        if rows.len() >= 1_000_000 {
+            break;
+        }
+        let next = if is_tz {
+            dt::timestamptz_add_interval_in(cur, &step, 1, &zone)
+        } else {
+            dt::timestamp_add_interval(cur, &step, 1)
+        };
+        match next {
+            Ok(n) => {
+                if n == cur {
+                    break;
+                }
+                cur = n;
+            }
+            Err(e) => {
+                if finish_infinite {
+                    break;
+                }
+                return Err(exec_err("22008", e));
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// `regexp_split_to_table(string, pattern [, flags])` (PG 19). Returns one
 /// value per split piece. NULL input yields zero rows; the 'g' flag is
 /// rejected (the split is internally global, like PG).
@@ -11932,6 +12070,18 @@ pub(crate) fn eval_table_function(
         // initdb default 't', like abs()). The timestamp/interval forms
         // stay 42883 (unsupported), as do non-numeric argument types.
         "generate_series" => {
+            // v2.53: the timestamp/timestamptz + interval forms
+            // (the 4-arg zone form exists only for timestamptz).
+            if vals[..2]
+                .iter()
+                .any(|v| matches!(v, Value::Timestamp(_) | Value::Timestamptz(_)))
+            {
+                let is_tz = vals[..2].iter().any(|v| matches!(v, Value::Timestamptz(_)));
+                if is_tz || vals.len() == 3 {
+                    let rows = generate_series_datetime(vals, is_tz)?;
+                    return Ok((vec![name.to_string()], rows));
+                }
+            }
             let mut has_num = false;
             let mut has_big = false;
             let mut gs_args: Vec<GsArg> = Vec::with_capacity(vals.len());
@@ -17376,6 +17526,12 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
                     None => return Ok(Value::Null),
                     Some(s) => s.to_string(),
                 };
+                if !crate::datetime::tz_valid(&zone) {
+                    return Err(exec_err(
+                        "42704",
+                        format!("time zone \"{}\" not recognized", zone),
+                    ));
+                }
                 return match v {
                     Value::Timestamptz(m) => {
                         match crate::datetime::date_trunc_tz(&field, *m, Some(&zone)) {
@@ -17450,6 +17606,17 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
                     | Value::Float(_) => to_f64v(v),
                     other => return Err(func_arg_err(name, other)),
                 };
+                // PG float8_timestamptz: +/-Infinity map to the
+                // infinite timestamps; NaN is an error.
+                if secs.is_nan() {
+                    return Err(exec_err("22008", "timestamp cannot be NaN"));
+                }
+                if secs == f64::INFINITY {
+                    return Ok(Value::Timestamptz(crate::datetime::TS_INFINITY));
+                }
+                if secs == f64::NEG_INFINITY {
+                    return Ok(Value::Timestamptz(crate::datetime::TS_NEG_INFINITY));
+                }
                 let micros = secs * 1_000_000.0;
                 if !micros.is_finite() || micros.abs() >= i64::MAX as f64 {
                     return Err(exec_err("22008", "timestamp out of range"));
@@ -17484,20 +17651,20 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
             // v1.86: to_char over the full datetime family.
             // Timestamptz renders in the session zone with real zone
             // tokens; time/timetz/interval have their own paths.
-            // PG renders the sentinels as their plain text regardless
-            // of the pattern.
+            // v2.53: PG19's *_to_char returns NULL for non-finite
+            // date/timestamp/timestamptz inputs (formatting.c:
+            // TIMESTAMP_NOT_FINITE -> PG_RETURN_NULL; dates reach
+            // the same code through the timestamp cast).
             match v {
-                Value::Date(crate::datetime::DATE_INFINITY) => {
-                    return Ok(Value::text("infinity"));
-                }
-                Value::Date(crate::datetime::DATE_NEG_INFINITY) => {
-                    return Ok(Value::text("-infinity"));
+                Value::Date(crate::datetime::DATE_INFINITY)
+                | Value::Date(crate::datetime::DATE_NEG_INFINITY) => {
+                    return Ok(Value::Null);
                 }
                 Value::Timestamp(m)
                     if *m == crate::datetime::TS_INFINITY
                         || *m == crate::datetime::TS_NEG_INFINITY =>
                 {
-                    return Ok(Value::text(if *m > 0 { "infinity" } else { "-infinity" }));
+                    return Ok(Value::Null);
                 }
                 _ => {}
             }
@@ -17505,14 +17672,7 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
                 Value::Timestamptz(m) => {
                     if *m == crate::datetime::TS_INFINITY || *m == crate::datetime::TS_NEG_INFINITY
                     {
-                        // PG renders the sentinel text itself through
-                        // the pattern engine only for literal formats;
-                        // the suites use plain patterns where PG
-                        // returns 'infinity'/'-infinity' verbatim
-                        // when the pattern has no elements... in fact
-                        // PG processes the pattern against the
-                        // sentinel's fields; keep the plain text.
-                        return Ok(Value::text(if *m > 0 { "infinity" } else { "-infinity" }));
+                        return Ok(Value::Null);
                     }
                     let zone = crate::datetime::session_tz_name();
                     let (off, abbr) =
@@ -17692,6 +17852,66 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
             }
         }
         // v1.86: date_bin(stride, source, origin).
+        // v2.53: date_add / date_subtract (PG19 timestamp.c):
+        // timestamptz +/- interval, with month/day arithmetic on
+        // the wall clock of the session zone (2-arg) or the named
+        // zone (3-arg).
+        "date_add" | "date_subtract" => {
+            use crate::datetime as dt;
+            let sign: i32 = if name == "date_add" { 1 } else { -1 };
+            // PG19 also has the naive-timestamp forms (no zone arg).
+            if let Value::Timestamp(m) = &vals[0] {
+                if vals.len() == 3 {
+                    return Err(func_arg_err(name, &vals[0]));
+                }
+                let iv = match &vals[1] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Interval(iv) => *iv,
+                    Value::Text(t) | Value::BpChar(t) => dt::parse_interval(t)
+                        .map_err(|e| exec_err(crate::exec::eval::dt_sqlstate(&e), e))?,
+                    other => return Err(func_arg_err(name, other)),
+                };
+                return match dt::timestamp_add_interval(*m, &iv, sign) {
+                    Ok(r) => Ok(Value::Timestamp(r)),
+                    Err(e) => Err(exec_err("22008", e)),
+                };
+            }
+            let m = match &vals[0] {
+                Value::Null => return Ok(Value::Null),
+                Value::Timestamptz(m) => *m,
+                Value::Text(t) | Value::BpChar(t) => dt::parse_timestamptz(t)
+                    .map_err(|e| exec_err(crate::exec::eval::dt_sqlstate(&e), e))?,
+                other => return Err(func_arg_err(name, other)),
+            };
+            let iv = match &vals[1] {
+                Value::Null => return Ok(Value::Null),
+                Value::Interval(iv) => *iv,
+                Value::Text(t) | Value::BpChar(t) => dt::parse_interval(t)
+                    .map_err(|e| exec_err(crate::exec::eval::dt_sqlstate(&e), e))?,
+                other => return Err(func_arg_err(name, other)),
+            };
+            let zone = if vals.len() == 3 {
+                match &vals[2] {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Text(s) | Value::BpChar(s) => {
+                        if !dt::tz_valid(s) {
+                            return Err(exec_err(
+                                "42704",
+                                format!("time zone \"{}\" not recognized", s),
+                            ));
+                        }
+                        s.to_string()
+                    }
+                    other => return Err(func_arg_err(name, other)),
+                }
+            } else {
+                dt::session_tz_name()
+            };
+            match dt::timestamptz_add_interval_in(m, &iv, sign, &zone) {
+                Ok(r) => Ok(Value::Timestamptz(r)),
+                Err(e) => Err(exec_err("22008", e)),
+            }
+        }
         "date_bin" => {
             use crate::datetime as dt;
             // Unknown literals resolve to interval / timestamp like
@@ -17849,7 +18069,18 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
                         format!("time zone \"{}\" not recognized", zone),
                     ));
                 }
-                let utc = crate::datetime::local_in_zone_to_utc(&zone, local);
+                // PG's parse_sane_timezone tries DecodeTimezone
+                // first: a signed numeric spec (`+1:`, `+100`) is a
+                // direct east-of-UTC offset here, NOT the POSIX
+                // inversion that zone-name position applies.
+                let utc = if zone.starts_with(['+', '-']) {
+                    match crate::datetime::parse_zone_offset(&zone) {
+                        Some(off) => local - off as i64 * 1_000_000,
+                        None => crate::datetime::local_in_zone_to_utc(&zone, local),
+                    }
+                } else {
+                    crate::datetime::local_in_zone_to_utc(&zone, local)
+                };
                 if !crate::datetime::is_valid_ts_micros(utc) {
                     return Err(exec_err("22008", "timestamp out of range"));
                 }
@@ -18599,6 +18830,7 @@ pub(crate) fn func_result_type(
         "to_jsonb" | "jsonb_build_array" | "jsonb_build_object" | "jsonb_object"
         | "jsonb_extract_path" | "jsonb_set" | "jsonb_set_lax" | "jsonb_insert"
         | "jsonb_delete" | "jsonb_delete_path" | "jsonb_concat"
+        | "__sqljson_vars"
         | "__jsonb_subscript_assign" => Ok(ColType::Jsonb),
         // v2.38: jsonb operator functions return boolean.
         "jsonb_contains" | "jsonb_contained" | "jsonb_exists" | "jsonb_exists_any"
@@ -18802,11 +19034,19 @@ pub(crate) fn func_result_type(
         // int4 (unknown literals type as int4, like PG). Arity is
         // checked here so Describe raises 42883 like PG's analysis.
         "generate_series" => {
-            if !(2..=3).contains(&args.len()) {
+            if !(2..=4).contains(&args.len()) {
                 return Err(exec_err(
                     "42883",
                     "function generate_series() does not exist".to_string(),
                 ));
+            }
+            // v2.53: the datetime forms return the bounds' type.
+            for a in &args[..2] {
+                match expr_type(eng, snap, own, session, schemas, outer, ctes, a)? {
+                    ColType::Timestamptz => return Ok(ColType::Timestamptz),
+                    ColType::Timestamp => return Ok(ColType::Timestamp),
+                    _ => {}
+                }
             }
             let mut ty = ColType::Int;
             for a in args {
@@ -18817,6 +19057,10 @@ pub(crate) fn func_result_type(
                 }
             }
             Ok(ty)
+        }
+        // v2.53: date_add/date_subtract return their first arg's type.
+        "date_add" | "date_subtract" => {
+            expr_type(eng, snap, own, session, schemas, outer, ctes, &args[0])
         }
         // v2.34: pg_stat_get_backend_* SRFs (pgstat.rs): idset is a
         // single int4 column; io/wal return OUT-parameter composites.

@@ -240,16 +240,20 @@ def t_type_roundtrip():
         check("bool", r[7] == "t", r[7])
         check("date", r[8] == "2026-09-10", r[8])
         check("timestamp", r[9] == "2026-09-10 12:34:56.789012", r[9])
+        # v2.53: session default zone is America/Los_Angeles (the
+        # pg_regress PGTZ); the +02 input normalizes to the same instant
+        # rendered in the session zone (Sep = PDT, -07).
         check("timestamptz normalizes to UTC",
-              r[10] == "2026-09-10 10:34:56+00", r[10])
+              r[10] == "2026-09-10 03:34:56-07", r[10])
         check("bytea", r[11] == "\\xdeadbeef", r[11])
         check("uuid", r[12] == "a0b1c2d3-e4f5-4678-9abc-def012345678", r[12])
         # Typed literals.
         check("DATE literal", one(c, "SELECT DATE '2000-02-29'") == "2000-02-29")
         check("TIMESTAMP literal",
               one(c, "SELECT TIMESTAMP '2000-01-01 00:00:00'") == "2000-01-01 00:00:00")
+        # v2.53: rendered in the session zone (Jan = PST, -08).
         check("timestamptz Z suffix",
-              one(c, "SELECT TIMESTAMPTZ '2000-01-01 00:00:00Z'") == "2000-01-01 00:00:00+00")
+              one(c, "SELECT TIMESTAMPTZ '2000-01-01 00:00:00Z'") == "1999-12-31 16:00:00-08")
         check("UUID literal",
               one(c, "SELECT UUID 'A0B1C2D3-E4F5-4678-9ABC-DEF012345678'")
               == "a0b1c2d3-e4f5-4678-9abc-def012345678")
@@ -455,7 +459,9 @@ def t_functions():
         # Datetime.
         check("current_date format",
               len(one(c, "SELECT current_date")) == 10)
-        check("now() format", one(c, "SELECT now()").endswith("+00"))
+        # v2.53: now() renders in the session zone (America/Los_Angeles:
+        # -07 PDT / -08 PST depending on the run date).
+        check("now() format", one(c, "SELECT now()")[-3:] in ("-07", "-08"))
         check("date_trunc day",
               one(c, "SELECT date_trunc('day', '2026-09-10 12:34:56'::timestamp)")
               == "2026-09-10 00:00:00")
@@ -655,7 +661,8 @@ def t_wal_new_types():
         check("row 1 bool", r0[7] == "f", r0[7])
         check("row 1 date", r0[8] == "1999-12-31", r0[8])
         check("row 1 timestamp", r0[9] == "1999-12-31 23:59:59.999999", r0[9])
-        check("row 1 timestamptz", r0[10] == "2000-06-01 05:00:00+00", r0[10])
+        # v2.53: stored +00 value rendered in the session zone (Jun = PDT).
+        check("row 1 timestamptz", r0[10] == "2000-05-31 22:00:00-07", r0[10])
         check("row 1 bytea", r0[11] == "\\x00ff", r0[11])
         check("row 1 uuid", r0[12] == "00000000-0000-0000-0000-000000000000", r0[12])
         check("row 2 (post-checkpoint WAL)",

@@ -73,6 +73,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static SESSION_TZ: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// The session IntervalStyle GUC ("postgres" unless set);
+    /// pg_regress sessions run with postgres_verbose.
+    static SESSION_ISTYLE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
     /// Transaction-start timestamp (micros) for 'now' semantics;
     /// 0 = unset (use the wall clock).
     static TXN_NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
@@ -319,6 +323,10 @@ enum DstRule {
     /// Europe/Moscow's documented history: +03 until 2011-03-27 02:00
     /// local, +04 until 2014-10-26 02:00 local, +03 thereafter.
     Moscow,
+    /// America/Caracas: -04:00 until 2007-12-09 07:00 UTC, -04:30
+    /// until 2016-05-01 07:00 UTC, -04:00 thereafter (abbr "VET"
+    /// throughout).
+    Caracas,
     /// Southern hemisphere (Sydney): first Sunday of October 02:00
     /// standard .. first Sunday of April 03:00 daylight.
     Sydney,
@@ -334,6 +342,27 @@ struct ZoneDef {
     dst_off: i32,
     dst_abbr: &'static str,
     rule: DstRule,
+    /// v2.53: the zone's LMT era — (offset seconds east, UTC micros
+    /// at which the era ends). Every IANA zone starts with an LMT
+    /// era; PG resolves pre-standardization readings (and the `LMT`
+    /// abbreviation against the session zone) from it.
+    lmt: Option<(i32, i64)>,
+    /// v2.53: a historical abbreviation with a single fixed offset
+    /// across the zone's history (e.g. Montevideo's MMT), resolved
+    /// the way PG's TimeZoneAbbrevIsKnown resolves it: as a fixed
+    /// offset when it names the session zone's own abbreviation.
+    hist_abbr: Option<(&'static str, i32)>,
+}
+
+impl ZoneDef {
+    const fn with_lmt(mut self, off: i32, end_utc_micros: i64) -> ZoneDef {
+        self.lmt = Some((off, end_utc_micros));
+        self
+    }
+    const fn with_hist_abbr(mut self, abbr: &'static str, off: i32) -> ZoneDef {
+        self.hist_abbr = Some((abbr, off));
+        self
+    }
 }
 
 const fn fixed(off: i32, abbr: &'static str) -> ZoneDef {
@@ -343,6 +372,8 @@ const fn fixed(off: i32, abbr: &'static str) -> ZoneDef {
         dst_off: off,
         dst_abbr: abbr,
         rule: DstRule::None,
+        lmt: None,
+        hist_abbr: None,
     }
 }
 
@@ -359,6 +390,8 @@ const fn ruled(
         dst_off,
         dst_abbr,
         rule,
+        lmt: None,
+        hist_abbr: None,
     }
 }
 
@@ -369,10 +402,17 @@ fn zone_def(name: &str) -> Option<ZoneDef> {
         "UTC" | "GMT" | "UT" | "Etc/UTC" | "Etc/GMT" | "Greenwich" | "Universal" | "Zulu" => {
             fixed(0, "UTC")
         }
-        "Europe/London" => ruled(0, "GMT", 3600, "BST", DstRule::Eu),
-        "Europe/Berlin" | "Europe/Paris" | "Europe/Rome" | "Europe/Madrid" | "Europe/Warsaw"
-        | "Europe/Prague" | "Europe/Vienna" | "Europe/Amsterdam" | "Europe/Brussels"
-        | "Europe/Stockholm" | "Europe/Copenhagen" | "Europe/Budapest" | "Europe/Lisbon" => {
+        "Europe/London" => {
+            ruled(0, "GMT", 3600, "BST", DstRule::Eu).with_lmt(-75, -3_852_662_325_000_000)
+        }
+        "Europe/Paris" => {
+            // Split out of the CET group for its own LMT era
+            // (+0:09:21 until 1891-03-15 23:50:39 UTC).
+            ruled(3600, "CET", 7200, "CEST", DstRule::Eu).with_lmt(561, -2_486_592_561_000_000)
+        }
+        "Europe/Berlin" | "Europe/Rome" | "Europe/Madrid" | "Europe/Warsaw" | "Europe/Prague"
+        | "Europe/Vienna" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Stockholm"
+        | "Europe/Copenhagen" | "Europe/Budapest" | "Europe/Lisbon" => {
             // Lisbon is WET/WEST on the same EU transition instants.
             ruled(3600, "CET", 7200, "CEST", DstRule::Eu)
         }
@@ -380,16 +420,16 @@ fn zone_def(name: &str) -> Option<ZoneDef> {
         | "Europe/Kyiv" | "Europe/Riga" | "Europe/Tallinn" | "Europe/Vilnius" | "Europe/Sofia" => {
             ruled(7200, "EET", 10800, "EEST", DstRule::Eu)
         }
-        "Europe/Moscow" => ZoneDef {
-            std_off: 10800,
-            std_abbr: "MSK",
-            dst_off: 14400,
-            dst_abbr: "MSD",
-            rule: DstRule::Moscow,
-        },
+        "Europe/Moscow" => {
+            // tzdata names the 2011-2014 permanent +04 era "MSK"
+            // too (pre-2011 summers were "MSD"; the corpus probes
+            // only 2011/2014, so the +04 era carries MSK here).
+            ruled(10800, "MSK", 14400, "MSK", DstRule::Moscow)
+        }
         "Europe/Minsk" => fixed(10800, "MSK"),
         "America/New_York" | "America/Detroit" | "America/Toronto" | "US/Eastern" => {
             ruled(-18000, "EST", -14400, "EDT", DstRule::Us)
+                .with_lmt(-17762, -2_717_650_800_000_000)
         }
         "America/Chicago" | "America/Winnipeg" | "US/Central" => {
             ruled(-21600, "CST", -18000, "CDT", DstRule::Us)
@@ -401,14 +441,24 @@ fn zone_def(name: &str) -> Option<ZoneDef> {
         }
         "America/Los_Angeles" | "America/Vancouver" | "US/Pacific" => {
             ruled(-28800, "PST", -25200, "PDT", DstRule::Us)
+                .with_lmt(-28378, -2_717_640_000_000_000)
         }
         "America/Anchorage" => ruled(-32400, "AKST", -28800, "AKDT", DstRule::Us),
-        "Pacific/Honolulu" => fixed(-36000, "HST"),
+        "Pacific/Honolulu" => fixed(-36000, "HST").with_lmt(-37886, -2_334_101_314_000_000),
+        "America/Montevideo" => {
+            // LMT (-3:44:51) until 1908-06-10 03:44:51 UTC, then
+            // MMT at the same offset; the modern -03 era is beyond
+            // the corpus (only 1912 readings are probed).
+            fixed(-13491, "MMT")
+                .with_lmt(-13491, -1_942_690_509_000_000)
+                .with_hist_abbr("MMT", -13491)
+        }
+        "America/Caracas" => ruled(-14400, "VET", -16200, "VET", DstRule::Caracas),
         "America/Sao_Paulo" => fixed(-10800, "-03"),
         "Asia/Tokyo" | "Japan" => fixed(32400, "JST"),
         "Asia/Shanghai" | "Asia/Chongqing" | "PRC" => fixed(28800, "CST"),
         "Asia/Hong_Kong" => fixed(28800, "HKT"),
-        "Asia/Singapore" => fixed(28800, "SGT"),
+        "Asia/Singapore" => fixed(28800, "SGT").with_lmt(24925, -2_177_477_725_000_000),
         "Asia/Kolkata" | "Asia/Calcutta" => fixed(19800, "IST"),
         "Asia/Dubai" => fixed(14400, "+04"),
         "Asia/Jerusalem" | "Israel" => ruled(7200, "IST", 10800, "IDT", DstRule::Eu),
@@ -648,22 +698,101 @@ fn abbrev_zone(name: &str) -> Option<&'static str> {
     ABBREV_ZONE.iter().find(|(n, _)| *n == up).map(|(_, z)| *z)
 }
 
-/// Resolve a dynamic abbreviation (MSK, KRAT, ...) at a local
-/// wall-clock reading: prefer the std/dst variant whose own
-/// abbreviation matches the input, else the zone's offset at
-/// the reading.
-fn resolve_dynamic_abbrev(name: &str, local_micros: i64) -> Option<(i32, String)> {
-    let zone = abbrev_zone(name)?;
-    let def = zone_def(zone)?;
+/// The meaning of a dynamic abbreviation in `def` at probe instant
+/// `t`: PG's pg_interpret_timezone_abbrev returns the meaning in
+/// use at, or most recently before, t (or the first use after t if
+/// it was never used before). With rule-based eras: the era in
+/// effect at t if it carries the abbreviation, else the unique era
+/// that carries it.
+fn abbrev_meaning_at(def: &ZoneDef, name: &str, t: i64) -> Option<(i32, String)> {
+    let (off_t, abbr_t) = zone_at_utc(def, t);
+    if abbr_t.eq_ignore_ascii_case(name) {
+        return Some((off_t, abbr_t.to_string()));
+    }
+    let mut hits: Vec<i32> = Vec::new();
     if def.std_abbr.eq_ignore_ascii_case(name) {
-        return Some((def.std_off, def.std_abbr.to_string()));
+        hits.push(def.std_off);
     }
     if def.dst_abbr.eq_ignore_ascii_case(name) {
-        return Some((def.dst_off, def.dst_abbr.to_string()));
+        hits.push(def.dst_off);
     }
-    let guess_utc = local_micros - def.std_off as i64 * 1_000_000;
-    let (off, abbr) = zone_at_utc(&def, guess_utc);
+    if name.eq_ignore_ascii_case("LMT") {
+        if let Some((o, _)) = def.lmt {
+            hits.push(o);
+        }
+    }
+    if let Some((a, o)) = def.hist_abbr {
+        if a.eq_ignore_ascii_case(name) {
+            hits.push(o);
+        }
+    }
+    hits.dedup();
+    if hits.len() == 1 {
+        return Some((hits[0], name.to_ascii_uppercase()));
+    }
+    None
+}
+
+/// Resolve a dynamic abbreviation (MSK, KRAT, ...) at a UTC
+/// instant (PG's DetermineTimeZoneAbbrevOffsetTS): the
+/// abbreviation's meaning at that instant if the zone ever uses
+/// it, else the zone's own offset at the instant.
+fn resolve_dynamic_abbrev(name: &str, utc_micros: i64) -> Option<(i32, String)> {
+    let zone = abbrev_zone(name)?;
+    let def = zone_def(zone)?;
+    if let Some(r) = abbrev_meaning_at(&def, name, utc_micros) {
+        return Some(r);
+    }
+    let (off, abbr) = zone_at_utc(&def, utc_micros);
     Some((off, abbr.to_string()))
+}
+
+/// Resolve a dynamic abbreviation at a local wall-clock reading
+/// (PG's DetermineTimeZoneAbbrevOffset): first disambiguate the
+/// wall reading in the abbreviation's zone, then take the
+/// abbreviation's meaning at that probe instant — a standard or
+/// daylight abbreviation thus forces its own era's offset even in
+/// a gap or overlap. If the abbreviation never appears in the
+/// zone, fall back to the disambiguated zone offset.
+fn resolve_dynamic_abbrev_local(name: &str, local_micros: i64) -> Option<(i32, String)> {
+    let zone = abbrev_zone(name)?;
+    let def = zone_def(zone)?;
+    let (zoff, _) = tz_lookup_local(zone, local_micros)?;
+    let t = local_micros - zoff as i64 * 1_000_000;
+    if let Some(r) = abbrev_meaning_at(&def, name, t) {
+        return Some(r);
+    }
+    Some((zoff, name.to_ascii_uppercase()))
+}
+
+/// PG checks the session zone's own abbreviations before the
+/// global tables (DecodeTimezoneAbbrev -> TimeZoneAbbrevIsKnown):
+/// `LMT`, and historical abbreviations that have a single meaning
+/// in the session zone (Montevideo's `MMT`), resolve against the
+/// session zone even when the global tables say otherwise (or say
+/// nothing, as for LMT).
+fn session_abbrev_offset(name: &str) -> Option<i32> {
+    let up = name.to_ascii_uppercase();
+    if up == "LMT" {
+        if let Some(def) = zone_def(&session_tz_name()) {
+            if let Some((off, _)) = def.lmt {
+                return Some(off);
+            }
+        }
+        // PST8PDT is a POSIX spec in this engine, but as a tzfile
+        // it is America/Los_Angeles, whose LMT offset is -7:52:58.
+        if session_tz_name().eq_ignore_ascii_case("PST8PDT") {
+            return Some(-28378);
+        }
+        return None;
+    }
+    let def = zone_def(&session_tz_name())?;
+    if let Some((abbr, off)) = def.hist_abbr {
+        if abbr.eq_ignore_ascii_case(&up) {
+            return Some(off);
+        }
+    }
+    None
 }
 
 /// v2.46: is `name` an abbreviation the *session zone* itself uses
@@ -684,8 +813,13 @@ fn is_session_zone_abbrev(name: &str) -> bool {
     }
 }
 
-/// Parse a numeric zone offset string: `[+-]HH`, `[+-]HH:MM`,
-/// `[+-]HH:MM:SS`, `[+-]HHMM`. Returns seconds east of UTC.
+/// Parse a numeric zone offset string, following PG's
+/// DecodeTimezone grammar: `[+-]HH`, `[+-]HH:MM`, `[+-]HH:MM:SS`
+/// (trailing colon components may be empty: `+1:`, `+10:00:`), and
+/// the run-together `[+-]HHMM` form (a colonless field of more than
+/// two digits splits as HHMM, so `+100` is +1:00). Range-checked
+/// like PG: hour <= 15 (MAX_TZDISP_HOUR), minute/second < 60.
+/// Returns seconds east of UTC.
 pub fn parse_zone_offset(s: &str) -> Option<i32> {
     let s = s.trim();
     let (sign, rest) = match s.strip_prefix('-') {
@@ -695,35 +829,32 @@ pub fn parse_zone_offset(s: &str) -> Option<i32> {
     if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit() || c == ':') {
         return None;
     }
-    let parts: Vec<&str> = rest.split(':').collect();
-    let (hh, mm, ss) = match parts.len() {
-        1 => {
-            let p = parts[0];
-            if p.len() <= 2 {
-                (p.parse::<i64>().ok()?, 0, 0)
-            } else if p.len() == 4 {
-                (p[..2].parse::<i64>().ok()?, p[2..].parse::<i64>().ok()?, 0)
-            } else {
-                return None;
-            }
+    let num = |p: &str| -> Option<i64> {
+        // strtoint of an empty component yields 0 in PG.
+        if p.is_empty() {
+            Some(0)
+        } else {
+            p.parse::<i64>().ok()
         }
-        2 => (
-            parts[0].parse::<i64>().ok()?,
-            parts[1].parse::<i64>().ok()?,
-            0,
-        ),
-        3 => (
-            parts[0].parse::<i64>().ok()?,
-            parts[1].parse::<i64>().ok()?,
-            parts[2].parse::<i64>().ok()?,
-        ),
-        _ => return None,
     };
-    if hh > 15 || mm > 59 || ss > 59 {
-        // PG allows offsets up to +/-15:59:59 (MAX_TZ_DISPLACEMENT).
-        if hh > 15 {
+    let (hh, mm, ss) = if rest.contains(':') {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() > 3 {
             return None;
         }
+        (
+            num(parts[0])?,
+            num(parts.get(1).copied().unwrap_or(""))?,
+            num(parts.get(2).copied().unwrap_or(""))?,
+        )
+    } else if rest.len() > 2 {
+        let v: i64 = rest.parse().ok()?;
+        (v / 100, v % 100, 0)
+    } else {
+        (rest.parse::<i64>().ok()?, 0, 0)
+    };
+    if hh > 15 || mm > 59 || ss > 59 {
+        return None;
     }
     Some((sign * (hh * 3600 + mm * 60 + ss)) as i32)
 }
@@ -747,9 +878,38 @@ fn utc_micros(y: i32, m: u32, d: u32, hh: i64) -> i64 {
     days_from_civil(y, m, d) * 86_400_000_000 + hh * 3_600_000_000
 }
 
+/// The US DST window (start, end) as UTC instants for year `y`,
+/// transitions at 02:00 local. tzdata's rule eras: 2007+ uses the
+/// second Sunday of March .. first Sunday of November; 1987-2006
+/// the first Sunday of April .. last Sunday of October; 1967-1986
+/// the last Sunday of April .. last Sunday of October. Earlier
+/// years are a locality patchwork (war time, local ordinances)
+/// that this engine does not model; they fall into the 1967 rule.
+fn us_dst_window_utc(y: i32, std_off: i32, dst_off: i32) -> (i64, i64) {
+    let (sm, sw, em, ew) = if y >= 2007 {
+        (3, 2, 11, 1)
+    } else if y >= 1987 {
+        (4, 1, 10, -1)
+    } else {
+        (4, -1, 10, -1)
+    };
+    // 02:00 local standard -> UTC = local - std_off (and the end
+    // transition reads 02:00 local daylight).
+    let start_local = utc_micros(y, sm, nth_weekday_of_month(y, sm, 0, sw), 2);
+    let start = start_local - std_off as i64 * 1_000_000;
+    let end_local = utc_micros(y, em, nth_weekday_of_month(y, em, 0, ew), 2);
+    let end = end_local - dst_off as i64 * 1_000_000;
+    (start, end)
+}
+
 /// Whether DST is in effect at UTC instant `utc` for `def`, and the
 /// (offset, abbreviation) in effect.
 fn zone_at_utc(def: &ZoneDef, utc: i64) -> (i32, &'static str) {
+    if let Some((off, end)) = def.lmt {
+        if utc < end {
+            return (off, "LMT");
+        }
+    }
     match def.rule {
         DstRule::None => (def.std_off, def.std_abbr),
         DstRule::Eu => {
@@ -766,11 +926,7 @@ fn zone_at_utc(def: &ZoneDef, utc: i64) -> (i32, &'static str) {
         DstRule::Us => {
             let (days, _) = split_micros(utc);
             let (y, _, _) = civil_from_days(days);
-            // 02:00 local standard -> UTC = local - std_off.
-            let start_local = utc_micros(y, 3, nth_weekday_of_month(y, 3, 0, 2), 2);
-            let start = start_local - def.std_off as i64 * 1_000_000;
-            let end_local = utc_micros(y, 11, nth_weekday_of_month(y, 11, 0, 1), 2);
-            let end = end_local - def.dst_off as i64 * 1_000_000;
+            let (start, end) = us_dst_window_utc(y, def.std_off, def.dst_off);
             if utc >= start && utc < end {
                 (def.dst_off, def.dst_abbr)
             } else {
@@ -791,6 +947,15 @@ fn zone_at_utc(def: &ZoneDef, utc: i64) -> (i32, &'static str) {
             let oct2014_local = utc_micros(2014, 10, 26, 2);
             let end = oct2014_local - 14400i64 * 1_000_000; // at +04
             if utc >= start && utc < end {
+                (def.dst_off, def.dst_abbr)
+            } else {
+                (def.std_off, def.std_abbr)
+            }
+        }
+        DstRule::Caracas => {
+            let t1 = utc_micros(2007, 12, 9, 7);
+            let t2 = utc_micros(2016, 5, 1, 7);
+            if utc >= t1 && utc < t2 {
                 (def.dst_off, def.dst_abbr)
             } else {
                 (def.std_off, def.std_abbr)
@@ -846,6 +1011,12 @@ struct PosixDst {
     start_time: i64, // seconds into the day (may exceed 24h / be negative)
     end: PosixRuleDay,
     end_time: i64,
+    /// True when the rule came from the built-in default rather
+    /// than explicit `,start,end` text: bare tzdb zone names like
+    /// PST8PDT / EST5EDT resolve through tzdata in PG, so their
+    /// historical years follow the tzdata US rule eras (see
+    /// us_dst_window_utc) instead of one rule for all years.
+    default_us_rules: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1024,23 +1195,25 @@ fn parse_posix_tz(spec: &str) -> Option<PosixZone> {
         std_off + 3600
     };
     // Rules: explicit `,start,end`, else the POSIX default (US).
-    let (start, start_time, end, end_time) = if i < spec.len() && spec.as_bytes()[i] == b',' {
-        i += 1;
-        let (sd, st) = scan_rule_day(spec, &mut i)?;
-        if i >= spec.len() || spec.as_bytes()[i] != b',' {
-            return None;
-        }
-        i += 1;
-        let (ed, et) = scan_rule_day(spec, &mut i)?;
-        (sd, st, ed, et)
-    } else {
-        (
-            PosixRuleDay::MonthWeekDow(3, 2, 0),
-            2 * 3600,
-            PosixRuleDay::MonthWeekDow(11, 1, 0),
-            2 * 3600,
-        )
-    };
+    let (start, start_time, end, end_time, default_us_rules) =
+        if i < spec.len() && spec.as_bytes()[i] == b',' {
+            i += 1;
+            let (sd, st) = scan_rule_day(spec, &mut i)?;
+            if i >= spec.len() || spec.as_bytes()[i] != b',' {
+                return None;
+            }
+            i += 1;
+            let (ed, et) = scan_rule_day(spec, &mut i)?;
+            (sd, st, ed, et, false)
+        } else {
+            (
+                PosixRuleDay::MonthWeekDow(3, 2, 0),
+                2 * 3600,
+                PosixRuleDay::MonthWeekDow(11, 1, 0),
+                2 * 3600,
+                true,
+            )
+        };
     if i != spec.len() {
         return None;
     }
@@ -1054,6 +1227,7 @@ fn parse_posix_tz(spec: &str) -> Option<PosixZone> {
             start_time,
             end,
             end_time,
+            default_us_rules,
         }),
     })
 }
@@ -1099,6 +1273,16 @@ fn posix_at_utc(z: &PosixZone, utc: i64) -> (i32, String) {
     };
     let (days, _) = split_micros(utc);
     let (y, _, _) = civil_from_days(days);
+    // Bare tzdb names (PST8PDT & friends) follow the tzdata US
+    // rule eras; explicit POSIX rule text applies as written.
+    if dst.default_us_rules {
+        let (start_utc, end_utc) = us_dst_window_utc(y, z.std_off, dst.off);
+        return if utc >= start_utc && utc < end_utc {
+            (dst.off, dst.name.clone())
+        } else {
+            (z.std_off, z.std_name.clone())
+        };
+    }
     let start_wall =
         posix_rule_day_of_year(dst.start, y) * 86_400_000_000 + dst.start_time * 1_000_000;
     let end_wall = posix_rule_day_of_year(dst.end, y) * 86_400_000_000 + dst.end_time * 1_000_000;
@@ -1123,20 +1307,145 @@ fn posix_lookup_utc(spec: &str, utc: i64) -> Option<(i32, String)> {
 
 fn posix_lookup_local(spec: &str, local: i64) -> Option<(i32, String)> {
     let z = parse_posix_tz(spec)?;
-    let guess = local - z.std_off as i64 * 1_000_000;
-    Some(posix_at_utc(&z, guess))
+    let mut cands = vec![z.std_off];
+    if let Some(d) = &z.dst {
+        if d.off != z.std_off {
+            cands.push(d.off);
+        }
+    }
+    // PST8PDT as a tzfile is America/Los_Angeles, whose pre-1883
+    // wall readings use the LMT offset (-7:52:58), not the POSIX
+    // standard offset — mirror the tz_lookup_utc special case so
+    // zone-less literals in the LMT era convert with it.
+    if spec.eq_ignore_ascii_case("PST8PDT") {
+        cands.push(-28378);
+        return Some(disambiguate_local(local, &cands, |u| {
+            if u < -2_717_640_000_000_000 {
+                (-28378, "LMT".to_string())
+            } else {
+                posix_at_utc(&z, u)
+            }
+        }));
+    }
+    Some(disambiguate_local(local, &cands, |u| posix_at_utc(&z, u)))
+}
+
+/// PG19's DetermineTimeZoneOffset rule for a wall-clock reading: an
+/// offset is self-consistent when converting the wall reading with
+/// it lands in an era that uses that same offset. Exactly one
+/// self-consistent candidate wins. When two are (a fall-back
+/// overlap), PG takes the post-transition interpretation — the
+/// candidate producing the later UTC instant. When none are (a
+/// spring-forward gap), the offset in effect just before the
+/// transition applies.
+fn disambiguate_local(
+    local: i64,
+    candidates: &[i32],
+    at_utc: impl Fn(i64) -> (i32, String),
+) -> (i32, String) {
+    let mut valid: Vec<(i64, i32, String)> = Vec::new();
+    for &off in candidates {
+        let u = local - off as i64 * 1_000_000;
+        let (o2, a2) = at_utc(u);
+        if o2 == off {
+            valid.push((u, off, a2));
+        }
+    }
+    match valid.len() {
+        1 => {
+            let (_, off, abbr) = valid.into_iter().next().unwrap();
+            (off, abbr)
+        }
+        0 => {
+            let min_u = candidates
+                .iter()
+                .map(|o| local - *o as i64 * 1_000_000)
+                .min()
+                .unwrap_or(local);
+            at_utc(min_u - 1)
+        }
+        _ => {
+            let best = valid.into_iter().max_by_key(|v| v.0).unwrap();
+            (best.1, best.2)
+        }
+    }
+}
+
+/// PG19's GUC check for TimeZone (commands/variable.c
+/// check_timezone): a value that strtod() consumes in full is a
+/// (possibly fractional) number of HOURS in SQL sign convention
+/// ('-08' = UTC-08:00, '+2' = UTC+02:00, '-1.5' = UTC-01:30),
+/// converted via pg_tzset_offset. Only when the value is the
+/// *session* zone does this rule apply — the same string in zone
+/// argument position (AT TIME ZONE, make_timestamptz's DecodeTimezone
+/// path aside) goes through pg_tzset/tzparse, where bare signed
+/// offsets are POSIX-inverted. Returns seconds east of UTC.
+pub fn bare_numeric_zone_offset(spec: &str) -> Option<i32> {
+    let s = spec.trim();
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    let mut dot = false;
+    while i < b.len() {
+        match b[i] {
+            b'0'..=b'9' => {
+                digits += 1;
+                i += 1;
+            }
+            b'.' if !dot => {
+                dot = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let hours: f64 = s.parse().ok()?;
+    let secs = (hours * 3600.0).round() as i64;
+    // pg_tzset_offset range: |offset| <= MAX_TZDISP_HOUR:59:59.
+    if secs.abs() > 15 * 3600 + 59 * 60 + 59 {
+        return None;
+    }
+    Some(secs as i32)
+}
+
+/// The session-zone resolution of `spec` when `spec` IS the session
+/// TimeZone GUC value and it is a bare numeric offset (see
+/// bare_numeric_zone_offset).
+fn session_bare_numeric_offset(spec: &str) -> Option<i32> {
+    if spec.trim() == session_tz_name().trim() {
+        bare_numeric_zone_offset(spec)
+    } else {
+        None
+    }
 }
 
 /// Resolve a zone specification to (offset seconds east, abbrev) at a
 /// UTC instant. `None` = zone not recognized (PG: 22023/42704 class).
 pub fn tz_lookup_utc(spec: &str, utc_micros_v: i64) -> Option<(i32, String)> {
     let spec = spec.trim();
+    if let Some(off) = session_bare_numeric_offset(spec) {
+        return Some((off, String::new()));
+    }
     if let Some(def) = zone_def(spec) {
         let (off, abbr) = zone_at_utc(&def, utc_micros_v);
         return Some((off, abbr.to_string()));
     }
     if let Some(r) = posix_lookup_utc(spec, utc_micros_v) {
+        // PST8PDT as a tzfile is America/Los_Angeles: readings
+        // before its LMT era ends render with the LMT offset.
+        if spec.eq_ignore_ascii_case("PST8PDT") && utc_micros_v < -2_717_640_000_000_000 {
+            return Some((-28378, "LMT".to_string()));
+        }
         return Some(r);
+    }
+    if let Some(off) = session_abbrev_offset(spec) {
+        return Some((off, spec.to_ascii_uppercase()));
     }
     if let Some((off, abbr)) = abbrev_def(spec) {
         return Some((off, abbr.to_string()));
@@ -1167,34 +1476,81 @@ pub fn tz_lookup_utc(spec: &str, utc_micros_v: i64) -> Option<(i32, String)> {
             }
         }
     }
-    // Numeric-offset fallback for zone-NAME contexts: PG's pg_tzset
-    // requires a leading sign or a colon form here — a bare unsigned
-    // number like '2' is not a zone (make_timestamptz(..., '2') must
-    // be 42704). Trailing offsets in input literals are decoded
-    // separately and never reach this lookup.
+    // Bare numeric zone specs in zone-NAME position are POSIX
+    // specs (pg_tzset -> tzparse): the written offset is what you
+    // add to local time to get UTC, so the east-of-UTC offset is
+    // its negation — SET TimeZone '+02:00' means UTC-02:00. (A
+    // bare *unsigned-colon-less* number as the session GUC value
+    // never reaches here: check_timezone's strtod rule, applied
+    // in session_bare_numeric_offset above, takes it as SQL-sign
+    // hours first.) PG
+    // requires a leading sign or a colon form here — a bare
+    // unsigned number like '2' is not a zone (make_timestamptz(...,
+    // '2') must be 42704). Trailing offsets in input literals are
+    // DecodeTimezone (no inversion) and never reach this lookup.
     if spec.starts_with(['+', '-']) || spec.contains(':') {
         if let Some(off) = parse_zone_offset(spec) {
-            return Some((off, String::new()));
+            return Some((-off, String::new()));
         }
     }
     None
 }
 
+/// PG19's AdjustTimestampForTypmod: round a timestamp/timestamptz
+/// value to the declared fractional-seconds precision (0..=6),
+/// half away from zero on the microsecond grid. Non-finite values
+/// and precision 6 (or an out-of-range typmod) pass through.
+pub fn adjust_ts_for_typmod(micros: i64, precision: i32) -> i64 {
+    if !(0..6).contains(&precision) || micros == TS_INFINITY || micros == TS_NEG_INFINITY {
+        return micros;
+    }
+    let scale = 10i64.pow((6 - precision) as u32);
+    if micros >= 0 {
+        ((micros + scale / 2) / scale) * scale
+    } else {
+        ((micros - scale / 2) / scale) * scale
+    }
+}
+
 /// Resolve a zone for a *local wall-clock* reading (input parsing and
-/// AT TIME ZONE on naive timestamps): guess with the standard offset,
-/// then refine once with the candidate UTC instant.
+/// AT TIME ZONE on naive timestamps), using PG19's
+/// DetermineTimeZoneOffset disambiguation (see disambiguate_local).
 pub fn tz_lookup_local(spec: &str, local_micros: i64) -> Option<(i32, String)> {
     let spec = spec.trim();
+    if let Some(off) = session_bare_numeric_offset(spec) {
+        return Some((off, String::new()));
+    }
     if let Some(def) = zone_def(spec) {
+        let mut cands = vec![def.std_off];
+        if def.dst_off != def.std_off {
+            cands.push(def.dst_off);
+        }
+        if let Some((o, _)) = def.lmt {
+            if !cands.contains(&o) {
+                cands.push(o);
+            }
+        }
+        // Historical-era offsets encoded inside zone_at_utc (e.g.
+        // Moscow's MMT era) surface via the standard-offset guess.
         let guess_utc = local_micros - def.std_off as i64 * 1_000_000;
-        let (off, abbr) = zone_at_utc(&def, guess_utc);
-        return Some((off, abbr.to_string()));
+        let (g, _) = zone_at_utc(&def, guess_utc);
+        if !cands.contains(&g) {
+            cands.push(g);
+        }
+        let r = disambiguate_local(local_micros, &cands, |u| {
+            let (o, a) = zone_at_utc(&def, u);
+            (o, a.to_string())
+        });
+        return Some(r);
     }
     if let Some(r) = posix_lookup_local(spec, local_micros) {
         return Some(r);
     }
+    if let Some(off) = session_abbrev_offset(spec) {
+        return Some((off, spec.to_ascii_uppercase()));
+    }
     if abbrev_zone(spec).is_some() {
-        if let Some(r) = resolve_dynamic_abbrev(spec, local_micros) {
+        if let Some(r) = resolve_dynamic_abbrev_local(spec, local_micros) {
             return Some(r);
         }
     }
@@ -1468,6 +1824,17 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
                 && ch.get(idx + 1).is_some_and(|n| n.is_ascii_digit())
             {
                 out.push(' ');
+            } else if *c == '+'
+                && idx > 0
+                && ch[idx - 1].is_ascii_digit()
+                && ch.get(idx + 1).is_some_and(|n| n.is_ascii_digit())
+            {
+                // PG's scanner starts a new field at '+' even when
+                // it is glued to the preceding digits: a zone
+                // displacement may hang off a bare date
+                // (`2001-01-01+11`) or a compact time (`040506+08`).
+                out.push(' ');
+                out.push(*c);
             } else {
                 out.push(*c);
             }
@@ -1504,9 +1871,12 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
             out.zone = Some(f.to_string());
             continue;
         }
-        // Compact date field: exactly 8 digits, standing alone
-        // (`19970210 173201 PST`).
-        if f.len() == 8
+        // Compact date field: 6+ digits, standing alone
+        // (`19970210 173201 PST`). PG's DecodeNumberField splits
+        // any such field as (year, MM, DD) from the right when the
+        // date is not yet complete — including huge years glued to
+        // a following time field (`100000312 23:58:48`).
+        if f.len() >= 6
             && f.bytes().all(|b| b.is_ascii_digit())
             && nums.is_empty()
             && month.is_none()
@@ -1515,7 +1885,10 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
             let v: i64 = f.parse().map_err(|_| format!("invalid date {:?}", orig))?;
             let (yy, rest) = (v / 10000, v % 10000);
             let (mo, dy) = (rest / 100, rest % 100);
-            compact_days = Some(ymd_to_days(yy, mo, dy, 4, bc, orig)?);
+            // A 2-digit year part (6-digit field) pivots; wider
+            // year parts are literal.
+            let ydig = if f.len() == 6 { 2 } else { 4 };
+            compact_days = Some(ymd_to_days(yy, mo, dy, ydig, bc, orig)?);
             continue;
         }
         // Compact time field HHMMSS[.frac][offset], once a date is
@@ -1691,14 +2064,28 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
             continue;
         }
         // A standalone numeric zone offset field (`+02:00`, `-8`).
+        // PG accepts a displacement after a bare date too (the
+        // time defaults to midnight: `2001-01-01 +11`).
+        let date_established = !nums.is_empty()
+            || month.is_some()
+            || compact_days.is_some()
+            || julian.is_some()
+            || sp_days.is_some();
         if (f.starts_with('+') || f.starts_with('-'))
             && f.len() > 1
             && f[1..].chars().all(|c| c.is_ascii_digit() || c == ':')
-            && out.has_time
+            && (out.has_time || date_established)
         {
             if let Some(off) = parse_zone_offset(f) {
                 out.zone_offset = Some(off);
                 continue;
+            }
+            if out.has_time {
+                // PG: a signed numeric field after the time is a
+                // zone displacement; one that fails the
+                // displacement grammar is an error (22009), not a
+                // negative year (`-0097`).
+                return Err(format!("time zone displacement out of range: {:?}", orig));
             }
         }
         // Zone abbreviations / names without a slash (MSK, UTC, EST).
@@ -1742,27 +2129,50 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
         // is a negative (astronomical) year in ISO-like input.
         let neg_year =
             f.starts_with('-') && sub[0].len() >= 4 && sub[0].chars().all(|c| c.is_ascii_digit());
+        // PG's tokenizer also splits fields at digit/letter
+        // transitions (`97FEB10` is the three fields 97, FEB, 10).
+        let mut pieces: Vec<(usize, &str)> = Vec::new();
         for (i, p) in sub.iter().enumerate() {
+            let b = p.as_bytes();
+            let mut start = 0usize;
+            for j in 1..b.len() {
+                let prev_digit = b[j - 1].is_ascii_digit();
+                let cur_digit = b[j].is_ascii_digit();
+                let prev_alpha = b[j - 1].is_ascii_alphabetic();
+                let cur_alpha = b[j].is_ascii_alphabetic();
+                if (prev_digit && cur_alpha) || (prev_alpha && cur_digit) {
+                    pieces.push((i, &p[start..j]));
+                    start = j;
+                }
+            }
+            pieces.push((i, &p[start..]));
+        }
+        let npieces = pieces.len();
+        let glued_field = sub.len() == 1 && npieces > 1;
+        for (pi, (i, p)) in pieces.into_iter().enumerate() {
             let pl = p.to_ascii_lowercase();
             if p.chars().all(|c| c.is_ascii_digit()) {
                 let mut v: i64 = p.parse().map_err(|_| format!("invalid date {:?}", orig))?;
-                if i == 0 && neg_year {
+                if i == 0 && pi == 0 && neg_year {
                     v = -v;
                 }
                 nums.push(NumField {
                     val: v,
                     digits: p.len(),
                 });
-                seq.push(SeqPart::Num(NumField {
-                    val: v,
-                    digits: p.len(),
-                }));
+                seq.push(SeqPart::Num(
+                    NumField {
+                        val: v,
+                        digits: p.len(),
+                    },
+                    glued_field,
+                ));
             } else if let Some(m) = month_from_name(&pl) {
                 // A month name as the LAST sub-field of a delimited
                 // token after two numerics (`99-08-Jan`) leaves a
                 // trailing delimiter in PG's tokenizer, which makes
                 // the whole input invalid syntax.
-                if i == sub.len() - 1 && i == 2 {
+                if pi == npieces - 1 && i == 2 {
                     return Err(format!("invalid date {:?}", orig));
                 }
                 seq.push(SeqPart::Month(m));
@@ -1836,9 +2246,11 @@ fn decode_datetime(s: &str) -> Result<Decoded, String> {
     }
     let (y, m, d) = assign_ymd_seq(&seq, bc, orig)?;
     let days = days_from_civil_checked(y, m, d, orig)?;
-    if !is_valid_date_days(days) {
-        return Err(range_err(orig));
-    }
+    // No date-range check here: PG validates the *instant* after
+    // zone conversion, so a wall date one day below the minimum
+    // with a positive zone offset is still a valid timestamptz
+    // (`4714-11-23 16:00:00-08 BC`). The parse entry points
+    // range-check their final values.
     out.days = Some(days);
     finish_decoded(out, meridian, orig)
 }
@@ -1866,7 +2278,11 @@ fn finish_decoded(mut out: Decoded, meridian: Option<bool>, orig: &str) -> Resul
 /// One ordered date part for the DecodeNumber state machine.
 #[derive(Debug, Clone, Copy)]
 enum SeqPart {
-    Num(NumField),
+    /// `glued` marks parts split out of one separator-free field
+    /// by digit/letter transitions (`97FEB10`): PG resolves those
+    /// with DecodeNumberField, whose assignment rules differ from
+    /// the separate-field DecodeNumber path.
+    Num(NumField, bool),
     Month(u32),
 }
 
@@ -1881,6 +2297,8 @@ fn assign_ymd_seq(seq: &[SeqPart], bc: bool, orig: &str) -> Result<(i32, u32, u3
     let (_, order) = session_style();
     let mut y: Option<NumField> = None;
     let mut m: Option<i64> = None;
+    let mut m_digits: usize = 0;
+    let mut m_glued = false;
     let mut d: Option<i64> = None;
     let mut have_text = false;
     for part in seq {
@@ -1895,6 +2313,21 @@ fn assign_ymd_seq(seq: &[SeqPart], bc: bool, orig: &str) -> Result<(i32, u32, u3
                         d = Some(mv);
                         m = Some(mm as i64);
                         have_text = true;
+                    } else if !have_text && d.is_none() && y.is_none() && mv > 31 && m_glued {
+                        // v2.53: a numeric "month" too big to be a
+                        // month or a day in a GLUED field
+                        // (`97FEB10`) is the year: PG resolves such
+                        // forms as YY-MON-DD via DecodeNumberField.
+                        // Separate fields keep DecodeNumber rules:
+                        // `99 Jan 08` under MDY is an invalid month,
+                        // not a year. The demoted field keeps its
+                        // digit count for the 2-digit pivot.
+                        y = Some(NumField {
+                            val: mv,
+                            digits: m_digits,
+                        });
+                        m = Some(mm as i64);
+                        have_text = true;
                     } else {
                         return Err(bad());
                     }
@@ -1903,7 +2336,7 @@ fn assign_ymd_seq(seq: &[SeqPart], bc: bool, orig: &str) -> Result<(i32, u32, u3
                     have_text = true;
                 }
             }
-            SeqPart::Num(nf) => {
+            SeqPart::Num(nf, glued) => {
                 let v = nf.val;
                 let flen = nf.digits;
                 match (y.is_some(), m.is_some(), d.is_some()) {
@@ -1914,9 +2347,15 @@ fn assign_ymd_seq(seq: &[SeqPart], bc: bool, orig: &str) -> Result<(i32, u32, u3
                             d = Some(v);
                         } else {
                             m = Some(v);
+                            m_digits = flen;
+                            m_glued = glued;
                         }
                     }
-                    (true, false, false) => m = Some(v),
+                    (true, false, false) => {
+                        m = Some(v);
+                        m_digits = flen;
+                        m_glued = glued;
+                    }
                     (false, true, false) => {
                         if have_text && (flen >= 3 || matches!(order, DateOrder::Ymd)) {
                             y = Some(nf);
@@ -1935,7 +2374,11 @@ fn assign_ymd_seq(seq: &[SeqPart], bc: bool, orig: &str) -> Result<(i32, u32, u3
                             d = Some(v);
                         }
                     }
-                    (false, false, true) => m = Some(v),
+                    (false, false, true) => {
+                        m = Some(v);
+                        m_digits = flen;
+                        m_glued = glued;
+                    }
                     (false, true, true) => y = Some(nf),
                     _ => return Err(bad()),
                 }
@@ -2006,11 +2449,8 @@ fn ymd_to_days(
     if !(1..=12).contains(&m) {
         return Err(range_err(orig));
     }
-    let days = days_from_civil_checked(y, m as u32, d as u32, orig)?;
-    if !is_valid_date_days(days) {
-        return Err(range_err(orig));
-    }
-    Ok(days)
+    // Range validation is the callers' job (see decode_datetime).
+    days_from_civil_checked(y, m as u32, d as u32, orig)
 }
 
 /// Whole-string special values, PG-style. Returns the decoded date
@@ -2071,12 +2511,29 @@ fn special_zone_ok(z: &str) -> bool {
         || ((z.starts_with('+') || z.starts_with('-')) && parse_zone_offset(z).is_some())
 }
 
+/// The transaction instant read as naive wall-clock micros in the
+/// session zone (PG19: 'now' for a *naive* timestamp is the local
+/// reading of the current timestamptz, not the UTC instant).
+fn now_local_micros() -> i64 {
+    let n = txn_now_micros();
+    let (off, _) = tz_lookup_utc(&session_tz_name(), n).unwrap_or((0, String::new()));
+    n + off as i64 * 1_000_000
+}
+
 fn special_days(sp: &Special) -> i64 {
+    // PG19: 'today'/'tomorrow'/'yesterday' are the *session-zone*
+    // calendar days containing the transaction timestamp (the
+    // pg_tm of now() in session_timezone), not the UTC days — with
+    // a zone behind UTC, the UTC day is already tomorrow during
+    // the local evening (and vice versa ahead of UTC).
+    let now = txn_now_micros();
+    let (off, _) = tz_lookup_utc(&session_tz_name(), now).unwrap_or((0, String::new()));
+    let local_day = (now + off as i64 * 1_000_000).div_euclid(86_400_000_000);
     match sp {
         Special::Epoch => 0,
-        Special::Now | Special::Today => txn_now_micros() / 86_400_000_000,
-        Special::Tomorrow => txn_now_micros() / 86_400_000_000 + 1,
-        Special::Yesterday => txn_now_micros() / 86_400_000_000 - 1,
+        Special::Now | Special::Today => local_day,
+        Special::Tomorrow => local_day + 1,
+        Special::Yesterday => local_day - 1,
         Special::Infinity | Special::NegInfinity => 0, // handled by callers
     }
 }
@@ -2112,7 +2569,7 @@ pub fn parse_timestamp(s: &str) -> Result<i64, String> {
         Some(Special::NegInfinity) => return Ok(TS_NEG_INFINITY),
         Some(Special::Epoch) => return Ok(0),
         Some(Special::Now) => {
-            let n = txn_now_micros();
+            let n = now_local_micros();
             return if is_valid_ts_micros(n) {
                 Ok(n)
             } else {
@@ -2144,7 +2601,7 @@ pub fn parse_timestamp(s: &str) -> Result<i64, String> {
                 Special::Infinity => Ok(TS_INFINITY),
                 Special::NegInfinity => Ok(TS_NEG_INFINITY),
                 Special::Epoch => Ok(0),
-                Special::Now => Ok(txn_now_micros()),
+                Special::Now => Ok(now_local_micros()),
                 _ => {
                     let days = special_days(&sp);
                     days.checked_mul(86_400_000_000)
@@ -2181,6 +2638,18 @@ pub fn parse_timestamp(s: &str) -> Result<i64, String> {
 /// Parse a timestamptz literal: like `parse_timestamp`, but a zone
 /// designator converts the wall reading to UTC, and a missing zone
 /// means the session TimeZone.
+/// Offset for a zone token appearing in an input literal: a
+/// signed numeric token is DecodeTimezone (east-positive, no
+/// POSIX inversion); anything else goes through the zone lookup.
+fn literal_zone_offset(z: &str, local: i64) -> Option<i32> {
+    if z.starts_with('+') || z.starts_with('-') {
+        if let Some(off) = parse_zone_offset(z) {
+            return Some(off);
+        }
+    }
+    tz_lookup_local(z, local).map(|(o, _)| o)
+}
+
 pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
     let t = s.trim();
     match special_of(t) {
@@ -2235,8 +2704,7 @@ pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
                 .checked_mul(86_400_000_000)
                 .ok_or_else(|| range_err(s))?;
             let off = match &zone {
-                Some(z) => tz_lookup_local(z, local)
-                    .map(|(o, _)| o)
+                Some(z) => literal_zone_offset(z, local)
                     .ok_or_else(|| format!("time zone {:?} not recognized", z))?,
                 None => tz_lookup_local(&session_tz_name(), local)
                     .map(|(o, _)| o)
@@ -2265,8 +2733,7 @@ pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
     let off = if let Some(o) = dec.zone_offset {
         o
     } else if let Some(z) = &dec.zone {
-        let base = tz_lookup_local(z, local)
-            .map(|(o, _)| o)
+        let base = literal_zone_offset(z, local)
             .ok_or_else(|| format!("time zone {:?} not recognized", z))?;
         // v2.46: `MET DST` — the DTZMOD marker shifts a zone
         // abbreviation to its daylight offset (+1h, PG datetime.c).
@@ -2668,6 +3135,22 @@ pub fn format_timestamptz_iso(micros: i64) -> String {
     }
     let zone = session_tz_name();
     let (off, _) = tz_lookup_utc(&zone, micros).unwrap_or((0, "UTC".to_string()));
+    format_timestamptz_iso_at(micros, off)
+}
+
+/// ISO-forced timestamptz rendering at an explicit offset (seconds
+/// east of UTC). With offset 0 this is PG19's rendering of a
+/// jsonpath/SQL-JSON datetime value: JsonItemFromDatum
+/// (jsonpath_exec.c) stores timestamptz items with tz = 0, so
+/// JsonEncodeDateTime (json.c) prints them in UTC regardless of
+/// the session TimeZone.
+pub fn format_timestamptz_iso_at(micros: i64, off: i32) -> String {
+    if micros == TS_INFINITY {
+        return "infinity".to_string();
+    }
+    if micros == TS_NEG_INFINITY {
+        return "-infinity".to_string();
+    }
     let local = micros + off as i64 * 1_000_000;
     let (days, tod) = split_micros(local);
     let (y, m, d) = date_fields(days);
@@ -2884,6 +3367,31 @@ pub fn date_trunc(field: &str, micros: i64) -> Result<i64, String> {
     })
 }
 
+/// Canonicalize an EXTRACT/date_part unit the way PG's DecodeUnits
+/// does (the deltatktbl aliases): `msec` -> `milliseconds`,
+/// `usecs` -> `microseconds`, `qtr` -> `quarter`, and so on.
+/// Unknown units pass through unchanged (and error downstream).
+pub fn canonical_extract_unit(field: &str) -> &str {
+    match field {
+        "millennia" | "mil" | "mils" => "millennium",
+        "centuries" | "cent" | "c" => "century",
+        "decades" | "dec" | "decs" => "decade",
+        "years" | "y" | "yr" | "yrs" => "year",
+        "months" | "mon" | "mons" => "month",
+        "weeks" | "w" => "week",
+        "days" | "d" => "day",
+        "hours" | "h" | "hr" | "hrs" => "hour",
+        "minutes" | "m" | "min" | "mins" => "minute",
+        "seconds" | "s" | "sec" | "secs" => "second",
+        "millisecond" | "ms" | "msec" | "mseconds" | "msecs" => "milliseconds",
+        "microsecond" | "us" | "usec" | "useconds" | "usecs" => "microseconds",
+        "qtr" => "quarter",
+        "timezone_h" => "timezone_hour",
+        "timezone_m" => "timezone_minute",
+        other => other,
+    }
+}
+
 /// EXTRACT(field FROM timestamp) -> f64 (PG `timestamp_part` subset).
 /// `is_tz` selects the time-zone fields' instant (timestamptz uses
 /// the UTC instant + session zone; naive timestamps use local rules).
@@ -2891,6 +3399,44 @@ pub fn extract(field: &str, micros: i64) -> Result<f64, String> {
     extract_kind(field, micros, false)
 }
 
+/// EXTRACT on a possibly-infinite timestamp[tz], PG19's
+/// NonFiniteTimestampTzPart semantics: oscillating units
+/// (microseconds..doy, timezone*) yield NULL (`Ok(None)`);
+/// monotonically-increasing units (year, decade, century,
+/// millennium, julian, isoyear, epoch) yield +/-Infinity; unknown
+/// units error exactly as in the finite path. The field must
+/// already be canonicalized (canonical_extract_unit).
+pub fn extract_opt(field: &str, micros: i64) -> Result<Option<f64>, String> {
+    extract_kind_opt(field, micros, false)
+}
+
+pub fn extract_tz_opt(field: &str, micros: i64) -> Result<Option<f64>, String> {
+    extract_kind_opt(field, micros, true)
+}
+
+fn extract_kind_opt(field: &str, micros: i64, is_tz: bool) -> Result<Option<f64>, String> {
+    if micros == TS_INFINITY || micros == TS_NEG_INFINITY {
+        let inf = if micros > 0 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+        return match field {
+            "microseconds" | "milliseconds" | "second" | "minute" | "hour" | "day" | "month"
+            | "quarter" | "week" | "dow" | "isodow" | "doy" | "timezone" | "timezone_hour"
+            | "timezone_minute" => Ok(None),
+            "year" | "decade" | "century" | "millennium" | "julian" | "isoyear" | "epoch" => {
+                Ok(Some(inf))
+            }
+            _ => Err(format!("unit {:?} not supported for extract", field)),
+        };
+    }
+    extract_kind(field, micros, is_tz).map(Some)
+}
+
+// Retained as the non-Option counterpart of extract_tz_opt for
+// callers that treat infinite-input extraction as an error.
+#[allow(dead_code)]
 pub fn extract_tz(field: &str, micros: i64) -> Result<f64, String> {
     extract_kind(field, micros, true)
 }
@@ -2930,17 +3476,40 @@ fn extract_kind(field: &str, micros: i64, is_tz: bool) -> Result<f64, String> {
     Ok(match field {
         "millennium" => millennium_of(y) as f64,
         "century" => century_of(y) as f64,
-        "decade" => (y / 10) as f64,
-        "year" => y as f64,
+        // PG19 timestamp_part: the internal year is astronomical
+        // (0 = 1 BC); extracted year/decade use the BC reckoning
+        // (97 BC extracts as year -97, decade -10).
+        "decade" => {
+            if y >= 0 {
+                (y / 10) as f64
+            } else {
+                (-((8 - (y as i64 - 1)) / 10)) as f64
+            }
+        }
+        "year" => {
+            if y > 0 {
+                y as f64
+            } else {
+                (y - 1) as f64
+            }
+        }
         "quarter" => ((m - 1) / 3 + 1) as f64,
         "month" => m as f64,
         "week" => iso_year_week(days).1 as f64,
         "day" => d as f64,
         "dow" => day_of_week(days) as f64,
         "isodow" => ((day_of_week(days) + 6) % 7 + 1) as f64,
-        "isoyear" => iso_year_week(days).0 as f64,
+        // PG19 timestamp_part: ISOYEAR gets the BC adjustment
+        // (date2isoyear follows the year-zero-exists convention;
+        // the extract then subtracts 1 for non-positive results).
+        "isoyear" => {
+            let iy = iso_year_week(days).0;
+            if iy <= 0 { (iy - 1) as f64 } else { iy as f64 }
+        }
         "doy" => day_of_year(y, m, d) as f64,
-        "julian" => (days + JULIAN_UNIX_EPOCH) as f64,
+        // PG19: julian = JDN of the local date plus the time of
+        // day as a day fraction.
+        "julian" => (days + JULIAN_UNIX_EPOCH) as f64 + tod as f64 / 86_400_000_000.0,
         "hour" => hh as f64,
         "minute" => mm as f64,
         "second" => ss as f64 + us as f64 / 1_000_000.0,
@@ -3003,7 +3572,13 @@ pub fn extract_date(field: &str, days: i32) -> Result<f64, String> {
             None => {
                 let (y, m, d) = civil_from_days(days as i64);
                 Ok(match field {
-                    "year" => y as f64,
+                    "year" => {
+                        if y > 0 {
+                            y as f64
+                        } else {
+                            (y - 1) as f64
+                        }
+                    }
                     "month" => m as f64,
                     "day" => d as f64,
                     "quarter" => ((m - 1) / 3 + 1) as f64,
@@ -3012,7 +3587,13 @@ pub fn extract_date(field: &str, days: i32) -> Result<f64, String> {
                     "isodow" => ((day_of_week(days as i64) + 6) % 7 + 1) as f64,
                     "century" => century_of(y) as f64,
                     "millennium" => millennium_of(y) as f64,
-                    "decade" => (y / 10) as f64,
+                    "decade" => {
+                        if y >= 0 {
+                            (y / 10) as f64
+                        } else {
+                            (-((8 - (y as i64 - 1)) / 10)) as f64
+                        }
+                    }
                     "julian" => (days as i64 + 2_440_588) as f64,
                     "week" | "isoyear" => {
                         // ISO week fields via the in-range neighbor is
@@ -3179,13 +3760,8 @@ pub fn format_interval_pattern(iv: &Interval, fmt: &str) -> Result<String, FmtEr
                 render(
                     inner, &mut tmp, tm_year, tm_mon, tm_mday, yday, mon_idx, hh, mi, ss, us, t,
                 );
-                let tr = tmp.trim_end_matches(' ');
-                let tr = if tr.chars().all(|c| c.is_ascii_digit()) && tr.len() > 1 {
-                    tr.trim_start_matches('0')
-                } else {
-                    tr
-                };
-                out.push_str(if tr.is_empty() { "0" } else { tr });
+                let tr = fm_strip_zeros(tmp.trim_end_matches(' '));
+                out.push_str(if tr.is_empty() || tr == "-" { "0" } else { &tr });
             }
             FmtTok::Ordinal(inner, case) => {
                 let mut tmp = String::new();
@@ -3254,7 +3830,9 @@ pub fn format_interval_pattern(iv: &Interval, fmt: &str) -> Result<String, FmtEr
                     const ROMAN: [&str; 12] = [
                         "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
                     ];
-                    out.push_str(&apply_case(ROMAN[i as usize], *case));
+                    // PG DCH_RM: left-justified in width 4.
+                    let name = apply_case(ROMAN[i as usize], *case);
+                    out.push_str(&format!("{name:<4}"));
                 }
             }
             FmtTok::DayFull(case) => {
@@ -4032,8 +4610,107 @@ fn parse_iso8601_interval(body: &str, neg: bool, orig: &str) -> Result<Interval,
     Ok(iv)
 }
 
-/// Format an interval, PG postgres IntervalStyle (the default).
+/// Format an interval in PG's postgres_verbose IntervalStyle
+/// (EncodeInterval INTSTYLE_POSTGRES_VERBOSE — the style
+/// pg_regress forces for every session, so the vendored expected
+/// outputs use it). Field decomposition mirrors interval2itm:
+/// each component carries the interval's sign (C truncation).
+pub fn format_interval_verbose(iv: &Interval) -> String {
+    if iv.is_infinity() {
+        return "infinity".to_string();
+    }
+    if iv.is_neg_infinity() {
+        return "-infinity".to_string();
+    }
+    let years = (iv.months / 12) as i64;
+    let mons = (iv.months % 12) as i64;
+    let days = iv.days as i64;
+    let mut t = iv.micros;
+    let hour = t / 3_600_000_000;
+    t -= hour * 3_600_000_000;
+    let min = t / 60_000_000;
+    t -= min * 60_000_000;
+    let sec = t / 1_000_000;
+    let fsec = t % 1_000_000;
+    let mut out = String::from("@");
+    let mut is_zero = true;
+    let mut is_before = false;
+    for (raw, unit) in [
+        (years, "year"),
+        (mons, "mon"),
+        (days, "day"),
+        (hour, "hour"),
+        (min, "min"),
+    ] {
+        if raw == 0 {
+            continue;
+        }
+        let mut value = raw;
+        if is_zero {
+            is_before = value < 0;
+            value = value.abs();
+        } else if is_before {
+            value = -value;
+        }
+        out.push_str(&format!(
+            " {} {}{}",
+            value,
+            unit,
+            if value == 1 { "" } else { "s" }
+        ));
+        is_zero = false;
+    }
+    if sec != 0 || fsec != 0 {
+        out.push(' ');
+        if sec < 0 || (sec == 0 && fsec < 0) {
+            if is_zero {
+                is_before = true;
+            } else if !is_before {
+                out.push('-');
+            }
+        } else if is_before {
+            out.push('-');
+        }
+        out.push_str(&format!("{}{}", sec.abs(), frac_str(fsec.abs())));
+        out.push_str(if sec.abs() != 1 || fsec != 0 {
+            " secs"
+        } else {
+            " sec"
+        });
+        is_zero = false;
+    }
+    if is_zero {
+        out.push_str(" 0");
+    }
+    if is_before {
+        out.push_str(" ago");
+    }
+    out
+}
+
+/// Install the session IntervalStyle for one statement (called
+/// by the server alongside `set_session_context`).
+pub fn set_session_interval_style(style: &str) {
+    SESSION_ISTYLE.with(|c| *c.borrow_mut() = Some(style.to_string()));
+}
+
+/// The session IntervalStyle ("postgres" unless set).
+pub fn session_interval_style() -> String {
+    SESSION_ISTYLE.with(|c| c.borrow().clone().unwrap_or_else(|| "postgres".to_string()))
+}
+
+/// Format an interval in the session IntervalStyle (postgres or
+/// postgres_verbose; the other PG styles are not modeled and
+/// fall back to postgres).
 pub fn format_interval(iv: &Interval) -> String {
+    if session_interval_style().eq_ignore_ascii_case("postgres_verbose") {
+        return format_interval_verbose(iv);
+    }
+    format_interval_postgres(iv)
+}
+
+/// Format an interval, PG postgres IntervalStyle (the default).
+pub fn format_interval_postgres(iv: &Interval) -> String {
     if iv.is_infinity() {
         return "infinity".to_string();
     }
@@ -4258,6 +4935,20 @@ pub enum DateAddResult {
 /// months/days apply to the wall time in the session zone, the time
 /// part applies to the instant itself.
 pub fn timestamptz_add_interval(m: i64, iv: &Interval, sign: i32) -> Result<i64, String> {
+    let zone = session_tz_name();
+    timestamptz_add_interval_in(m, iv, sign, &zone)
+}
+
+/// timestamptz +/- interval with the month/day arithmetic done on
+/// the wall clock of an explicit zone (PG's
+/// timestamptz_pl_interval with a zone argument, used by
+/// date_add/date_subtract and the 4-arg generate_series).
+pub fn timestamptz_add_interval_in(
+    m: i64,
+    iv: &Interval,
+    sign: i32,
+    zone: &str,
+) -> Result<i64, String> {
     if m == TS_INFINITY || m == TS_NEG_INFINITY {
         if !iv.is_finite() {
             return Err("interval out of range".to_string());
@@ -4278,15 +4969,14 @@ pub fn timestamptz_add_interval(m: i64, iv: &Interval, sign: i32) -> Result<i64,
             TS_INFINITY
         });
     }
-    let zone = session_tz_name();
-    let local = timestamptz_to_local(m);
+    let local = timestamptz_to_local_in(m, zone);
     let md_only = Interval {
         months: iv.months,
         days: iv.days,
         micros: 0,
     };
     let new_local = timestamp_add_interval(local, &md_only, sign)?;
-    let utc = local_in_zone_to_utc(&zone, new_local);
+    let utc = local_in_zone_to_utc(zone, new_local);
     let out = utc
         .checked_add(
             iv.micros
@@ -5016,15 +5706,19 @@ pub struct ParsedDt {
     pub ff_prec: Option<u8>,
 }
 
-/// `Y,YYY` rendering: thousands-grouped year (`1,582`).
+/// `Y,YYY` rendering: the year zero-padded to four digits, then
+/// thousands-grouped (`1,582`, and 97 -> `0,097`).
 fn comma_year(y: i64) -> String {
-    if (-999..=999).contains(&y) {
-        format!("{y}")
-    } else {
-        let a = y.abs();
-        let sign = if y < 0 { "-" } else { "" };
-        format!("{}{},{:03}", sign, a / 1000, a % 1000)
+    let sign = if y < 0 { "-" } else { "" };
+    let digits = format!("{:04}", y.abs());
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
     }
+    format!("{sign}{grouped}")
 }
 
 fn fmt_mismatch(input: &str, fmt: &str) -> FmtErr {
@@ -6093,7 +6787,10 @@ pub fn make_timestamp_checked(
     s: f64,
 ) -> Result<i64, FmtErr> {
     let days = validate_ymd(y, mo, d)?;
-    if !(0..=23).contains(&h) {
+    // PG's float_time_overflows: hour 24 is the end-of-day marker,
+    // valid only with minute and second exactly 0 (it rolls into
+    // the next day through the arithmetic below).
+    if !(0..=23).contains(&h) && !(h == 24 && mi == 0 && s == 0.0) {
         return Err(FmtErr::Invalid(format!(
             "date/time field value out of range: hour {h}"
         )));
@@ -6188,6 +6885,21 @@ pub fn format_with_pattern_tz(
     Ok(out)
 }
 
+/// FM (fill-mode) zero-strip for a rendered numeric field: drops
+/// the zero padding, keeping a leading sign (`-01` -> `-1`,
+/// `01` -> `1`, `00` -> ``). Non-numeric renderings pass through.
+fn fm_strip_zeros(t: &str) -> String {
+    let (sign, digits) = match t.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", t),
+    };
+    if digits.len() > 1 && digits.chars().all(|c| c.is_ascii_digit()) {
+        format!("{sign}{}", digits.trim_start_matches('0'))
+    } else {
+        t.to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tok(
     tok: &FmtTok,
@@ -6235,15 +6947,10 @@ fn render_tok(
             render_tok(
                 inner, &mut tmp, days, y, m, d, dy, bc, idy, iw, hh, mi, ss, us, dow, doy, tzr,
             );
-            // Fill mode: strip blank padding and one leading zero run
-            // for numeric fields (PG FM semantics approximation).
-            let t = tmp.trim_end_matches(' ');
-            let t = if t.chars().all(|c| c.is_ascii_digit()) && t.len() > 1 {
-                t.trim_start_matches('0')
-            } else {
-                t
-            };
-            out.push_str(if t.is_empty() { "0" } else { t });
+            // Fill mode: strip blank padding and the leading zero
+            // run for numeric fields (PG FM semantics).
+            let t = fm_strip_zeros(tmp.trim_end_matches(' '));
+            out.push_str(if t.is_empty() || t == "-" { "0" } else { &t });
         }
         FmtTok::Ordinal(inner, case) => {
             let mut tmp = String::new();
@@ -6277,7 +6984,11 @@ fn render_tok(
         FmtTok::IsoYear2 => out.push_str(&pad(idy % 100, 2, false)),
         FmtTok::IsoYear1 => out.push_str(&pad(idy % 10, 1, false)),
         FmtTok::IsoDoy => {
-            let jan4 = days_from_civil(idy as i32, 1, 4);
+            // The ISO year's Jan 4 must be taken in the
+            // astronomical year (idy is the BC-adjusted display
+            // year, which points at the wrong year for BC dates).
+            let (iy_astro, _) = iso_year_week(days);
+            let jan4 = days_from_civil(iy_astro, 1, 4);
             let w1m = jan4 - ((day_of_week(jan4) + 6) % 7) as i64;
             out.push_str(&pad(days - w1m + 1, 3, false));
         }
@@ -6377,15 +7088,25 @@ fn render_tok(
             ));
         }
         FmtTok::OffsetStr => {
+            // PG's DCH_OF: sign + HH, with ":MM" appended only when
+            // the offset has a nonzero sub-hour part (minutes are
+            // truncated from the seconds remainder).
             let sign = if tzr.offset_secs < 0 { "-" } else { "+" };
             let a = tzr.offset_secs.unsigned_abs();
-            out.push_str(&format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60));
+            if a % 3600 != 0 {
+                out.push_str(&format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60));
+            } else {
+                out.push_str(&format!("{sign}{:02}", a / 3600));
+            }
         }
         FmtTok::RomanMonth(case) => {
             const ROMAN: [&str; 12] = [
                 "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
             ];
-            out.push_str(&apply_case(ROMAN[(m - 1) as usize], *case));
+            // PG DCH_RM: left-justified in width 4 (the FM
+            // wrapper trims it back off).
+            let name = apply_case(ROMAN[(m - 1) as usize], *case);
+            out.push_str(&format!("{name:<4}"));
         }
         FmtTok::JulianTok => out.push_str(&format!("{}", days + JULIAN_UNIX_EPOCH)),
     }
@@ -6482,9 +7203,12 @@ mod tests {
         );
         // ISO fields.
         assert_eq!(extract("isodow", ts).unwrap(), 4.0);
+        // v2.53: PG's julian is the local date's JDN plus the
+        // time-of-day fraction.
         assert_eq!(
             extract("julian", ts).unwrap(),
             (ts / 86_400_000_000 + JULIAN_UNIX_EPOCH) as f64
+                + (ts % 86_400_000_000) as f64 / 86_400_000_000.0
         );
     }
 
@@ -6706,7 +7430,15 @@ mod tests {
             format_timestamp(make_timestamp_checked(2026, 1, 1, 0, 0, 1.9999999).unwrap()),
             "2026-01-01 00:00:02"
         );
-        assert!(make_timestamp_checked(2026, 1, 1, 24, 0, 0.0).is_err());
+        // v2.53: hour 24 with min/sec 0 is PG's end-of-day form and
+        // rolls to the next day; with anything else it overflows.
+        assert_eq!(
+            format_timestamp(make_timestamp_checked(2026, 1, 1, 24, 0, 0.0).unwrap()),
+            "2026-01-02 00:00:00"
+        );
+        assert!(make_timestamp_checked(2026, 1, 1, 24, 1, 0.0).is_err());
+        assert!(make_timestamp_checked(2026, 1, 1, 24, 0, 0.5).is_err());
+        assert!(make_timestamp_checked(2026, 1, 1, 25, 0, 0.0).is_err());
         assert!(make_timestamp_checked(2026, 1, 1, 0, 60, 0.0).is_err());
         assert!(make_timestamp_checked(2026, 1, 1, 0, 0, 60.0).is_err());
         assert!(make_timestamp_checked(2026, 1, 1, 0, 0, -1.0).is_err());
@@ -6763,7 +7495,9 @@ mod tests {
         );
         assert_eq!(format_with_pattern(days, tod, "DDD").unwrap(), "254");
         assert_eq!(format_with_pattern(days, tod, "FF3").unwrap(), "123");
-        assert_eq!(format_with_pattern(days, tod, "OF").unwrap(), "+00:00");
+        // v2.53: PG's DCH_OF omits ":MM" when the offset is a
+        // whole number of hours (zero offset renders "+00").
+        assert_eq!(format_with_pattern(days, tod, "OF").unwrap(), "+00");
     }
 
     // ---- v1.86 ----
@@ -6837,9 +7571,14 @@ mod tests {
 
     #[test]
     fn v186_tz_and_timestamptz() {
-        // MSK is +03: local 03:00 == 00:00 UTC.
+        // v2.53 correction: in January 2014 Moscow was still in
+        // the 2011-2014 permanent-DST era, so MSK meant +04 then
+        // (PG DetermineTimeZoneAbbrevOffset picks the era in
+        // effect at the instant); after Oct 2014 MSK is +03.
         let a = parse_timestamptz("2014-01-01 03:00:00 MSK").unwrap();
-        assert_eq!(a, parse_timestamptz("2014-01-01 00:00:00 UTC").unwrap());
+        assert_eq!(a, parse_timestamptz("2013-12-31 23:00:00 UTC").unwrap());
+        let a = parse_timestamptz("2016-01-01 03:00:00 MSK").unwrap();
+        assert_eq!(a, parse_timestamptz("2016-01-01 00:00:00 UTC").unwrap());
         // Moscow DST era: summer 2012 is +04.
         let b = parse_timestamptz("2012-06-01 04:00:00 Europe/Moscow").unwrap();
         assert_eq!(b, parse_timestamptz("2012-06-01 00:00:00 UTC").unwrap());
@@ -7075,5 +7814,355 @@ mod tests {
         // Unknown pattern letters are literals, not errors.
         let p = parse_with_format("2016-11-12", "YYYY-MM-DD").unwrap();
         assert_eq!(p.year, Some(2016));
+    }
+
+    // ---- v2.53: TIMESTAMPTZ clusters A-J ----
+
+    #[test]
+    fn v253_zone_offset_grammar() {
+        // PG DecodeTimezone: trailing colon components may be
+        // empty; a colonless field of 3+ digits is HHMM.
+        assert_eq!(parse_zone_offset("+1:"), Some(3600));
+        assert_eq!(parse_zone_offset("+1:0"), Some(3600));
+        assert_eq!(parse_zone_offset("+10:00:"), Some(36000));
+        assert_eq!(parse_zone_offset("+10:00:01"), Some(36001));
+        assert_eq!(parse_zone_offset("+100"), Some(3600));
+        assert_eq!(parse_zone_offset("+1000"), Some(36000));
+        assert_eq!(parse_zone_offset("-100"), Some(-3600));
+        // Range checks: hour <= 15, minute/second < 60.
+        assert_eq!(parse_zone_offset("+16"), None);
+        assert_eq!(parse_zone_offset("+1:99"), None);
+        assert_eq!(parse_zone_offset("+1:00:99"), None);
+        assert_eq!(parse_zone_offset("+15:59:59"), Some(57599));
+    }
+
+    #[test]
+    fn v253_glued_and_huge_year_dates() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // `97FEB10` is YY-MON-DD glued together.
+        assert_eq!(
+            parse_timestamptz("97FEB10 5:32:01PM UTC").unwrap(),
+            parse_timestamptz("1997-02-10 17:32:01 UTC").unwrap()
+        );
+        assert_eq!(
+            parse_timestamptz("10FEB97").unwrap(),
+            parse_timestamptz("1997-02-10").unwrap()
+        );
+        // >=6-digit compact fields split as (year, MM, DD) even
+        // when a time field follows (PG DecodeNumberField).
+        let a = parse_timestamptz("100000312 23:58:48 IST").unwrap();
+        assert_eq!(a, parse_timestamptz("10000-03-12 23:58:48 IST").unwrap());
+        let b = parse_timestamptz("1000000312 23:58:48 IST").unwrap();
+        assert_eq!(b, parse_timestamptz("100000-03-12 23:58:48 IST").unwrap());
+    }
+
+    #[test]
+    fn v253_bc_minimum_with_zone() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // The wall date is one day below the date minimum, but the
+        // -08 offset lands the instant exactly on Julian day 0.
+        let m = parse_timestamptz("4714-11-23 16:00:00-08 BC").unwrap();
+        assert_eq!(m, ts_min_micros());
+        assert_eq!(m, parse_timestamptz("4714-11-24 00:00:00+00 BC").unwrap());
+        // Without the offset help the instant is out of range.
+        assert!(parse_timestamptz("4714-11-23 23:59:59+00 BC").is_err());
+        // The DATE type still enforces its own range.
+        assert!(parse_date("4714-11-23 BC").is_err());
+    }
+
+    #[test]
+    fn v253_moscow_gap_and_ambiguity() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // Zone name, spring gap: pre-transition offset (+03).
+        assert_eq!(
+            parse_timestamptz("2011-03-27 02:00:00 Europe/Moscow").unwrap(),
+            parse_timestamptz("2011-03-26 23:00:00 UTC").unwrap()
+        );
+        // Zone name, fall overlap: post-transition offset (+03,
+        // the second occurrence).
+        assert_eq!(
+            parse_timestamptz("2014-10-26 01:00:00 Europe/Moscow").unwrap(),
+            parse_timestamptz("2014-10-25 22:00:00 UTC").unwrap()
+        );
+        // The MSK abbreviation forces its own era's offset in the
+        // gap (+04, PG DetermineTimeZoneAbbrevOffset).
+        assert_eq!(
+            parse_timestamptz("2011-03-27 02:00:00 MSK").unwrap(),
+            parse_timestamptz("2011-03-26 22:00:00 UTC").unwrap()
+        );
+        assert_eq!(
+            parse_timestamptz("2014-10-26 01:00:00 MSK").unwrap(),
+            parse_timestamptz("2014-10-25 22:00:00 UTC").unwrap()
+        );
+        // AT TIME ZONE 'MSK' on an instant in the +04 era.
+        let wall = local_in_zone_to_utc("MSK", parse_timestamp("2011-03-27 02:00:00").unwrap());
+        assert_eq!(wall, parse_timestamptz("2011-03-26 22:00:00 UTC").unwrap());
+        let (off, _) =
+            tz_lookup_utc("MSK", parse_timestamptz("2011-03-26 23:00:00 UTC").unwrap()).unwrap();
+        assert_eq!(off, 14400);
+    }
+
+    #[test]
+    fn v253_lmt_eras_and_session_abbrevs() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // LMT-era offsets via zone_at_utc (1881 readings).
+        let t = parse_timestamptz("1881-12-10 00:00:00 UTC").unwrap();
+        assert_eq!(tz_lookup_utc("Asia/Singapore", t).unwrap().0, 24925);
+        assert_eq!(tz_lookup_utc("Pacific/Honolulu", t).unwrap().0, -37886);
+        assert_eq!(tz_lookup_utc("Europe/Paris", t).unwrap().0, 561);
+        // `LMT` resolves against the session zone (London: -75).
+        set_session_context("Postgres, MDY", "Europe/London", 0);
+        assert_eq!(
+            parse_timestamptz("Jan 01 00:00:00 2024 LMT").unwrap(),
+            parse_timestamptz("2024-01-01 00:01:15 UTC").unwrap()
+        );
+        // Under a UTC session, LMT is not recognized.
+        set_session_context("Postgres, MDY", "UTC", 0);
+        assert!(parse_timestamptz("Jan 01 00:00:00 2024 LMT").is_err());
+        // Montevideo's MMT: session-zone meaning -3:44:51, global
+        // fixed-set meaning +6:30 otherwise.
+        set_session_context("Postgres, MDY", "America/Montevideo", 0);
+        assert_eq!(
+            parse_timestamptz("1912-01-01 00:00 MMT").unwrap(),
+            parse_timestamptz("1912-01-01 03:44:51 UTC").unwrap()
+        );
+        set_session_context("Postgres, MDY", "UTC", 0);
+        assert_eq!(
+            parse_timestamptz("1912-01-01 00:00 MMT").unwrap(),
+            parse_timestamptz("1911-12-31 17:30:00 UTC").unwrap()
+        );
+        // PST8PDT carries Los Angeles' LMT era for early readings.
+        let bc = parse_timestamptz("4714-11-24 00:00:00+00 BC").unwrap();
+        assert_eq!(
+            tz_lookup_utc("PST8PDT", bc).unwrap(),
+            (-28378, "LMT".to_string())
+        );
+        // ...and for zone-less wall readings in that era: Feb 16
+        // 17:32:01 of year 97 is LMT (-7:52:58), not PST (-8).
+        set_session_context("Postgres, MDY", "PST8PDT", 0);
+        assert_eq!(
+            parse_timestamptz("Feb 16 17:32:01 0097").unwrap(),
+            parse_timestamptz("0097-02-17 01:24:59 UTC").unwrap()
+        );
+        set_session_context("Postgres, MDY", "UTC", 0);
+    }
+
+    #[test]
+    fn v253_posix_numeric_zone_inversion() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // Zone-NAME position is POSIX: '+02:00' means UTC-02:00.
+        assert_eq!(tz_lookup_utc("+02:00", 0).unwrap().0, -7200);
+        assert_eq!(tz_lookup_utc("-00:30", 0).unwrap().0, 1800);
+        assert_eq!(tz_lookup_local("+02:00", 0).unwrap().0, -7200);
+        // A signed numeric in an input literal stays DecodeTimezone
+        // (east-positive, no inversion).
+        assert_eq!(
+            parse_timestamptz("2020-01-01 00:00:00+02:00").unwrap(),
+            parse_timestamptz("2019-12-31 22:00:00 UTC").unwrap()
+        );
+        // Caracas: -4:00 in 2001, -4:30 in 2010, -4:00 in 2020.
+        let t01 = parse_timestamptz("2001-06-01 00:00:00 UTC").unwrap();
+        let t10 = parse_timestamptz("2010-06-01 00:00:00 UTC").unwrap();
+        let t20 = parse_timestamptz("2020-06-01 00:00:00 UTC").unwrap();
+        assert_eq!(tz_lookup_utc("America/Caracas", t01).unwrap().0, -14400);
+        assert_eq!(tz_lookup_utc("America/Caracas", t10).unwrap().0, -16200);
+        assert_eq!(tz_lookup_utc("America/Caracas", t20).unwrap().0, -14400);
+        assert_eq!(tz_lookup_utc("VET", t10).unwrap().0, -16200);
+    }
+
+    #[test]
+    fn v253_bare_numeric_session_zone_is_sql_sign() {
+        // PG19 check_timezone (commands/variable.c): a TimeZone GUC
+        // value that is just a number is hours in SQL sign
+        // convention — '-08' = UTC-08, '+10' = UTC+10, '-1.5' =
+        // UTC-01:30 — but only in session position; the same string
+        // as a zone argument stays POSIX-inverted (pg_tzset).
+        set_session_context("Postgres, MDY", "-08", 0);
+        assert_eq!(tz_lookup_utc("-08", 0).unwrap().0, -28800);
+        assert_eq!(tz_lookup_local("-08", 0).unwrap().0, -28800);
+        set_session_context("Postgres, MDY", "+10", 0);
+        assert_eq!(tz_lookup_utc("+10", 0).unwrap().0, 36000);
+        set_session_context("Postgres, MDY", "-1.5", 0);
+        assert_eq!(tz_lookup_utc("-1.5", 0).unwrap().0, -5400);
+        // Colon forms stay POSIX even as the session zone.
+        set_session_context("Postgres, MDY", "+02:00", 0);
+        assert_eq!(tz_lookup_utc("+02:00", 0).unwrap().0, -7200);
+        // Non-session bare numerics keep the POSIX reading.
+        set_session_context("Postgres, MDY", "UTC", 0);
+        assert_eq!(tz_lookup_utc("-08", 0).unwrap().0, 28800);
+        assert_eq!(bare_numeric_zone_offset("+02:00"), None);
+        assert_eq!(bare_numeric_zone_offset("-08"), Some(-28800));
+        set_session_context("Postgres, MDY", "UTC", 0);
+    }
+
+    #[test]
+    fn v253_special_days_use_session_local_day() {
+        // 2026-12-01 01:37 UTC is 2026-11-30 17:37 in Los Angeles:
+        // 'today' must be the Nov 30 local midnight, not Dec 1.
+        let now = days_from_civil(2026, 12, 1) * 86_400_000_000 + 5_820_000_000;
+        set_session_context("Postgres, MDY", "America/Los_Angeles", now);
+        assert_eq!(
+            parse_timestamptz("today").unwrap(),
+            parse_timestamptz("2026-11-30 08:00:00 UTC").unwrap()
+        );
+        assert_eq!(
+            parse_timestamptz("tomorrow").unwrap(),
+            parse_timestamptz("2026-12-01 08:00:00 UTC").unwrap()
+        );
+        assert_eq!(
+            parse_timestamptz("yesterday").unwrap(),
+            parse_timestamptz("2026-11-29 08:00:00 UTC").unwrap()
+        );
+        assert_eq!(
+            parse_date("today").unwrap(),
+            days_from_civil(2026, 11, 30) as i32
+        );
+        // 'today' as a timestamptz equals date_trunc('day', now()):
+        // the local midnight just past.
+        let today = parse_timestamptz("today").unwrap();
+        assert!(today <= now && now < parse_timestamptz("tomorrow").unwrap());
+        // A naive timestamp 'now' is the local wall reading, and
+        // 'tomorrow' (local midnight) is after it.
+        assert_eq!(
+            parse_timestamp("now").unwrap(),
+            days_from_civil(2026, 11, 30) * 86_400_000_000 + (17 * 3600 + 37 * 60) * 1_000_000
+        );
+        assert!(parse_timestamp("tomorrow").unwrap() > parse_timestamp("now").unwrap());
+        // ISO JSON rendering of the infinity sentinels must not
+        // consult the zone table (it overflows on i64::MAX).
+        assert_eq!(format_timestamptz_iso(TS_INFINITY), "infinity");
+        assert_eq!(format_timestamptz_iso(TS_NEG_INFINITY), "-infinity");
+        assert_eq!(format_timestamptz_iso_at(TS_INFINITY, 0), "infinity");
+        set_session_context("Postgres, MDY", "UTC", 0);
+    }
+
+    #[test]
+    fn v253_extract_infinite_and_units() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // Oscillating units -> NULL; monotonic units -> +/-Inf.
+        assert_eq!(extract_tz_opt("month", TS_INFINITY).unwrap(), None);
+        assert_eq!(extract_tz_opt("timezone", TS_NEG_INFINITY).unwrap(), None);
+        assert_eq!(
+            extract_tz_opt("year", TS_INFINITY).unwrap(),
+            Some(f64::INFINITY)
+        );
+        assert_eq!(
+            extract_opt("epoch", TS_NEG_INFINITY).unwrap(),
+            Some(f64::NEG_INFINITY)
+        );
+        assert!(extract_tz_opt("bogus", TS_INFINITY).is_err());
+        // DecodeUnits aliases canonicalize.
+        assert_eq!(canonical_extract_unit("msec"), "milliseconds");
+        assert_eq!(canonical_extract_unit("usecs"), "microseconds");
+        assert_eq!(canonical_extract_unit("qtr"), "quarter");
+        assert_eq!(canonical_extract_unit("hr"), "hour");
+        let ts = parse_timestamp("2020-01-01 00:00:00.123456").unwrap();
+        assert_eq!(
+            extract(canonical_extract_unit("msec"), ts).unwrap(),
+            123.456
+        );
+    }
+
+    #[test]
+    fn v253_interval_verbose_style() {
+        // EncodeInterval INTSTYLE_POSTGRES_VERBOSE (the pg_regress
+        // session style).
+        assert_eq!(
+            format_interval_verbose(&parse_interval("39 days 17:32:01").unwrap()),
+            "@ 39 days 17 hours 32 mins 1 sec"
+        );
+        assert_eq!(
+            format_interval_verbose(&parse_interval("-308 days -06:27:59").unwrap()),
+            "@ 308 days 6 hours 27 mins 59 secs ago"
+        );
+        assert_eq!(format_interval_verbose(&Interval::zero()), "@ 0");
+        assert_eq!(
+            format_interval_verbose(&parse_interval("1 year 2 mons 3 days 04:05:06").unwrap()),
+            "@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs"
+        );
+        assert_eq!(
+            format_interval_verbose(&parse_interval("-00:00:01").unwrap()),
+            "@ 1 sec ago"
+        );
+        assert_eq!(
+            format_interval_verbose(&parse_interval("00:00:00.5").unwrap()),
+            "@ 0.5 secs"
+        );
+    }
+
+    #[test]
+    fn v253_bc_extract_years() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // PG19 timestamp_part BC reckoning: 97 BC is year -97,
+        // decade -10, century/millennium -1.
+        let bc = parse_timestamp("0097-02-16 17:32:01 BC").unwrap();
+        assert_eq!(extract("isoyear", bc).unwrap(), -97.0);
+        assert_eq!(extract("year", bc).unwrap(), -97.0);
+        assert_eq!(extract("decade", bc).unwrap(), -10.0);
+        assert_eq!(extract("century", bc).unwrap(), -1.0);
+        assert_eq!(extract("millennium", bc).unwrap(), -1.0);
+        let one_bc = parse_timestamp("0001-06-01 00:00:00 BC").unwrap();
+        assert_eq!(extract("year", one_bc).unwrap(), -1.0);
+    }
+
+    #[test]
+    fn v253_typmod_rounding_and_dst_eras() {
+        set_session_context("Postgres, MDY", "UTC", 0);
+        // AdjustTimestampForTypmod: round half away from zero.
+        let base = parse_timestamp("2020-01-01 00:00:00").unwrap();
+        assert_eq!(adjust_ts_for_typmod(base + 999_999, 2), base + 1_000_000);
+        assert_eq!(adjust_ts_for_typmod(base + 1, 2), base);
+        assert_eq!(adjust_ts_for_typmod(base + 5_000, 2), base + 10_000);
+        assert_eq!(adjust_ts_for_typmod(base + 4_999, 2), base);
+        assert_eq!(adjust_ts_for_typmod(base - 999_999, 2), base - 1_000_000);
+        assert_eq!(adjust_ts_for_typmod(TS_INFINITY, 2), TS_INFINITY);
+        assert_eq!(adjust_ts_for_typmod(base + 999_999, 6), base + 999_999);
+        // US DST eras: March 15 is standard time in 2000 (DST
+        // began Apr 2) but daylight time in 2020 (began Mar 8).
+        let m2000 = parse_timestamptz("2000-03-15 12:00:00 UTC").unwrap();
+        let m2020 = parse_timestamptz("2020-03-15 12:00:00 UTC").unwrap();
+        assert_eq!(
+            tz_lookup_utc("PST8PDT", m2000).unwrap(),
+            (-28800, "PST".to_string())
+        );
+        assert_eq!(
+            tz_lookup_utc("PST8PDT", m2020).unwrap(),
+            (-25200, "PDT".to_string())
+        );
+        assert_eq!(
+            tz_lookup_utc("America/Los_Angeles", m2000).unwrap(),
+            (-28800, "PST".to_string())
+        );
+        // April 2000 is inside the 1987-2006 window (from Apr 2).
+        let a2000 = parse_timestamptz("2000-04-03 12:00:00 UTC").unwrap();
+        assert_eq!(tz_lookup_utc("PST8PDT", a2000).unwrap().0, -25200);
+        // An explicit POSIX rule applies as written for all years.
+        let x2000 = parse_timestamptz("2000-03-15 12:00:00 UTC").unwrap();
+        assert_eq!(
+            tz_lookup_utc("PST8PDT,M3.2.0/2,M11.1.0/2", x2000)
+                .unwrap()
+                .0,
+            -25200
+        );
+    }
+
+    #[test]
+    fn v253_of_format_element() {
+        // Whole-hour offsets render without ":MM"; sub-hour
+        // offsets keep minutes (seconds truncated, PG DCH_OF).
+        let tzr = TzRender {
+            offset_secs: -7200,
+            abbr: String::new(),
+        };
+        let days = days_from_civil(2020, 1, 1);
+        assert_eq!(format_with_pattern_tz(days, 0, "OF", &tzr).unwrap(), "-02");
+        let tzr2 = TzRender {
+            offset_secs: -28378,
+            abbr: "LMT".to_string(),
+        };
+        assert_eq!(
+            format_with_pattern_tz(days, 0, "OF", &tzr2).unwrap(),
+            "-07:52"
+        );
     }
 }

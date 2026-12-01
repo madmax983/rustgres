@@ -1058,10 +1058,16 @@ pub(crate) fn sje_rewrite_qual(e: &Expr, from_q: &str, to_q: &str) -> Option<Exp
             left: rb(left)?,
             right: rb(right)?,
         },
-        Expr::Cast { expr, to, written } => Expr::Cast {
+        Expr::Cast {
+            expr,
+            to,
+            written,
+            ts_typmod,
+        } => Expr::Cast {
             expr: rb(expr)?,
             to: to.clone(),
             written: written.clone(),
+            ts_typmod: *ts_typmod,
         },
         // v1.86: AT TIME ZONE.
         Expr::AtTimeZone { expr, zone } => Expr::AtTimeZone {

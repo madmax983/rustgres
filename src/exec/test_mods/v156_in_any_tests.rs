@@ -46,6 +46,7 @@ fn cast_text(e: Expr) -> Expr {
         expr: Box::new(e),
         to: ColType::Text,
         written: None,
+        ts_typmod: None,
     }
 }
 
@@ -404,6 +405,7 @@ fn v157_fold_cast_cases() {
         expr: Box::new(e),
         to,
         written: None,
+        ts_typmod: None,
     };
     assert_eq!(
         pg_fold_const_item(&cast(int(2), ColType::Int), &mut PgConstFold::pure()),

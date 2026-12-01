@@ -1041,7 +1041,12 @@ pub(crate) fn table_function_col_types(
             // PG resolves mixed int/numeric to the numeric signature and
             // int4/int8 mixes to int8 (implicit casts); all-NULL (strict,
             // zero rows) defaults to int4, like PG's unknown literals.
-            let ty = if vals.iter().any(|v| matches!(v, Value::Numeric(_))) {
+            // v2.53: the datetime forms return the bounds' type.
+            let ty = if vals.iter().any(|v| matches!(v, Value::Timestamptz(_))) {
+                ColType::Timestamptz
+            } else if vals.iter().any(|v| matches!(v, Value::Timestamp(_))) {
+                ColType::Timestamp
+            } else if vals.iter().any(|v| matches!(v, Value::Numeric(_))) {
                 ColType::Numeric(None)
             } else if vals.iter().any(|v| matches!(v, Value::BigInt(_))) {
                 ColType::BigInt
@@ -3153,7 +3158,11 @@ pub(crate) fn srf_static_schema(
         for a in args {
             tys.push(expr_type(eng, snap, own, session, &schemas, &[], &[], a)?);
         }
-        let ty = if tys.iter().any(|t| matches!(t, ColType::Numeric(..))) {
+        let ty = if tys.iter().any(|t| matches!(t, ColType::Timestamptz)) {
+            ColType::Timestamptz
+        } else if tys.iter().any(|t| matches!(t, ColType::Timestamp)) {
+            ColType::Timestamp
+        } else if tys.iter().any(|t| matches!(t, ColType::Numeric(..))) {
             ColType::Numeric(None)
         } else if tys.iter().any(|t| matches!(t, ColType::BigInt)) {
             ColType::BigInt
