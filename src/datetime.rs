@@ -141,6 +141,15 @@ pub fn session_tz_name() -> String {
     SESSION_TZ.with(|c| c.borrow().clone().unwrap_or_else(|| "UTC".to_string()))
 }
 
+/// Borrow-only access to the session TimeZone GUC value: every zone
+/// lookup along the format/parse hot paths only ever needs a `&str`
+/// for the duration of one call, so this reads the thread-local
+/// directly instead of going through `session_tz_name`'s per-call
+/// `String` clone.
+fn with_session_tz<R>(f: impl FnOnce(&str) -> R) -> R {
+    SESSION_TZ.with(|c| f(c.borrow().as_deref().unwrap_or("UTC")))
+}
+
 /// Transaction-start time (PG's `now()` / `'now'` input semantics).
 /// Falls back to the wall clock when no context was installed.
 pub fn txn_now_micros() -> i64 {
@@ -774,19 +783,19 @@ fn resolve_dynamic_abbrev_local(name: &str, local_micros: i64) -> Option<(i32, S
 fn session_abbrev_offset(name: &str) -> Option<i32> {
     let up = name.to_ascii_uppercase();
     if up == "LMT" {
-        if let Some(def) = zone_def(&session_tz_name()) {
+        if let Some(def) = with_session_tz(zone_def) {
             if let Some((off, _)) = def.lmt {
                 return Some(off);
             }
         }
         // PST8PDT is a POSIX spec in this engine, but as a tzfile
         // it is America/Los_Angeles, whose LMT offset is -7:52:58.
-        if session_tz_name().eq_ignore_ascii_case("PST8PDT") {
+        if with_session_tz(|z| z.eq_ignore_ascii_case("PST8PDT")) {
             return Some(-28378);
         }
         return None;
     }
-    let def = zone_def(&session_tz_name())?;
+    let def = with_session_tz(zone_def)?;
     if let Some((abbr, off)) = def.hist_abbr {
         if abbr.eq_ignore_ascii_case(&up) {
             return Some(off);
@@ -805,7 +814,7 @@ fn is_session_zone_abbrev(name: &str) -> bool {
     if up == "LMT" {
         return true;
     }
-    match zone_def(&session_tz_name()) {
+    match with_session_tz(zone_def) {
         Some(def) => {
             def.std_abbr.eq_ignore_ascii_case(&up) || def.dst_abbr.eq_ignore_ascii_case(&up)
         }
@@ -1418,7 +1427,7 @@ pub fn bare_numeric_zone_offset(spec: &str) -> Option<i32> {
 /// TimeZone GUC value and it is a bare numeric offset (see
 /// bare_numeric_zone_offset).
 fn session_bare_numeric_offset(spec: &str) -> Option<i32> {
-    if spec.trim() == session_tz_name().trim() {
+    if with_session_tz(|z| z.trim() == spec.trim()) {
         bare_numeric_zone_offset(spec)
     } else {
         None
@@ -2516,7 +2525,7 @@ fn special_zone_ok(z: &str) -> bool {
 /// reading of the current timestamptz, not the UTC instant).
 fn now_local_micros() -> i64 {
     let n = txn_now_micros();
-    let (off, _) = tz_lookup_utc(&session_tz_name(), n).unwrap_or((0, String::new()));
+    let (off, _) = with_session_tz(|z| tz_lookup_utc(z, n)).unwrap_or((0, String::new()));
     n + off as i64 * 1_000_000
 }
 
@@ -2527,7 +2536,7 @@ fn special_days(sp: &Special) -> i64 {
     // a zone behind UTC, the UTC day is already tomorrow during
     // the local evening (and vice versa ahead of UTC).
     let now = txn_now_micros();
-    let (off, _) = tz_lookup_utc(&session_tz_name(), now).unwrap_or((0, String::new()));
+    let (off, _) = with_session_tz(|z| tz_lookup_utc(z, now)).unwrap_or((0, String::new()));
     let local_day = (now + off as i64 * 1_000_000).div_euclid(86_400_000_000);
     match sp {
         Special::Epoch => 0,
@@ -2670,7 +2679,8 @@ pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
             let local = days
                 .checked_mul(86_400_000_000)
                 .ok_or_else(|| range_err(s))?;
-            let (off, _) = tz_lookup_local(&session_tz_name(), local).unwrap_or((0, String::new()));
+            let (off, _) =
+                with_session_tz(|z| tz_lookup_local(z, local)).unwrap_or((0, String::new()));
             let utc = local - off as i64 * 1_000_000;
             return if is_valid_ts_micros(utc) {
                 Ok(utc)
@@ -2706,7 +2716,7 @@ pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
             let off = match &zone {
                 Some(z) => literal_zone_offset(z, local)
                     .ok_or_else(|| format!("time zone {:?} not recognized", z))?,
-                None => tz_lookup_local(&session_tz_name(), local)
+                None => with_session_tz(|z| tz_lookup_local(z, local))
                     .map(|(o, _)| o)
                     .unwrap_or(0),
             };
@@ -2739,7 +2749,7 @@ pub fn parse_timestamptz(s: &str) -> Result<i64, String> {
         // abbreviation to its daylight offset (+1h, PG datetime.c).
         if dec.zone_dst { base + 3600 } else { base }
     } else {
-        tz_lookup_local(&session_tz_name(), local)
+        with_session_tz(|z| tz_lookup_local(z, local))
             .map(|(o, _)| o)
             .unwrap_or(0)
     };
@@ -2778,7 +2788,7 @@ pub fn parse_timetz(s: &str) -> Result<(i64, i32), String> {
             .map(|(o, _)| o)
             .ok_or_else(|| format!("time zone {:?} not recognized", z))?
     } else {
-        tz_lookup_local(&session_tz_name(), tod)
+        with_session_tz(|z| tz_lookup_local(z, tod))
             .map(|(o, _)| o)
             .unwrap_or(0)
     };
@@ -3049,8 +3059,8 @@ pub fn format_timestamptz(micros: i64) -> String {
     if micros == TS_NEG_INFINITY {
         return "-infinity".to_string();
     }
-    let zone = session_tz_name();
-    let (off, abbr) = tz_lookup_utc(&zone, micros).unwrap_or((0, "UTC".to_string()));
+    let (off, abbr) =
+        with_session_tz(|z| tz_lookup_utc(z, micros)).unwrap_or((0, "UTC".to_string()));
     format_timestamptz_at(micros, off, &abbr)
 }
 
@@ -3133,8 +3143,7 @@ pub fn format_timestamptz_iso(micros: i64) -> String {
     if micros == TS_NEG_INFINITY {
         return "-infinity".to_string();
     }
-    let zone = session_tz_name();
-    let (off, _) = tz_lookup_utc(&zone, micros).unwrap_or((0, "UTC".to_string()));
+    let (off, _) = with_session_tz(|z| tz_lookup_utc(z, micros)).unwrap_or((0, "UTC".to_string()));
     format_timestamptz_iso_at(micros, off)
 }
 
@@ -3185,7 +3194,7 @@ pub fn timestamptz_to_local(m: i64) -> i64 {
     if m == TS_INFINITY || m == TS_NEG_INFINITY {
         return m;
     }
-    let (off, _) = tz_lookup_utc(&session_tz_name(), m).unwrap_or((0, String::new()));
+    let (off, _) = with_session_tz(|z| tz_lookup_utc(z, m)).unwrap_or((0, String::new()));
     m.saturating_add(off as i64 * 1_000_000)
 }
 
@@ -3216,7 +3225,7 @@ pub fn date_to_timestamptz(d: i32) -> Result<i64, String> {
     let local = (d as i64)
         .checked_mul(86_400_000_000)
         .ok_or_else(|| "date out of range for timestamp".to_string())?;
-    let utc = local_in_zone_to_utc(&session_tz_name(), local);
+    let utc = with_session_tz(|z| local_in_zone_to_utc(z, local));
     if !is_valid_ts_micros(utc) {
         return Err("date out of range for timestamp".to_string());
     }
@@ -3229,7 +3238,7 @@ pub fn timestamp_to_timestamptz(m: i64) -> Result<i64, String> {
     if m == TS_INFINITY || m == TS_NEG_INFINITY {
         return Ok(m);
     }
-    let utc = local_in_zone_to_utc(&session_tz_name(), m);
+    let utc = with_session_tz(|z| local_in_zone_to_utc(z, m));
     if !is_valid_ts_micros(utc) {
         return Err("timestamp out of range".to_string());
     }
@@ -3262,7 +3271,7 @@ pub fn timestamptz_timetz(m: i64) -> Result<(i64, i32), String> {
     if m == TS_INFINITY || m == TS_NEG_INFINITY {
         return Err("timestamp out of range".to_string());
     }
-    let (off, _) = tz_lookup_utc(&session_tz_name(), m).unwrap_or((0, String::new()));
+    let (off, _) = with_session_tz(|z| tz_lookup_utc(z, m)).unwrap_or((0, String::new()));
     Ok((timestamptz_time(m), off))
 }
 
@@ -3462,7 +3471,7 @@ fn extract_kind(field: &str, micros: i64, is_tz: bool) -> Result<f64, String> {
     }
     // For timestamptz, calendar fields are taken in the session zone.
     let local = if is_tz {
-        let (off, _) = tz_lookup_utc(&session_tz_name(), micros).unwrap_or((0, String::new()));
+        let (off, _) = with_session_tz(|z| tz_lookup_utc(z, micros)).unwrap_or((0, String::new()));
         micros + off as i64 * 1_000_000
     } else {
         micros
@@ -3533,11 +3542,14 @@ fn extract_kind(field: &str, micros: i64, is_tz: bool) -> Result<f64, String> {
 }
 
 fn zone_offset_for_extract(micros: i64, is_tz: bool) -> i32 {
-    let zone = session_tz_name();
     if is_tz {
-        tz_lookup_utc(&zone, micros).map(|(o, _)| o).unwrap_or(0)
+        with_session_tz(|z| tz_lookup_utc(z, micros))
+            .map(|(o, _)| o)
+            .unwrap_or(0)
     } else {
-        tz_lookup_local(&zone, micros).map(|(o, _)| o).unwrap_or(0)
+        with_session_tz(|z| tz_lookup_local(z, micros))
+            .map(|(o, _)| o)
+            .unwrap_or(0)
     }
 }
 
@@ -4935,8 +4947,7 @@ pub enum DateAddResult {
 /// months/days apply to the wall time in the session zone, the time
 /// part applies to the instant itself.
 pub fn timestamptz_add_interval(m: i64, iv: &Interval, sign: i32) -> Result<i64, String> {
-    let zone = session_tz_name();
-    timestamptz_add_interval_in(m, iv, sign, &zone)
+    with_session_tz(|z| timestamptz_add_interval_in(m, iv, sign, z))
 }
 
 /// timestamptz +/- interval with the month/day arithmetic done on
@@ -6847,7 +6858,7 @@ pub fn format_with_pattern(days: i64, tod_micros: i64, fmt: &str) -> Result<Stri
         .checked_mul(86_400_000_000)
         .and_then(|d| d.checked_add(tod_micros))
         .unwrap_or(0);
-    let (off, abbr) = tz_lookup_local(&session_tz_name(), approx).unwrap_or((0, "UTC".into()));
+    let (off, abbr) = with_session_tz(|z| tz_lookup_local(z, approx)).unwrap_or((0, "UTC".into()));
     format_with_pattern_tz(
         days,
         tod_micros,
