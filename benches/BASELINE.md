@@ -2,6 +2,159 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `pg_attribute_scan` rescans each parent's full column list per child column — fix — 2026-12-03
+
+Fixes the target identified in the baseline entry immediately below
+this one.
+
+### Hypothesis
+
+`locality::att_inhcount(db, snap, xids, session, t, col)` resolves
+`t`'s direct parents and, for each, calls `Table::column_index`,
+which linearly scans the *parent's* full `columns` vec for `col` by
+name. `pg_attribute_scan` (`src/exec/catalog.rs`) calls
+`att_inhcount` once per attribute row -- i.e. once per column of
+every table -- so for a child table with `C` columns inheriting from
+a parent with roughly `C` columns, one child's share of the scan
+costs O(C^2), not O(C), even though every one of those calls
+resolves the *same* parent table and rescans the *same*,
+unchanged-mid-scan column list.
+
+### Change
+
+`src/exec/locality.rs`: added `att_inhcount_parents(db, snap, xids,
+session, t)`, which resolves `t`'s direct parents once and returns
+each parent's column names as a `HashSet<&str>` (built from the same
+`direct_parents(t)` resolution and the same `find_table` calls
+`att_inhcount` already made), and `att_inhcount_with(parents, col)`,
+which replaces the per-call `column_index` rescan with an O(1)
+set-membership test -- same semantics
+(`pt.column_index(col).is_some()`), same direct-parent resolution
+order, same count. The existing `att_inhcount` function is untouched
+(its other two call sites, in `alter.rs` and `partition.rs`, each
+check a single column, not a whole table's worth, so hoisting would
+not help them and changing their shape was out of scope).
+`pg_attribute_scan` now calls `att_inhcount_parents` once per table,
+outside the per-column loop, and `att_inhcount_with` inside it.
+
+All 1643 tests pass unchanged. `cargo clippy --all-targets
+--all-features -- -D warnings` has the same 1730 pre-existing
+findings before and after this change (verified against the
+unmodified branch), none in the touched lines.
+
+### Measurement
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--children 20 --rounds 10`:
+
+| parent_cols | Ir before | Ir after | delta |
+|---|---|---|---|
+| 50 | 313,773,124 | 293,932,870 | **-6.32%** |
+| 100 | 646,379,520 | 552,929,538 | **-14.46%** |
+| 200 | 1,455,062,711 | 1,106,180,174 | **-23.98%** |
+
+The delta grows with size, as the quadratic-vs-linear hypothesis
+predicts. Isolating just the inhcount computation on kept
+`--children 20 --rounds 5` logs (`parent_cols` 50 / 100 / 200):
+`att_inhcount`'s inclusive `Ir` before was 35,115,248 / 95,330,248 /
+269,214,624 (2.71x then 2.82x per doubling -- between O(n) and
+O(n^2)); `att_inhcount_with` + `att_inhcount_parents` combined after
+is 23,270,214 / 45,061,136 / 88,052,075 (1.94x then 1.95x per
+doubling -- O(n), matching the fix). That is a -33.7% / -52.7% /
+-67.3% reduction in the inhcount computation itself as `parent_cols`
+grows, and `storage::Table::column_index`'s inclusive `Ir` (the
+rescan itself) drops 17.80% → 3.23% of total `Ir` at `parent_cols
+100`. `pg_attribute_scan`'s own inclusive share of a now-smaller
+total drops from 33.59% to 24.09%.
+
+dhat (`--parent-cols 100 --children 20 --rounds 5`, `==PID== Total:`
+line): allocation blocks drop 92,533 → 72,133, **-22.05%** (fewer
+`direct_parents`/`find_table` calls per table means fewer small
+`Vec<String>` clones; byte totals are flat, 17,542,893 → 17,389,893,
+-0.87%, since the hoisted `HashSet` build replaces that allocation
+volume roughly 1-for-1). Both the `Ir` delta (floor: >=5%, on a
+target at 24-34% of the profile) and the dhat allocation-count delta
+(floor: >=10%) clear the impact floor independently. Profiles
+committed: `benches/profiles/callgrind.out.pgattr-{base,after}-pc100c20r5-2026-12-03`.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_pgattr_scan.py --tool callgrind --sizes --rounds 10
+python3 benches/profile_pgattr_scan.py --tool callgrind --parent-cols 100 \
+    --children 20 --rounds 5 --keep-log /tmp/cg.out
+callgrind_annotate --auto=no --inclusive=yes /tmp/cg.out | \
+    grep -E "pg_attribute_scan \[|att_inhcount|column_index \["
+```
+
+
+## Bolt: `pg_attribute_scan` rescans each parent's full column list per child column — baseline — 2026-12-03
+
+### Workload
+
+`SELECT * FROM pg_attribute` (the same connect-time/ORM schema-cache
+refresh pattern `profile_pgtype_scan.py` and `profile_catalog_scan.py`
+exercise for `pg_type`/`pg_class`/`pg_index`) against a table family
+built with plain `INHERITS`: one wide parent table plus several child
+tables that each add a few of their own columns -- the shape
+multi-tenant/partitioned-by-convention schemas commonly use. v2.54
+added `attisdropped` to `pg_attribute_scan`
+(`src/exec/catalog.rs`), and this path, together with the v2.27
+`attinhcount`/`attislocal` machinery it already drives
+(`locality::att_inhcount`), had never been profiled. New harness
+`benches/profile_pgattr_scan.py` (self-contained callgrind/dhat
+driver, same pattern as `profile_pgtype_scan.py`): build one parent
+table with `--parent-cols` columns, `--children` child tables each
+`INHERITS`ing it with a few extra local columns, then run `--rounds`
+repeated `SELECT * FROM pg_attribute` against the static schema.
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--children 20 --rounds 10`, sweeping the
+parent's column count:
+
+| parent_cols | Ir |
+|---|---|
+| 50 | 313,773,124 |
+| 100 | 646,379,520 |
+| 200 | 1,455,062,711 |
+
+`callgrind_annotate --inclusive=yes` on a kept `parent_cols=100
+--rounds 5` log: `pg_attribute_scan` is **33.59%** of total `Ir`,
+`locality::att_inhcount` (called once per attribute row) is
+**25.47%**, and `storage::Table::column_index` (the linear rescan
+`att_inhcount` calls per direct parent) is **17.80%** -- all three
+comfortably clear the 5% impact floor on their own.
+
+### Hypothesis
+
+`att_inhcount` resolves `t`'s direct parents and calls
+`Table::column_index` on each -- an `O(parent columns)` linear scan
+by name -- once per column of `t`. `pg_attribute_scan` calls it once
+per attribute row, i.e. once per column of *every* table, so one
+child table's share of the scan is `O(child_cols * parent_cols)`
+even though the parent's column list is identical (and the parent
+table itself is re-resolved via `find_table`) on every one of those
+calls within the same scan. `att_inhcount`'s own inclusive `Ir`
+across the sweep (`parent_cols` 50/100/200, kept-log runs) is
+35,115,248 / 95,330,248 / 269,214,624 -- 2.71x then 2.82x per
+doubling, clearly superlinear (2x would be O(n)) and trending toward
+the O(n^2) a per-column full-parent rescan predicts.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_pgattr_scan.py --tool callgrind --sizes --rounds 10
+python3 benches/profile_pgattr_scan.py --tool callgrind --parent-cols 100 \
+    --children 20 --rounds 5 --keep-log /tmp/cg.out
+callgrind_annotate --auto=no --inclusive=yes /tmp/cg.out | \
+    grep -E "pg_attribute_scan \[|att_inhcount \[|column_index \["
+```
+
+
 ## Bolt: `array_type_name` rebuilds the full type/table name set on every call — fix — 2026-12-02
 
 Fixes the target identified in the baseline entry immediately below

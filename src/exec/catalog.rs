@@ -447,10 +447,13 @@ pub(crate) fn pg_attribute_scan(
         let Some(t) = db.find_table(name, snap, &[own], session) else {
             continue;
         };
+        // v2.54/Bolt: resolved once per table, not once per column
+        // -- see `att_inhcount_parents`'s doc comment.
+        let inh_parents = super::locality::att_inhcount_parents(db, snap, &[own], session, t);
         for (i, (col_name, _)) in t.columns.iter().enumerate() {
             // v2.27: attinhcount is derived (direct parents carrying
             // the column); attislocal is its zero test (PG19).
-            let inh = super::locality::att_inhcount(db, snap, &[own], session, t, col_name);
+            let inh = super::locality::att_inhcount_with(&inh_parents, col_name);
             // attislocal is the stored local-definition bit (a
             // merged INHERITS column stays local in PG19).
             rows.push(QRow {
