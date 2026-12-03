@@ -813,7 +813,12 @@ pub(crate) fn commit_table_version(
     next.dropped_xmax = 0;
     // v2.36: resolve the storage key (schema-attributed tables
     // live under their bare key; the raw spelling panicked).
-    let key = eng.db.table_storage_key(name);
+    // v2.55 finisher: visibility-aware resolution, as in
+    // alter_swap — a dropped-only shadow key must not be picked.
+    let key = eng
+        .db
+        .resolve_table_key(name, ctx.snap, &ctx.all_xids)
+        .unwrap_or_else(|| eng.db.table_storage_key(name));
     let versions = eng.db.tables.get_mut(&key).expect("table still visible");
     let old_live = versions
         .iter_mut()
@@ -854,14 +859,48 @@ pub(crate) fn parent_link_child(
     {
         let pi = next.partition.as_mut().expect("parent is partitioned");
         if link {
-            if !pi.children.iter().any(|c| c == child_name) {
+            // v2.55 finisher: dedup in storage-key space too — the
+            // same child linked under two spellings would be dropped
+            // twice by the parent's recursive DROP.
+            let nk = eng.db.table_storage_key(child_name);
+            if !pi
+                .children
+                .iter()
+                .any(|c| eng.db.table_storage_key(c) == nk)
+            {
                 pi.children.push(child_name.to_string());
             }
         } else {
-            pi.children.retain(|c| c != child_name);
+            // v2.55 finisher: children are recorded under their
+            // storage key; callers may spell the child bare —
+            // compare in storage-key space or the unlink misses
+            // and the parent keeps a phantom child.
+            let nk = eng.db.table_storage_key(child_name);
+            let child_keys: Vec<String> = pi
+                .children
+                .iter()
+                .map(|c| eng.db.table_storage_key(c))
+                .collect();
+            let mut i = 0;
+            pi.children.retain(|_| {
+                let keep = child_keys.get(i) != Some(&nk);
+                i += 1;
+                keep
+            });
         }
     }
     commit_table_version(eng, ctx, parent_name, prev, next);
+    // v2.55: maintain the referenced-side FK clones (pg_constraint
+    // rows for partitions of a referenced tree) on every link and
+    // unlink — ATTACH, PARTITION OF, DETACH and DROP all funnel
+    // through here.
+    let child_key = eng.db.table_storage_key(child_name);
+    let parent_key = eng.db.table_storage_key(parent_name);
+    if link {
+        crate::exec::constraint::extend_ref_clones_for_attach(eng, ctx, &child_key, &parent_key);
+    } else {
+        crate::exec::constraint::prune_ref_clones_for_detach(eng, ctx, &child_key);
+    }
 }
 
 /// v0.69: `ALTER TABLE parent ATTACH PARTITION child FOR VALUES ...`.
@@ -1475,11 +1514,21 @@ pub(crate) fn attach_partition(
                     }
                     None => {
                         let mut clone = pfk.clone();
-                        clone.name = format!("{}_{}_fkey", tname, pfk.cols.join("_"));
-                        let mut n = 1;
-                        while tt.fks.iter().any(|f| f.name == clone.name) {
+                        // v2.55: PG19 CloneFkReferencing — the clone
+                        // keeps the parent constraint's name,
+                        // uniquified (_1, _2, ...) only against the
+                        // receiving table's own constraints, and is
+                        // not local (it exists by inheritance).
+                        clone.is_local = false;
+                        clone.name = pfk.name.clone();
+                        let mut n = 0;
+                        while tt.fks.iter().any(|f| f.name == clone.name)
+                            || tt.checks.iter().any(|c| c.name == clone.name)
+                            || tt.uniques.iter().any(|u| u.name == clone.name)
+                            || tt.pkey.as_ref().is_some_and(|p| p.name == clone.name)
+                        {
                             n += 1;
-                            clone.name = format!("{}_{}_fkey{}", tname, pfk.cols.join("_"), n);
+                            clone.name = format!("{}_{}", pfk.name, n);
                         }
                         if !pfk.not_valid {
                             let meta = {
@@ -6562,12 +6611,16 @@ pub(crate) fn create_table_from_def(
         // session-local scan (`Database::temp_scan_constraint`).
         return Ok(def);
     }
-    if eng
-        .db
-        .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
-        .is_some()
-        || eng.db.find_view(name, ctx.snap, ctx.own).is_some()
-    {
+    // v2.55: the duplicate check tests the new table's OWN key
+    // only — `name` arrives creation-qualified from the dispatch
+    // arms (bare = public), while find_table's resolution (path
+    // candidates, then the unique-suffix fallback) would refuse
+    // CREATE TABLE t merely because sc.t exists.
+    let own_exists = eng.db.tables.get(name).is_some_and(|vs| {
+        vs.iter()
+            .any(|t| crate::storage::table_visible(t, ctx.snap, &ctx.all_xids))
+    });
+    if own_exists || eng.db.find_view(name, ctx.snap, ctx.own).is_some() {
         return Err(exec_err(
             "42P07",
             format!("relation \"{}\" already exists", name),
@@ -7137,13 +7190,42 @@ pub(crate) fn validate_fk_def_tables(
                     .all(|c| ref_cols.contains(c))
         })
     });
-    let is_key = pk_match.is_some_and(|pk| !deferred_only(pk))
+    let mut is_key = pk_match.is_some_and(|pk| !deferred_only(pk))
         || uq_match.is_some_and(|u| !deferred_only(u))
         || wo_key
         // v0.75: a standalone unique index also satisfies the FK
         // uniqueness requirement (PG allows FKs to reference unique
         // indexes, not just constraints).
         || idx_match;
+    // v2.55: a referenced PARTITION inherits its key from the
+    // partitioned ancestors (PG materializes it as a constraint
+    // clone on the leaf; the engine's clone can be absent for
+    // ATTACHed leaves, e.g. fkpart11's pk11). Accept the key when
+    // any ancestor carries a matching PK/UNIQUE.
+    if !is_key {
+        let mut anc = parent.partition.as_ref().and_then(|p| p.parent.clone());
+        while let Some(aname) = anc {
+            let Some(at) = eng
+                .db
+                .find_table(&aname, ctx.snap, &ctx.all_xids, ctx.session)
+            else {
+                break;
+            };
+            if at
+                .pkey
+                .as_ref()
+                .is_some_and(|pk| same_key(&pk.cols) && !deferred_only(pk))
+                || at
+                    .uniques
+                    .iter()
+                    .any(|u| same_key(&u.cols) && !deferred_only(u))
+            {
+                is_key = true;
+                break;
+            }
+            anc = at.partition.as_ref().and_then(|p| p.parent.clone());
+        }
+    }
     if !is_key {
         if pk_match.is_some_and(|pk| deferred_only(pk)) {
             return Err(exec_err(
@@ -7367,8 +7449,12 @@ pub(crate) fn constraint_index_name(table: &str, con: &str, is_partition_child: 
     // could never find the backing index (42704). PG names the
     // backing index after the constraint verbatim; the prefix is
     // only needed when a parent-named constraint propagates.
-    if is_partition_child && !con.starts_with(&format!("{table}_")) {
-        format!("{table}_{con}")
+    // v2.55: the prefix uses the table's leaf name — the schema
+    // qualifier rides the index map key (index_storage_key), not
+    // the index name itself.
+    let leaf = table.rsplit('.').next().unwrap_or(table);
+    if is_partition_child && !con.starts_with(&format!("{leaf}_")) {
+        format!("{leaf}_{con}")
     } else {
         con.to_string()
     }
@@ -7420,7 +7506,11 @@ pub(crate) fn create_constraint_index(
         }
     } else if eng
         .db
-        .find_index(&ix_name, ctx.snap, &ctx.all_xids)
+        .find_index(
+            &eng.db.index_storage_key(table, &ix_name),
+            ctx.snap,
+            &ctx.all_xids,
+        )
         .is_some()
     {
         return Err(exec_err(
@@ -7497,8 +7587,11 @@ pub(crate) fn create_constraint_index(
             name: ix_name,
         });
     } else {
-        eng.db.indexes.insert(ix_name.clone(), ix);
-        ctx.writes.push(WriteOp::CreateIndex { name: ix_name });
+        // v2.55: the map key is schema-qualified when the table
+        // is (index_storage_key); def.name stays the bare name.
+        let key = eng.db.index_storage_key(table, &ix_name);
+        eng.db.indexes.insert(key.clone(), ix);
+        ctx.writes.push(WriteOp::CreateIndex { name: key });
     }
     Ok(())
 }
@@ -7611,7 +7704,11 @@ pub(crate) fn create_exclusion_index(
         }
     } else if eng
         .db
-        .find_index(&ix_name, ctx.snap, &ctx.all_xids)
+        .find_index(
+            &eng.db.index_storage_key(table, &ix_name),
+            ctx.snap,
+            &ctx.all_xids,
+        )
         .is_some()
     {
         return Err(exec_err(
@@ -7668,8 +7765,11 @@ pub(crate) fn create_exclusion_index(
             name: ix_name,
         });
     } else {
-        eng.db.indexes.insert(ix_name.clone(), ix);
-        ctx.writes.push(WriteOp::CreateIndex { name: ix_name });
+        // v2.55: the map key is schema-qualified when the table
+        // is (index_storage_key); def.name stays the bare name.
+        let key = eng.db.index_storage_key(table, &ix_name);
+        eng.db.indexes.insert(key.clone(), ix);
+        ctx.writes.push(WriteOp::CreateIndex { name: key });
     }
     Ok(())
 }
@@ -7843,15 +7943,29 @@ pub(crate) fn detach_partition(
             format!("relation \"{}\" is not partitioned", parent_name),
         )
     })?;
-    if !pinfo.children.iter().any(|c| c == child_name) {
-        return Err(exec_err(
-            "42P01",
-            format!(
-                "relation \"{}\" is not a partition of relation \"{}\"",
-                child_name, parent_name
-            ),
-        ));
-    }
+    // v2.55: children are stored under storage keys (schema-qualified
+    // for CREATE SCHEMA / search_path creations); the DETACH may spell
+    // the child as written. Compare in storage-key space and use the
+    // stored spelling for the unlink below.
+    let child_key = eng.db.table_storage_key(child_name);
+    let stored_child = pinfo
+        .children
+        .iter()
+        .find(|c| eng.db.table_storage_key(c) == child_key)
+        .cloned();
+    let stored_child = match stored_child {
+        Some(c) => c,
+        None => {
+            return Err(exec_err(
+                "42P01",
+                format!(
+                    "relation \"{}\" is not a partition of relation \"{}\"",
+                    child_name, parent_name
+                ),
+            ));
+        }
+    };
+    let child_name = stored_child.as_str();
     let child = eng
         .db
         .find_table(child_name, ctx.snap, &ctx.all_xids, ctx.session)

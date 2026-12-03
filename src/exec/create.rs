@@ -651,7 +651,12 @@ pub(crate) fn create_serial_sequence(
     kind: SerialKind,
     temp_session: Option<u64>,
 ) -> Result<String, ExecError> {
-    let base = format!("{}_{}_seq", table, col);
+    // v2.55 finisher: the sequence name is built from the table's
+    // LEAF — `table` arrives creation-qualified from the dispatch
+    // arms, and baking "schema.table" into the sequence name
+    // strands it (nextval('t_id_seq') misses, DROP TABLE's
+    // owned-sequence sweep needs the key-space match below).
+    let base = format!("{}_{}_seq", table.rsplit('.').next().unwrap_or(table), col);
     let mut name = base.clone();
     let mut n = 1u32;
     while eng.db.find_sequence(&name, ctx.snap, ctx.own).is_some()
@@ -730,7 +735,12 @@ pub(crate) fn create_identity_sequence(
     opts: &crate::sql::SequenceOpts,
     temp_session: Option<u64>,
 ) -> Result<String, ExecError> {
-    let base = format!("{}_{}_seq", table, col);
+    // v2.55 finisher: the sequence name is built from the table's
+    // LEAF — `table` arrives creation-qualified from the dispatch
+    // arms, and baking "schema.table" into the sequence name
+    // strands it (nextval('t_id_seq') misses, DROP TABLE's
+    // owned-sequence sweep needs the key-space match below).
+    let base = format!("{}_{}_seq", table.rsplit('.').next().unwrap_or(table), col);
     let mut name = base.clone();
     let mut n = 1u32;
     while eng.db.find_sequence(&name, ctx.snap, ctx.own).is_some()

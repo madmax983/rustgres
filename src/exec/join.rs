@@ -3416,6 +3416,18 @@ pub(crate) fn build_source(
             only,
         } => {
             let qual = alias.clone().unwrap_or_else(|| name.clone());
+            // v2.55: a pg_catalog.-qualified reference resolves to
+            // the catalog relation of that name (PG19 namespace:
+            // pg_catalog is a schema; the virtual catalogs register
+            // under their bare names).
+            let bare_owned: String;
+            let name: &String = match name.strip_prefix("pg_catalog.") {
+                Some(rest) => {
+                    bare_owned = rest.to_string();
+                    &bare_owned
+                }
+                None => name,
+            };
             // v0.23: positional column aliases, with PostgreSQL's arity
             // rule (more aliases than columns is 42601).
             let apply_aliases = |schema: Vec<QCol>| -> Result<Vec<QCol>, ExecError> {
@@ -4292,11 +4304,16 @@ pub(crate) fn build_source(
                     // (same pattern as the IndexScan arm below); the global
                     // lookup alone panicked on temp tables, killing the
                     // connection for `SELECT ... ORDER BY` on a temp index.
+                    // v2.55 fix round: the hint carries the bare
+                    // def name; the permanent map key may be
+                    // schema-qualified — resolve through find_index
+                    // (the raw get panicked on schema-qualified
+                    // tables, e.g. fast_default's T).
                     let ix = db
                         .temp_indexes
                         .get(&q.session)
                         .and_then(|m| m.get(&hint.index))
-                        .or_else(|| db.indexes.get(&hint.index))
+                        .or_else(|| db.find_index(&hint.index, snap, &[own]))
                         .expect("planned index still present; engine lock held throughout");
                     let rs = index_order_rows(
                         ix,
@@ -4346,11 +4363,14 @@ pub(crate) fn build_source(
                             ..
                         } => {
                             // v0.87: temp indexes live in the session-local map.
+                            // v2.55 fix round: resolve the bare def
+                            // name through find_index (see the
+                            // order-hint arm above).
                             let ix = db
                                 .temp_indexes
                                 .get(&q.session)
                                 .and_then(|m| m.get(&index))
-                                .or_else(|| db.indexes.get(&index))
+                                .or_else(|| db.find_index(&index, snap, &[own]))
                                 .expect("planned index still present; engine lock held throughout");
                             let ids = index_scan_ids(
                                 ix,

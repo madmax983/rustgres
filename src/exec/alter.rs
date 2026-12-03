@@ -12,6 +12,12 @@ thread_local! {
     /// `drop_constraint_is_inherited`).
     static DROP_CONSTRAINT_RECURSING: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// v2.55: true while an ALTER CONSTRAINT is being propagated
+    /// from a partitioned parent to its clones. The 55000
+    /// derived-from refusal in alter_alter_constraint applies only
+    /// to a user-issued alter directly on the clone.
+    static ALTER_CONSTRAINT_PROPAGATING: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// v2.27: true while an ADD CONSTRAINT is being propagated from a
     /// parent to a child; the added copies land non-local
     /// (PG19 conislocal = false for inherited copies).
@@ -674,7 +680,17 @@ pub(crate) fn alter_swap(
     // set by attribution (ALTER ... SET SCHEMA on an unqualified
     // name) lives under its bare key while callers spell it
     // qualified; indexing `tables` by the raw spelling panicked.
-    let key = eng.db.table_storage_key(name);
+    // v2.55 finisher: resolve VISIBILITY-AWARE (resolve_table_key),
+    // not table_storage_key — the latter prefers any contains_key
+    // hit, so a dropped-only entry under an earlier candidate (a
+    // bare key left by a dropped earlier incarnation) shadows the
+    // live key find_table just resolved, and the version search
+    // below panicked "visible above" (GRANT ALL ON ALL TABLES IN
+    // SCHEMA iterating raw keys hit exactly this).
+    let key = eng
+        .db
+        .resolve_table_key(name, ctx.snap, &ctx.all_xids)
+        .unwrap_or_else(|| eng.db.table_storage_key(name));
     let target = renamed_to.clone().unwrap_or_else(|| key.clone());
     if renamed_to.is_some() {
         // v2.36: the obj_schema attribution is keyed by bare table
@@ -725,8 +741,14 @@ pub(crate) fn alter_swap(
         }
         versions.push(next);
     }
+    // v2.55 fix round: record the resolved storage key, not the
+    // as-written spelling — undo and the WAL converter index
+    // `tables` by this name, and for a table stored under a
+    // schema-qualified key the raw spelling misses, so a ROLLBACK
+    // of CREATE+ALTER in one txn resurrected the table under the
+    // wrong key (fast_default's BEGIN/CREATE t/ALTER t/ROLLBACK).
     ctx.writes.push(WriteOp::AlterTable {
-        name: name.to_string(),
+        name: key,
         prev,
         renamed_to,
         rewrite_rows: rewrite,
@@ -1642,6 +1664,11 @@ pub(crate) fn exec_alter_one(
                 }
             }
             let res = alter_add_constraint(eng, ctx, name, check, unique, pkey, fk, notnull);
+            // v2.55: referenced-side clones for a freshly added FK
+            // over a partitioned referenced table.
+            if res.is_ok() && fk.is_some() {
+                crate::exec::constraint::init_ref_clones_for_table(eng, ctx, name);
+            }
             // v0.70: propagate ADD CONSTRAINT to partitions (PG does
             // this). Per-child backing indexes get per-table names via
             // `constraint_index_name`, so siblings never collide.
@@ -1688,6 +1715,29 @@ pub(crate) fn exec_alter_one(
                 // instead of ac_aa_check) and locality would break.
                 let mut check = (*check).clone();
                 let mut notnull = (*notnull).clone();
+                // v2.55: same read-back for FKs — an unnamed ADD
+                // auto-named from the parent must propagate under
+                // the parent's name (PG clones keep the name;
+                // ref22's clone is ref_f1_f2_fkey, not
+                // ref22_f1_f2_fkey).
+                let mut fk = (*fk).clone();
+                if let Some(f) = fk.as_mut() {
+                    if f.name.is_empty() {
+                        if let Some(pt) =
+                            eng.db
+                                .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+                        {
+                            if let Some(stored) = pt.fks.iter().find(|x| {
+                                x.cols == f.cols
+                                    && x.ref_table == f.ref_table
+                                    && x.ref_cols == f.ref_cols
+                            }) {
+                                f.name = stored.name.clone();
+                            }
+                        }
+                    }
+                }
+                let fk = &fk;
                 if let Some(pt) = eng
                     .db
                     .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
@@ -2076,12 +2126,13 @@ pub(crate) fn exec_alter_one(
                                 });
                             }
                         }
-                    } else if eng
-                        .db
-                        .find_index(&ix_name, ctx.snap, &ctx.all_xids)
-                        .is_some()
-                    {
-                        drop_index_internal(eng, ctx, &ix_name)?;
+                    } else {
+                        // v2.55: resolve the backing index under its
+                        // owning table's storage key.
+                        let key = eng.db.index_storage_key(name, &ix_name);
+                        if eng.db.find_index(&key, ctx.snap, &ctx.all_xids).is_some() {
+                            drop_index_internal(eng, ctx, &key)?;
+                        }
                     }
                     return Ok(ExecResult::Command {
                         tag: "ALTER TABLE".to_string(),
@@ -2860,7 +2911,12 @@ pub(crate) fn exec_alter_one(
                             // deferrable/enforced attributes.
                             inherit: None,
                         };
-                        exec_alter(eng, ctx, child, std::slice::from_ref(&child_action))?;
+                        // v2.55: propagation is exempt from the
+                        // 55000 derived-from refusal.
+                        let prev_flag = ALTER_CONSTRAINT_PROPAGATING.with(|c| c.replace(true));
+                        let r = exec_alter(eng, ctx, child, std::slice::from_ref(&child_action));
+                        ALTER_CONSTRAINT_PROPAGATING.with(|c| c.set(prev_flag));
+                        r?;
                     }
                 }
             }
@@ -4581,9 +4637,12 @@ pub(crate) fn alter_drop_column_ext(
             // previously the absent entry failed its ownership check
             // and the drop never reached the WAL, so crash recovery
             // resurrected the index (see the DropIndex arm there).
-            if let Some(index) = eng.db.indexes.remove(&ix) {
+            // v2.55: the map key is schema-qualified for indexes on
+            // schema-qualified tables; the write op names the key.
+            let key = eng.db.index_storage_key(name, &ix);
+            if let Some(index) = eng.db.indexes.remove(&key) {
                 ctx.writes.push(WriteOp::DropIndex {
-                    name: ix.clone(),
+                    name: key.clone(),
                     index,
                 });
             }
@@ -4603,8 +4662,10 @@ pub(crate) fn alter_drop_column_ext(
     // was an expression (not visible to the col_names scan above).
     if !is_temp {
         for xn in &dropped_excls {
-            if eng.db.indexes.contains_key(xn) {
-                drop_index_internal(eng, ctx, xn)?;
+            // v2.55: resolve the (possibly schema-qualified) key.
+            let key = eng.db.index_storage_key(name, xn);
+            if eng.db.indexes.contains_key(&key) {
+                drop_index_internal(eng, ctx, &key)?;
             }
         }
     }
@@ -4891,8 +4952,13 @@ pub(crate) fn drop_index_internal(
         .expect("index still present")
         .def
         .dropped_xmax = ctx.own;
+    // v2.55: the write op names the storage key, whichever form
+    // the caller passed (bare name or key).
+    let key = eng
+        .db
+        .index_storage_key(&snapshot.def.table, &snapshot.def.name);
     ctx.writes.push(WriteOp::DropIndex {
-        name: name.to_string(),
+        name: key,
         index: snapshot,
     });
     Ok(())
@@ -5090,7 +5156,11 @@ pub(crate) fn alter_add_constraint(
             if u.name.is_empty() {
                 // v2.27: PG19 names a multi-column UNIQUE with ALL
                 // key columns ({table}_{c1}_{c2}_key), as CREATE does.
-                let base = format!("{}_{}_key", name, u.cols.join("_"));
+                let base = format!(
+                    "{}_{}_key",
+                    name.rsplit('.').next().unwrap_or(name),
+                    u.cols.join("_")
+                );
                 let mut cand = base.clone();
                 let mut k = 1;
                 while taken(&cand) {
@@ -5102,7 +5172,7 @@ pub(crate) fn alter_add_constraint(
         }
         if let Some(u) = pkey.as_mut() {
             if u.name.is_empty() {
-                let base = format!("{}_pkey", name);
+                let base = format!("{}_pkey", name.rsplit('.').next().unwrap_or(name));
                 let mut cand = base.clone();
                 let mut k = 1;
                 while taken(&cand) {
@@ -5126,7 +5196,11 @@ pub(crate) fn alter_add_constraint(
                 // ChooseConstraintName); it previously stayed empty,
                 // so pg_constraint showed a nameless 'n' row and a
                 // later ALTER CONSTRAINT could not address it.
-                let base = format!("{}_{}_not_null", name, n.col);
+                let base = format!(
+                    "{}_{}_not_null",
+                    name.rsplit('.').next().unwrap_or(name),
+                    n.col
+                );
                 let mut cand = base.clone();
                 let mut k = 1;
                 while taken(&cand) {
@@ -5155,6 +5229,23 @@ pub(crate) fn alter_add_constraint(
                 c.name = cand;
             }
         }
+    }
+    // v2.55: PG19 — ADD PRIMARY KEY propagating to a partition that
+    // already carries a PK over the same columns ADOPTS it as the
+    // clone (fkpart7: pkpart1's own PK becomes pkpart's child PK)
+    // instead of erroring.
+    if ADD_CONSTRAINT_PROPAGATING.with(|c| c.get())
+        && let (Some(new_pk), Some(old_pk)) = (&pkey, &t.pkey)
+        && new_pk.cols == old_pk.cols
+    {
+        let mut next = t.clone();
+        if let Some(pk) = next.pkey.as_mut() {
+            pk.is_local = false;
+        }
+        alter_swap(eng, ctx, name, None, next, None)?;
+        return Ok(ExecResult::Command {
+            tag: "ALTER TABLE".to_string(),
+        });
     }
     // v1.96 finishing pass: PG19 — a table can have only one
     // primary key (also covers an inherited pkey on the child).
@@ -5919,8 +6010,10 @@ pub(crate) fn alter_drop_constraint_internal(
     // same-named permanent table's index when the temp table shadows it.
     if !eng.db.is_temp_table(ctx.session, name) {
         if let Some(ix) = backing_index {
-            if eng.db.find_index(&ix, ctx.snap, &ctx.all_xids).is_some() {
-                drop_index_internal(eng, ctx, &ix)?;
+            // v2.55: resolve under the owning table's storage key.
+            let key = eng.db.index_storage_key(name, &ix);
+            if eng.db.find_index(&key, ctx.snap, &ctx.all_xids).is_some() {
+                drop_index_internal(eng, ctx, &key)?;
             }
         }
     }
@@ -7154,19 +7247,32 @@ pub(crate) fn alter_rename_to(
     name: &str,
     new_name: &str,
 ) -> Result<ExecResult, ExecError> {
-    if eng
-        .db
-        .find_table(new_name, ctx.snap, &ctx.all_xids, ctx.session)
-        .is_some()
-        || eng.db.views.get(new_name).is_some_and(|vs| {
-            vs.iter()
-                .any(|v| crate::storage::view_visible(v, ctx.snap, ctx.own))
-        })
+    // v2.55 finisher: PG scopes the target-exists check to the
+    // SOURCE relation's own schema — renaming public a1 TO tt1 must
+    // not be blocked by temp_view_test.tt1 (create_view.sql). The
+    // old check resolved new_name through find_table's suffix
+    // fallback, which crosses schemas.
     {
-        return Err(exec_err(
-            "42P07",
-            format!("relation \"{}\" already exists", new_name),
-        ));
+        // The target schema: the qualifier when the new name is
+        // dotted (the SET SCHEMA path renames alter1.t1 ->
+        // alter2.t1 through here), else the source's own schema.
+        let target_schema = match new_name.rsplit_once('.') {
+            Some((sch, _)) => sch.to_string(),
+            None => match (
+                eng.db.resolve_table_key(name, ctx.snap, &ctx.all_xids),
+                eng.db.resolve_view_key(name, ctx.snap, ctx.own),
+            ) {
+                (Some(k), _) | (_, Some(k)) => schema_of_key(eng, &k),
+                _ => create_schema_of(eng, ctx, name),
+            },
+        };
+        let new_leaf = new_name.rsplit('.').next().unwrap_or(new_name);
+        if relation_exists_in_schema(eng, ctx, &target_schema, new_leaf) {
+            return Err(exec_err(
+                "42P07",
+                format!("relation \"{}\" already exists", new_name),
+            ));
+        }
     }
     let t = match eng
         .db
@@ -7179,18 +7285,28 @@ pub(crate) fn alter_rename_to(
             // in PG19 (RenameRelation works on any relation kind).
             if let Some(v) = eng.db.find_view(name, ctx.snap, ctx.own).cloned() {
                 let mut def = v;
+                // v2.55 finisher: the renamed view keeps its schema —
+                // store under the canonical key for (source schema,
+                // new leaf), not the bare written spelling.
+                let src_key = eng
+                    .db
+                    .resolve_view_key(name, ctx.snap, ctx.own)
+                    .unwrap_or_else(|| name.to_string());
+                let src_schema = schema_of_key(eng, &src_key);
+                let new_leaf = new_name.rsplit('.').next().unwrap_or(new_name);
+                let new_key = if new_name.contains('.') {
+                    new_name.to_string()
+                } else if src_schema == "public" {
+                    new_leaf.to_string()
+                } else {
+                    format!("{}.{}", src_schema, new_leaf)
+                };
                 drop_view_internal(eng, ctx, name)?;
                 def.created_xmin = ctx.write_xid;
                 def.dropped_xmax = 0;
-                eng.db
-                    .views
-                    .entry(new_name.to_string())
-                    .or_default()
-                    .push(def);
-                note_obj_schema(eng, ctx, new_name, new_name);
-                ctx.writes.push(WriteOp::CreateView {
-                    name: new_name.to_string(),
-                });
+                eng.db.views.entry(new_key.clone()).or_default().push(def);
+                note_obj_schema(eng, ctx, &new_key, &new_key);
+                ctx.writes.push(WriteOp::CreateView { name: new_key });
                 // Dependent views' deps lists follow the rename
                 // (the same treatment table renames get above).
                 let view_names: Vec<String> = eng.db.views.keys().cloned().collect();
@@ -7304,6 +7420,27 @@ pub(crate) fn alter_rename_to(
                 ix.def.table = new_name.to_string();
             }
         }
+        // v2.55 finisher: index map KEYS are schema-qualified by
+        // the owning table (index_storage_key) — a rename / SET
+        // SCHEMA that changes the table's key prefix must re-key
+        // its indexes, or key-computing paths (DROP TABLE's
+        // index_storage_key drop, DROP SCHEMA CASCADE) miss them
+        // ("index alter2.t1_pkey does not exist" after
+        // alter1.t1 SET SCHEMA alter2).
+        let stale: Vec<String> = eng
+            .db
+            .indexes
+            .iter()
+            .filter(|(_, ix)| ix.def.table == new_name)
+            .filter(|(k, ix)| **k != eng.db.index_storage_key(&ix.def.table, &ix.def.name))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for old_key in stale {
+            if let Some(ix) = eng.db.indexes.remove(&old_key) {
+                let new_key = eng.db.index_storage_key(&ix.def.table, &ix.def.name);
+                eng.db.indexes.insert(new_key, ix);
+            }
+        }
     }
     Ok(ExecResult::Command {
         tag: "ALTER TABLE".to_string(),
@@ -7365,18 +7502,20 @@ pub(crate) fn rename_index_internal(
         .expect("index still present")
         .def
         .dropped_xmax = ctx.own;
+    // v2.55: write ops and the map insertion use storage keys;
+    // the renamed index keeps its table's schema.
+    let old_key = eng.db.index_storage_key(&ix.def.table, &ix.def.name);
     ctx.writes.push(WriteOp::DropIndex {
-        name: old.to_string(),
+        name: old_key,
         index: ix.clone(),
     });
     let mut nix = ix;
-    nix.def.name = new.to_string();
+    nix.def.name = new.rsplit('.').next().unwrap_or(new).to_string();
     nix.def.created_xmin = ctx.own;
     nix.def.dropped_xmax = 0;
-    eng.db.indexes.insert(new.to_string(), nix);
-    ctx.writes.push(WriteOp::CreateIndex {
-        name: new.to_string(),
-    });
+    let new_key = eng.db.index_storage_key(&nix.def.table, &nix.def.name);
+    eng.db.indexes.insert(new_key.clone(), nix);
+    ctx.writes.push(WriteOp::CreateIndex { name: new_key });
     Ok(())
 }
 
@@ -8824,6 +8963,82 @@ pub(crate) fn alter_alter_constraint(
     // v2.43: inheritability flips are a self-contained path.
     if let Some(inh) = inherit {
         return alter_constraint_inherit(eng, ctx, name, &t, con, inh);
+    }
+    // v2.55: PG19 ATExecAlterConstraint — altering a constraint that
+    // is a partition clone (conparentid != 0) is 55000, naming the
+    // ancestor it derives from. Two shapes: a referencing-side clone
+    // (stored FK with is_local == false; the ancestor is the family's
+    // local FK up the partition chain) and a referenced-side clone
+    // (a name in the FK's stored ref_clones; the ancestor is the FK
+    // itself on this same table). Propagation from the parent (the
+    // AlterConstraint dispatch arm) is exempt.
+    let propagating = ALTER_CONSTRAINT_PROPAGATING.with(|c| c.get());
+    if !propagating && let Some(fk) = t.fks.iter().find(|f| f.name == con) {
+        if !fk.is_local {
+            let leaf = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+            let mut anc = (fk.name.clone(), leaf(name));
+            let mut cur = name.to_string();
+            for _ in 0..10_000 {
+                let Some(par) = eng
+                    .db
+                    .find_table(&cur, ctx.snap, &ctx.all_xids, ctx.session)
+                    .and_then(|x| x.partition.as_ref())
+                    .and_then(|p| p.parent.clone())
+                else {
+                    break;
+                };
+                let Some(pt) = eng
+                    .db
+                    .find_table(&par, ctx.snap, &ctx.all_xids, ctx.session)
+                else {
+                    break;
+                };
+                match pt.fks.iter().find(|f| f.name == con) {
+                    Some(pf) if pf.is_local => {
+                        anc = (pf.name.clone(), leaf(&par));
+                        break;
+                    }
+                    Some(_) => {
+                        cur = par;
+                    }
+                    None => break,
+                }
+            }
+            let mut e = exec_err(
+                "55000",
+                format!(
+                    "cannot alter constraint \"{}\" on relation \"{}\"",
+                    con,
+                    leaf(name)
+                ),
+            );
+            e.detail = Some(format!(
+                "Constraint \"{}\" is derived from constraint \"{}\" of relation \"{}\".",
+                con, anc.0, anc.1
+            ));
+            e.hint = Some("You may alter the constraint it derives from instead.".to_string());
+            return Err(e);
+        }
+    } else if !propagating
+        && let Some(owner) = t
+            .fks
+            .iter()
+            .find(|f| f.ref_clones.iter().any(|(_, nm, _)| nm == con))
+    {
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        let mut e = exec_err(
+            "55000",
+            format!(
+                "cannot alter constraint \"{}\" on relation \"{}\"",
+                con, leaf
+            ),
+        );
+        e.detail = Some(format!(
+            "Constraint \"{}\" is derived from constraint \"{}\" of relation \"{}\".",
+            con, owner.name, leaf
+        ));
+        e.hint = Some("You may alter the constraint it derives from instead.".to_string());
+        return Err(e);
     }
     let mut next = t.clone();
     if let Some(fk) = next.fks.iter_mut().find(|f| f.name == con) {

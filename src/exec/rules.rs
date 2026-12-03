@@ -1686,7 +1686,7 @@ fn materialize_insert_rows(
     with: &[CteDef],
 ) -> Result<InsertSource, ExecError> {
     let base = rule_rel_key(table);
-    let is_view = eng.db.views.contains_key(&base);
+    let is_view = eng.db.find_view(table, ctx.snap, ctx.own).is_some();
     let meta: Option<TableMeta> = if is_view {
         None
     } else {
@@ -1948,7 +1948,7 @@ fn materialize_old_rows(
     let base = rule_rel_key(table);
     let cols = rel_columns(eng, ctx, table)?;
     let qual = alias.clone().unwrap_or_else(|| base.clone());
-    let cands: Vec<Vec<Value>> = if eng.db.views.contains_key(&base) {
+    let cands: Vec<Vec<Value>> = if eng.db.find_view(table, ctx.snap, ctx.own).is_some() {
         scan_view_rows(eng, ctx, table)?
     } else {
         scan_table_rows(eng, ctx, table, &cols)
@@ -2384,7 +2384,6 @@ fn fire_insert_impl(
     returning: &[SelectItem],
     rules: &[RuleDef],
 ) -> Result<ExecResult, ExecError> {
-    let base = rule_rel_key(table);
     let cols = rel_columns(eng, ctx, table)?;
     let instead_exist = rules.iter().any(|r| r.instead);
     let src_rows =
@@ -2443,7 +2442,7 @@ fn fire_insert_impl(
     let inner = if kept.is_empty() {
         None
     } else {
-        let meta: Option<TableMeta> = if eng.db.views.contains_key(&base) {
+        let meta: Option<TableMeta> = if eng.db.find_view(table, ctx.snap, ctx.own).is_some() {
             None
         } else {
             eng.db

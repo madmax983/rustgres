@@ -1248,6 +1248,35 @@ pub(crate) fn catalog_name_oid(name: &str) -> Option<u32> {
     })
 }
 
+/// v2.55: PG19 regclassout prints the unqualified name when the
+/// relation is visible in the current search_path — its schema is
+/// on the path and no earlier path schema holds a same-named
+/// relation — and the schema-qualified name otherwise. Storage
+/// keys are `schema.name` (bare = public).
+pub(crate) fn regclass_display_name(q: &Q, key: &str) -> String {
+    let (schema, leaf) = match key.split_once('.') {
+        Some((s, l)) => (s, l),
+        None => ("public", key),
+    };
+    let path = crate::storage::search_path_schemas();
+    if let Some(pos) = path.iter().position(|s| s == schema) {
+        let key_of = |s: &str| -> String {
+            if s == "public" {
+                leaf.to_string()
+            } else {
+                format!("{s}.{leaf}")
+            }
+        };
+        let shadowed = path[..pos]
+            .iter()
+            .any(|s| q.eng.db.tables.contains_key(&key_of(s)));
+        if !shadowed {
+            return leaf.to_string();
+        }
+    }
+    key.to_string()
+}
+
 pub(crate) fn regclass_display(q: &Q, oid: u32) -> String {
     if oid == 0 {
         return "-".to_string();
@@ -1257,7 +1286,7 @@ pub(crate) fn regclass_display(q: &Q, oid: u32) -> String {
             .iter()
             .any(|t| t.oid == oid && crate::storage::table_visible(t, q.snap, &q.all_xids))
         {
-            return name.clone();
+            return regclass_display_name(q, name);
         }
     }
     // v2.43: session temp tables render by name too (inherit.sql
@@ -1283,7 +1312,7 @@ pub(crate) fn regclass_display(q: &Q, oid: u32) -> String {
         names.sort();
         if let Some(n) = names.get((oid - 60000) as usize) {
             if q.eng.db.find_sequence(n, q.snap, q.own).is_some() {
-                return (*n).clone();
+                return regclass_display_name(q, n);
             }
         }
     }

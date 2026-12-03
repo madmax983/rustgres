@@ -19,18 +19,20 @@ pub(crate) fn exec_create_view(
     matview: bool,
     with_data: bool,
 ) -> Result<ExecResult, ExecError> {
+    // v2.55 finisher: existence is scoped to the TARGET schema
+    // (PG namespace rules) — a same-leaf table or view in another
+    // schema does not block. The visibility-aware find paths cannot
+    // answer this (their suffix fallback resolves cross-schema).
+    let target_schema = create_schema_of(eng, ctx, name);
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    let (table_exists, existing) = relations_in_schema(eng, ctx, &target_schema, leaf);
     // A table by this name blocks the view (Postgres shares the namespace).
-    if eng
-        .db
-        .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
-        .is_some()
-    {
+    if table_exists {
         return Err(exec_err(
             "42P07",
             format!("relation \"{}\" already exists", name),
         ));
     }
-    let existing = eng.db.find_view(name, ctx.snap, ctx.own).is_some();
     if existing && !or_replace {
         return Err(exec_err(
             "42P07",
@@ -393,11 +395,20 @@ pub(crate) fn exec_create_view(
         // v2.21: output collations (runtime-only, not WAL-logged).
         col_collations: new_col_collations,
     };
-    eng.db.views.entry(name.to_string()).or_default().push(def);
-    note_obj_schema(eng, ctx, name, name);
-    ctx.writes.push(WriteOp::CreateView {
-        name: name.to_string(),
-    });
+    // v2.55 finisher: store under the canonical key — the dotted
+    // name when qualified, `schema.name` for a bare name created in
+    // a non-public schema, the bare name for public (mirroring the
+    // table key model). Before this, every view shared the bare key,
+    // so same-leaf views in different schemas collided in one
+    // version list and find_view returned whichever came first.
+    let vkey = if name.contains('.') || target_schema == "public" {
+        name.to_string()
+    } else {
+        format!("{}.{}", target_schema, name)
+    };
+    eng.db.views.entry(vkey.clone()).or_default().push(def);
+    note_obj_schema(eng, ctx, &vkey, name);
+    ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(ExecResult::Command {
         tag: if matview {
             "CREATE MATERIALIZED VIEW".to_string()
@@ -522,6 +533,17 @@ pub(crate) fn drop_view_internal(
     ctx: &mut StmtCtx,
     name: &str,
 ) -> Result<(), ExecError> {
+    // v2.55 finisher: resolve the storage key BEFORE marking the
+    // version dropped — a version dropped by `own` is invisible to
+    // the resolver, so resolving after the mark misses the real key
+    // and falls through to the unique-suffix fallback, recording
+    // some other schema's same-leaf view (whose WAL DropView record
+    // then converts as not-won and the real drop is never logged:
+    // the view resurrects on WAL replay).
+    let vkey = eng
+        .db
+        .resolve_view_key(name, ctx.snap, ctx.own)
+        .unwrap_or_else(|| name.to_string());
     let snapshot = eng
         .db
         .find_view(name, ctx.snap, ctx.own)
@@ -532,10 +554,10 @@ pub(crate) fn drop_view_internal(
         .expect("view still present")
         .dropped_xmax = ctx.own;
     ctx.writes.push(WriteOp::DropView {
-        name: name.to_string(),
+        name: vkey.clone(),
         view: snapshot,
     });
-    forget_obj_schema(eng, ctx, name);
+    forget_obj_schema(eng, ctx, &vkey);
     // v2.19: the view's rules die with it.
     crate::exec::rules::clear_rules(ctx, eng, name);
     Ok(())
@@ -723,13 +745,17 @@ pub(crate) fn mutate_view_def(
         .ok_or_else(|| exec_err("42P01", format!("view \"{}\" does not exist", name)))?
         .clone();
     f(&mut def);
+    // v2.55 finisher: re-store under the view's resolved storage
+    // key, not the written spelling.
+    let vkey = eng
+        .db
+        .resolve_view_key(name, ctx.snap, ctx.own)
+        .unwrap_or_else(|| name.to_string());
     drop_view_internal(eng, ctx, name)?;
     def.created_xmin = ctx.write_xid;
     def.dropped_xmax = 0;
-    eng.db.views.entry(name.to_string()).or_default().push(def);
-    ctx.writes.push(WriteOp::CreateView {
-        name: name.to_string(),
-    });
+    eng.db.views.entry(vkey.clone()).or_default().push(def);
+    ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(())
 }
 
@@ -887,6 +913,11 @@ pub(crate) fn replace_view_def(
         .find_view(name, ctx.snap, ctx.own)
         .ok_or_else(|| exec_err("42P01", format!("view \"{}\" does not exist", name)))?
         .clone();
+    // v2.55 finisher: re-store under the resolved storage key.
+    let vkey = eng
+        .db
+        .resolve_view_key(name, ctx.snap, ctx.own)
+        .unwrap_or_else(|| name.to_string());
     drop_view_internal(eng, ctx, name)?;
     let mut def = old;
     if let Some(q) = query {
@@ -897,10 +928,8 @@ pub(crate) fn replace_view_def(
     }
     def.created_xmin = ctx.write_xid;
     def.dropped_xmax = 0;
-    eng.db.views.entry(name.to_string()).or_default().push(def);
-    ctx.writes.push(WriteOp::CreateView {
-        name: name.to_string(),
-    });
+    eng.db.views.entry(vkey.clone()).or_default().push(def);
+    ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(())
 }
 

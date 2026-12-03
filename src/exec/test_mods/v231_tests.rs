@@ -366,6 +366,7 @@ fn v231_fk_codec_roundtrip() {
         ref_period_col: Some("valid_at".to_string()),
         on_delete_no_action: true,
         on_update_no_action: true,
+        ref_clones: Vec::new(),
     };
     // period only
     t.fks.push(base.clone());

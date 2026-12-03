@@ -1109,6 +1109,34 @@ pub(crate) fn ri_validate_function_privs(
     Ok(())
 }
 
+/// v2.55: the FK's referenced column names for a whole partition
+/// tree walk. The names come from the referenced ROOT's primary
+/// key; resolving them per tree table fails 42830 on attached
+/// partitions that carry no pkey clone of their own (fkpart3's
+/// pk2/pk4/pk5). Positions are still computed per table from the
+/// names, so differing leaf column layouts stay correct.
+fn tree_ref_cols(tables: &[(String, &Table)], fk: &FkDef) -> Result<Vec<String>, ExecError> {
+    if !fk.ref_cols.is_empty() {
+        return Ok(fk.ref_cols.clone());
+    }
+    for (_, t) in tables {
+        let m = TableMeta::of(t);
+        if m.pkey.is_some() {
+            return fk_ref_cols(&m, fk);
+        }
+    }
+    match tables.first() {
+        Some((_, t)) => fk_ref_cols(&TableMeta::of(t), fk),
+        None => Err(exec_err(
+            "42830",
+            format!(
+                "there is no primary key for referenced table \"{}\"",
+                fk.ref_table
+            ),
+        )),
+    }
+}
+
 /// v2.06: does a visible row carrying `key` in the FK's referenced
 /// columns exist in the referenced table — OR IN ANY OF ITS PARTITION
 /// DESCENDANTS? A partitioned parent's own row store is always empty
@@ -1146,9 +1174,8 @@ pub(crate) fn fk_parent_key_exists(
         }
         tables.push((name, t));
     }
+    let ref_cols = tree_ref_cols(&tables, fk)?;
     for (name, t) in &tables {
-        let meta = TableMeta::of(t);
-        let ref_cols = fk_ref_cols(&meta, fk)?;
         let pos: Vec<usize> = ref_cols
             .iter()
             .map(|c| t.column_index(c).expect("fk ref cols validated at DDL"))
@@ -1211,9 +1238,8 @@ pub(crate) fn fk_parent_key_count_excluding(
         tables.push((name, t));
     }
     let mut count = 0usize;
+    let ref_cols = tree_ref_cols(&tables, fk)?;
     for (name, t) in &tables {
-        let meta = TableMeta::of(t);
-        let ref_cols = fk_ref_cols(&meta, fk)?;
         let pos: Vec<usize> = ref_cols
             .iter()
             .map(|c| t.column_index(c).expect("fk ref cols validated at DDL"))
@@ -1288,6 +1314,7 @@ pub(crate) fn fk_period_covered(
     for v in extra_periods {
         add(&mut union, v);
     }
+    let mut tables: Vec<(String, &Table)> = Vec::new();
     let mut stack = vec![fk.ref_table.clone()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(name) = stack.pop() {
@@ -1302,8 +1329,10 @@ pub(crate) fn fk_period_covered(
                 stack.push(c.clone());
             }
         }
-        let meta = TableMeta::of(t);
-        let ref_cols = fk_ref_cols(&meta, fk)?;
+        tables.push((name, t));
+    }
+    let ref_cols = tree_ref_cols(&tables, fk)?;
+    for (name, t) in &tables {
         let pos: Vec<usize> = ref_cols
             .iter()
             .map(|c| t.column_index(c).expect("fk ref cols validated at DDL"))
@@ -1608,6 +1637,375 @@ pub(crate) fn check_fk_child_row_pv(
         }
     }
     Ok(())
+}
+
+/// v2.55: PG19's per-relation constraint namespace: every constraint
+/// name on the table (checks, uniques, pkey, FKs and their
+/// referenced-side clone names). Clone names are uniquified against
+/// it (tablecmds.c ConstraintNameIsUsed via pg_constraint).
+fn constraint_namespace(t: &Table) -> std::collections::HashSet<String> {
+    let mut ns = std::collections::HashSet::new();
+    for c in &t.checks {
+        ns.insert(c.name.clone());
+    }
+    for u in &t.uniques {
+        ns.insert(u.name.clone());
+    }
+    if let Some(p) = &t.pkey {
+        ns.insert(p.name.clone());
+    }
+    for f in &t.fks {
+        ns.insert(f.name.clone());
+        for (_, nm, _) in &f.ref_clones {
+            ns.insert(nm.clone());
+        }
+    }
+    ns
+}
+
+fn uniquified_name(ns: &mut std::collections::HashSet<String>, base: &str) -> String {
+    if ns.insert(base.to_string()) {
+        return base.to_string();
+    }
+    for i in 1.. {
+        let cand = format!("{base}_{i}");
+        if ns.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
+/// v2.55: DFS pre-order over the partition subtree rooted at `key`
+/// (excluding `key` itself), in stored children order.
+fn partition_subtree(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    key: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(t) = eng.db.find_table(key, snap, &[own], session) {
+        if let Some(pi) = &t.partition {
+            for c in pi.children.iter().rev() {
+                stack.push(c.clone());
+            }
+        }
+    }
+    while let Some(k) = stack.pop() {
+        out.push(k.clone());
+        if let Some(t) = eng.db.find_table(&k, snap, &[own], session) {
+            if let Some(pi) = &t.partition {
+                for c in pi.children.iter().rev() {
+                    stack.push(c.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// v2.55: name of the referenced-side clone `fk` carries for
+/// partition `part_key` (the FK's own name when `part_key` is the
+/// referenced root).
+fn ref_clone_name(fk: &FkDef, root_key: &str, part_key: &str) -> Option<String> {
+    if part_key == root_key {
+        return Some(fk.name.clone());
+    }
+    fk.ref_clones
+        .iter()
+        .find(|(p, _, _)| p == part_key)
+        .map(|(_, n, _)| n.clone())
+}
+
+/// v2.55: compute the full referenced-side clone set for `fk` over
+/// the referenced tree as it currently stands (FK creation time,
+/// PG19 addFkRecurseReferenced): every partition gets a clone named
+/// by uniquifying the FK's name against the referencing table's
+/// namespace; a clone's parent is the clone of its parent partition.
+pub(crate) fn compute_ref_clones(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    namespace: &mut std::collections::HashSet<String>,
+    fk: &FkDef,
+) -> Vec<(String, String, String)> {
+    let root_key = eng.db.table_storage_key(&fk.ref_table);
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    // (partition key, parent partition key) in DFS pre-order.
+    let mut assigned: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    assigned.insert(root_key.clone(), fk.name.clone());
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut stack: Vec<(String, String)> = Vec::new();
+    if let Some(t) = eng.db.find_table(&root_key, snap, &[own], session) {
+        if let Some(pi) = &t.partition {
+            for c in pi.children.iter().rev() {
+                stack.push((c.clone(), root_key.clone()));
+            }
+        }
+    }
+    while let Some((k, par)) = stack.pop() {
+        order.push((k.clone(), par.clone()));
+        if let Some(t) = eng.db.find_table(&k, snap, &[own], session) {
+            if let Some(pi) = &t.partition {
+                for c in pi.children.iter().rev() {
+                    stack.push((c.clone(), k.clone()));
+                }
+            }
+        }
+    }
+    for (k, par) in order {
+        let nm = uniquified_name(namespace, &fk.name);
+        let parent_nm = assigned
+            .get(&par)
+            .cloned()
+            .unwrap_or_else(|| fk.name.clone());
+        assigned.insert(k.clone(), nm.clone());
+        out.push((k, nm, parent_nm));
+    }
+    out
+}
+
+/// v2.55: version-commit a table mutation under its exact storage
+/// key. commit_table_version re-resolves the name through the
+/// search path, which can land on a different entry when bare and
+/// schema-qualified spellings coexist (the fkpart9 ref split); the
+/// ref-clone maintenance already knows the exact map key.
+fn commit_table_key(eng: &mut Engine, ctx: &mut StmtCtx, key: &str, prev: Table, mut next: Table) {
+    next.created_xmin = ctx.own;
+    next.dropped_xmax = 0;
+    let Some(versions) = eng.db.tables.get_mut(key) else {
+        return;
+    };
+    let Some(old_live) = versions
+        .iter_mut()
+        .find(|t| crate::storage::table_visible(t, ctx.snap, &ctx.all_xids))
+    else {
+        return;
+    };
+    old_live.dropped_xmax = ctx.own;
+    next.rows = std::mem::take(&mut old_live.rows);
+    next.rebuild_row_index();
+    old_live.rebuild_row_index();
+    versions.push(next);
+    ctx.writes.push(crate::storage::WriteOp::AlterTable {
+        name: key.to_string(),
+        prev,
+        renamed_to: None,
+        rewrite_rows: false,
+    });
+}
+
+/// v2.55: fill in ref_clones for every top (is_local) FK on `table`
+/// whose referenced tree has partitions. Called after CREATE TABLE
+/// and ADD CONSTRAINT install an FK.
+pub(crate) fn init_ref_clones_for_table(eng: &mut Engine, ctx: &mut StmtCtx, table: &str) {
+    let Some(t) = eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        .cloned()
+    else {
+        return;
+    };
+    if !t.fks.iter().any(|f| f.is_local && f.ref_clones.is_empty()) {
+        return;
+    }
+    let mut ns = constraint_namespace(&t);
+    let mut next = t.clone();
+    let mut changed = false;
+    for f in next.fks.iter_mut() {
+        if f.is_local && f.ref_clones.is_empty() {
+            let clones = compute_ref_clones(eng, ctx.snap, ctx.own, ctx.session, &mut ns, f);
+            if !clones.is_empty() {
+                f.ref_clones = clones;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        // Locate the exact map key by oid (the name may resolve to a
+        // sibling entry when spellings coexist).
+        let key = eng
+            .db
+            .tables
+            .iter()
+            .find(|(_, vs)| {
+                vs.iter().any(|v| {
+                    v.oid == t.oid && crate::storage::table_visible(v, ctx.snap, &ctx.all_xids)
+                })
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(key) = key {
+            commit_table_key(eng, ctx, &key, t, next);
+        }
+    }
+}
+
+/// v2.55: a partition was just linked under `parent_key`: extend
+/// every FK whose referenced subtree contains the new partition
+/// with clones for its subtree (PG19 CloneFkReferenced at ATTACH /
+/// PARTITION OF). The subtree root's clone takes its supplied name
+/// from its parent partition's clone; pre-existing descendants take
+/// the FK's own name (the attach-batch rule).
+pub(crate) fn extend_ref_clones_for_attach(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    child_key: &str,
+    parent_key: &str,
+) {
+    // Candidate (table key, fk index) pairs: FKs whose referenced
+    // root is an ancestor-or-self of the parent partition.
+    let mut targets: Vec<(String, usize)> = Vec::new();
+    for (tkey, versions) in &eng.db.tables {
+        let Some(t) = versions
+            .iter()
+            .find(|v| crate::storage::table_visible(v, ctx.snap, &ctx.all_xids))
+        else {
+            continue;
+        };
+        for (i, f) in t.fks.iter().enumerate() {
+            if !f.is_local {
+                continue;
+            }
+            let root_key = eng.db.table_storage_key(&f.ref_table);
+            // Is parent_key inside root_key's subtree (or root itself)?
+            let mut cur = parent_key.to_string();
+            let mut hit = cur == root_key;
+            for _ in 0..10_000 {
+                if hit {
+                    break;
+                }
+                match eng
+                    .db
+                    .find_table(&cur, ctx.snap, &ctx.all_xids, ctx.session)
+                    .and_then(|x| x.partition.as_ref())
+                    .and_then(|p| p.parent.clone())
+                {
+                    Some(par) => {
+                        cur = eng.db.table_storage_key(&par);
+                        hit = cur == root_key;
+                    }
+                    None => break,
+                }
+            }
+            if hit {
+                targets.push((tkey.clone(), i));
+            }
+        }
+    }
+    for (tkey, fi) in targets {
+        let Some(t) = eng
+            .db
+            .find_table(&tkey, ctx.snap, &ctx.all_xids, ctx.session)
+            .cloned()
+        else {
+            continue;
+        };
+        let fk = t.fks[fi].clone();
+        let root_key = eng.db.table_storage_key(&fk.ref_table);
+        if fk.ref_clones.iter().any(|(p, _, _)| p == child_key) {
+            continue;
+        }
+        let Some(supplied) = ref_clone_name(&fk, &root_key, parent_key) else {
+            continue;
+        };
+        let mut ns = constraint_namespace(&t);
+        let mut new_clones: Vec<(String, String, String)> = Vec::new();
+        let mut assigned: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let nm = uniquified_name(&mut ns, &supplied);
+        assigned.insert(child_key.to_string(), nm.clone());
+        new_clones.push((child_key.to_string(), nm, supplied.clone()));
+        // Pre-existing descendants of the attached subtree root:
+        // supplied = the FK's name; parent = parent partition's clone.
+        let mut stack: Vec<(String, String)> = Vec::new();
+        if let Some(ct) = eng
+            .db
+            .find_table(child_key, ctx.snap, &ctx.all_xids, ctx.session)
+        {
+            if let Some(pi) = &ct.partition {
+                for c in pi.children.iter().rev() {
+                    stack.push((c.clone(), child_key.to_string()));
+                }
+            }
+        }
+        let mut order: Vec<(String, String)> = Vec::new();
+        while let Some((k, par)) = stack.pop() {
+            order.push((k.clone(), par.clone()));
+            if let Some(ct) = eng.db.find_table(&k, ctx.snap, &ctx.all_xids, ctx.session) {
+                if let Some(pi) = &ct.partition {
+                    for c in pi.children.iter().rev() {
+                        stack.push((c.clone(), k.clone()));
+                    }
+                }
+            }
+        }
+        for (k, par) in order {
+            if fk.ref_clones.iter().any(|(p, _, _)| p == &k)
+                || new_clones.iter().any(|(p, _, _)| p == &k)
+            {
+                continue;
+            }
+            let cnm = uniquified_name(&mut ns, &fk.name);
+            let parent_nm = assigned
+                .get(&par)
+                .cloned()
+                .or_else(|| ref_clone_name(&fk, &root_key, &par))
+                .unwrap_or_else(|| fk.name.clone());
+            assigned.insert(k.clone(), cnm.clone());
+            new_clones.push((k, cnm, parent_nm));
+        }
+        if new_clones.is_empty() {
+            continue;
+        }
+        let mut next = t.clone();
+        next.fks[fi].ref_clones.extend(new_clones);
+        commit_table_key(eng, ctx, &tkey, t, next);
+    }
+}
+
+/// v2.55: a partition subtree was unlinked (DETACH or DROP): remove
+/// every FK clone pointing into it (PG19 drops the clone constraint
+/// rows with the partition's departure).
+pub(crate) fn prune_ref_clones_for_detach(eng: &mut Engine, ctx: &mut StmtCtx, child_key: &str) {
+    let mut subtree: std::collections::HashSet<String> =
+        partition_subtree(eng, ctx.snap, ctx.own, ctx.session, child_key)
+            .into_iter()
+            .collect();
+    subtree.insert(child_key.to_string());
+    let mut targets: Vec<(String, usize)> = Vec::new();
+    for (tkey, versions) in &eng.db.tables {
+        let Some(t) = versions
+            .iter()
+            .find(|v| crate::storage::table_visible(v, ctx.snap, &ctx.all_xids))
+        else {
+            continue;
+        };
+        for (i, f) in t.fks.iter().enumerate() {
+            if f.ref_clones.iter().any(|(p, _, _)| subtree.contains(p)) {
+                targets.push((tkey.clone(), i));
+            }
+        }
+    }
+    for (tkey, fi) in targets {
+        let Some(t) = eng
+            .db
+            .find_table(&tkey, ctx.snap, &ctx.all_xids, ctx.session)
+            .cloned()
+        else {
+            continue;
+        };
+        let mut next = t.clone();
+        next.fks[fi]
+            .ref_clones
+            .retain(|(p, _, _)| !subtree.contains(p));
+        if next.fks[fi].ref_clones.len() != t.fks[fi].ref_clones.len() {
+            commit_table_key(eng, ctx, &tkey, t, next);
+        }
+    }
 }
 
 /// Every (child table, FK) pair in the database whose referenced table is
@@ -1975,6 +2373,13 @@ pub(crate) fn plan_fk_cascade(
     changed: &[(u64, Row, Option<Row>)],
     depth: u8,
     out: &mut FkCascade,
+    // v2.55: cross-partition moves among `changed`: row id ->
+    // destination leaf. A move whose destination lies OUTSIDE an
+    // FK's referenced relation is a DELETE from that relation
+    // (PG19: the leaf's delete-side RI triggers fire), so the
+    // ON DELETE action applies; a move staying inside the
+    // referenced relation keeps ON UPDATE semantics.
+    move_dsts: &[(u64, String)],
 ) -> Result<(), ExecError> {
     if depth > 16 {
         return Err(exec_err(
@@ -2019,7 +2424,17 @@ pub(crate) fn plan_fk_cascade(
             )?;
             continue;
         }
-        let ref_cols = fk_ref_cols(parent_meta, &fk)?;
+        // v2.55: the caller plans per source LEAF; an attached leaf
+        // may carry no pkey clone, so fall back to the referenced
+        // root's meta for the column NAMES (positions stay leaf-local).
+        let ref_cols = if fk.ref_cols.is_empty() && parent_meta.pkey.is_none() {
+            match eng.db.find_table(&fk.ref_table, snap, &[own], session) {
+                Some(rt) => fk_ref_cols(&TableMeta::of(rt), &fk)?,
+                None => fk_ref_cols(parent_meta, &fk)?,
+            }
+        } else {
+            fk_ref_cols(parent_meta, &fk)?
+        };
         let parent_pos: Vec<usize> = ref_cols
             .iter()
             .map(|c| {
@@ -2046,7 +2461,33 @@ pub(crate) fn plan_fk_cascade(
             })
             .collect();
         for (pid, old_values, new_values) in changed {
-            let _ = pid;
+            // v2.55: a cross-partition move out of this FK's
+            // referenced relation plans as a DELETE (see the
+            // move_dsts parameter note).
+            let moved_out = new_values.is_some() && {
+                match move_dsts.iter().find(|(id, _)| id == pid) {
+                    Some((_, dst)) => {
+                        let ref_key = eng.db.table_storage_key(&fk.ref_table);
+                        let mut cur = Some(eng.db.table_storage_key(dst));
+                        let mut inside = false;
+                        while let Some(k) = cur {
+                            if k == ref_key {
+                                inside = true;
+                                break;
+                            }
+                            cur = eng
+                                .db
+                                .find_table(&k, snap, &[own], session)
+                                .and_then(|t| t.partition.as_ref())
+                                .and_then(|p| p.parent.as_ref())
+                                .map(|pn| eng.db.table_storage_key(pn));
+                        }
+                        !inside
+                    }
+                    None => false,
+                }
+            };
+            let new_values: Option<&Row> = if moved_out { None } else { new_values.as_ref() };
             let old_key: Vec<Value> = parent_pos.iter().map(|&i| old_values[i].clone()).collect();
             let new_key: Option<Vec<Value>> = new_values
                 .as_ref()
@@ -2239,6 +2680,7 @@ pub(crate) fn plan_fk_cascade(
                                 &[(cid, base_row.clone(), Some(nv))],
                                 depth + 1,
                                 out,
+                                move_dsts,
                             )?;
                         } else {
                             // ON DELETE CASCADE.
@@ -2256,6 +2698,7 @@ pub(crate) fn plan_fk_cascade(
                                 &[(cid, base_row.clone(), None)],
                                 depth + 1,
                                 out,
+                                move_dsts,
                             )?;
                         }
                     }
@@ -2286,7 +2729,23 @@ pub(crate) fn plan_fk_cascade(
                                 FkAction::SetNull => Value::Null,
                                 _ => {
                                     let (cname, ctype) = &child_meta.columns[ci];
-                                    match &child_meta.defaults[ci] {
+                                    // v2.55: SET DEFAULT on a partition
+                                    // leaf uses the nearest ancestor's
+                                    // default when the leaf column has
+                                    // none (PG19: fk_partitioned_fk_3's
+                                    // row takes fk_partitioned_fk's
+                                    // 2501/142857 defaults).
+                                    let dflt = child_meta.defaults[ci].clone().or_else(|| {
+                                        partition_ancestor_default(
+                                            eng,
+                                            snap,
+                                            own,
+                                            session,
+                                            &child_table,
+                                            cname,
+                                        )
+                                    });
+                                    match &dflt {
                                         Some(d) => eval_default(
                                             eng, snap, own, session, role, d, ctype, cname,
                                         )?,
@@ -2390,6 +2849,7 @@ pub(crate) fn plan_fk_cascade(
                             &[(cid, base_row.clone(), Some(nv))],
                             depth + 1,
                             out,
+                            move_dsts,
                         )?;
                     }
                 }
@@ -2402,6 +2862,32 @@ pub(crate) fn plan_fk_cascade(
 /// v2.15: the leaf a cascaded update's new image belongs to. For a
 /// row in a partition leaf, route the new image from the tree root;
 /// a non-partitioned table (or a root) keeps the row in place.
+/// v2.55: the default for `col` from the nearest partition ancestor
+/// of `table` that defines one (PG19 SET DEFAULT on a partition row
+/// uses the partitioned table's defaults when the leaf has none).
+fn partition_ancestor_default(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    table: &str,
+    col: &str,
+) -> Option<DefaultExpr> {
+    let mut cur = table.to_string();
+    for _ in 0..10_000 {
+        let t = eng.db.find_table(&cur, snap, &[own], session)?;
+        let parent = t.partition.as_ref().and_then(|p| p.parent.clone())?;
+        let pt = eng.db.find_table(&parent, snap, &[own], session)?;
+        if let Some(pos) = pt.columns.iter().position(|(n, _)| n == col) {
+            if let Some(d) = &pt.defaults[pos] {
+                return Some(d.clone());
+            }
+        }
+        cur = parent;
+    }
+    None
+}
+
 fn cascade_dest_leaf(
     eng: &mut Engine,
     ctx: &mut StmtCtx,

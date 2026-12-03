@@ -3373,6 +3373,66 @@ pub(crate) fn create_schema_of(eng: &Engine, ctx: &StmtCtx, name: &str) -> Strin
     "public".to_string()
 }
 
+/// v2.55 finisher: the schema a storage key lives in — the dotted
+/// prefix when present, else the obj_schema attribution, else
+/// public (the historical bare-key default).
+pub(crate) fn schema_of_key(eng: &Engine, key: &str) -> String {
+    if let Some((sch, _)) = key.rsplit_once('.') {
+        return sch.to_string();
+    }
+    eng.db
+        .obj_schema
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| "public".to_string())
+}
+
+/// v2.55 finisher: does a table or view named `leaf` exist in
+/// `schema`? PG's CREATE / RENAME existence checks are scoped to
+/// ONE namespace — a same-leaf relation in another schema must not
+/// block (create_view.sql keeps tt1 in public and in
+/// temp_view_test at once, and renames a public table to tt1 while
+/// temp_view_test.tt1 lives). The visibility-aware find paths
+/// cannot answer this: their unique-suffix fallback resolves
+/// cross-schema. Checks the canonical dotted key plus the legacy
+/// bare key when its attribution names this schema.
+pub(crate) fn relations_in_schema(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    schema: &str,
+    leaf: &str,
+) -> (bool, bool) {
+    let dotted = format!("{}.{}", schema, leaf);
+    let bare_counts = schema_of_key(eng, leaf) == schema;
+    let table_hit = |key: &str| {
+        eng.db.tables.get(key).is_some_and(|vs| {
+            vs.iter()
+                .any(|t| crate::storage::table_visible(t, ctx.snap, &ctx.all_xids))
+        })
+    };
+    let view_hit = |key: &str| {
+        eng.db.views.get(key).is_some_and(|vs| {
+            vs.iter()
+                .any(|v| crate::storage::view_visible(v, ctx.snap, ctx.own))
+        })
+    };
+    (
+        table_hit(&dotted) || (bare_counts && table_hit(leaf)),
+        view_hit(&dotted) || (bare_counts && view_hit(leaf)),
+    )
+}
+
+/// Combined form of [`relations_in_schema`].
+pub(crate) fn relation_exists_in_schema(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    schema: &str,
+    leaf: &str,
+) -> bool {
+    let (t, v) = relations_in_schema(eng, ctx, schema, leaf);
+    t || v
+}
+
 /// Record object -> schema attribution for a freshly created object
 /// (transactional via WriteOp::ObjSchemaSet).
 pub(crate) fn note_obj_schema(eng: &mut Engine, ctx: &mut StmtCtx, key: &str, written_name: &str) {
@@ -3718,11 +3778,12 @@ pub(crate) fn exec_cluster(
             .map(|p| p.is_partitioned)
             .unwrap_or(false);
         if let Some(ix) = index {
+            // v2.55 finisher: resolve through find_index — the raw
+            // map get missed indexes keyed under the owning table's
+            // schema (CLUSTER t USING t_pkey in fast_default).
             let idef = eng
                 .db
-                .indexes
-                .get(ix)
-                .filter(|i| crate::storage::index_visible(&i.def, ctx.snap, &[ctx.own]))
+                .find_index(ix, ctx.snap, &ctx.all_xids)
                 .map(|i| i.def.clone());
             let idef = match idef {
                 Some(d) => d,
@@ -3733,7 +3794,13 @@ pub(crate) fn exec_cluster(
                     ));
                 }
             };
-            if idef.table != *n {
+            // Compare in storage-key space: IndexDef.table is the
+            // creating statement's spelling, `n` is this one's.
+            let want_key = eng
+                .db
+                .resolve_table_key(n, ctx.snap, &ctx.all_xids)
+                .unwrap_or_else(|| eng.db.table_storage_key(n));
+            if eng.db.table_storage_key(&idef.table) != want_key {
                 return Err(exec_err(
                     "42704",
                     format!("\"{}\" is not an index for table \"{}\"", ix, n),

@@ -25124,6 +25124,21 @@ pub fn encode_constraints(t: &crate::storage::Table) -> String {
             out.push_str(if f.on_update_no_action { " 1" } else { " 0" });
             out.push(')');
         }
+        // v2.55: optional (clones (part name parent)...) section —
+        // the referenced-side pg_constraint clones.
+        if !f.ref_clones.is_empty() {
+            out.push_str(" (clones");
+            for (part, nm, par) in &f.ref_clones {
+                out.push_str(" (");
+                sexpr_escape(part, &mut out);
+                out.push(' ');
+                sexpr_escape(nm, &mut out);
+                out.push(' ');
+                sexpr_escape(par, &mut out);
+                out.push(')');
+            }
+            out.push(')');
+        }
         out.push(')');
     }
     out.push_str(")");
@@ -25980,7 +25995,10 @@ pub fn decode_constraints(s: &str) -> Result<DecodedConstraints, String> {
             }
             p.close()
         };
-        if !sexpr_is_close(&mut p) {
+        // v2.55: the optional sections (actcols / period / clones)
+        // are read by a dispatch loop — any subset may be present.
+        let mut ref_clones: Vec<(String, String, String)> = Vec::new();
+        while !sexpr_is_close(&mut p) {
             p.open()?;
             let head = p.atom()?;
             if head == "actcols" {
@@ -26001,19 +26019,6 @@ pub fn decode_constraints(s: &str) -> Result<DecodedConstraints, String> {
                 on_delete_cols = read_list(&mut p)?;
                 on_update_cols = read_list(&mut p)?;
                 p.close()?;
-                if !sexpr_is_close(&mut p) {
-                    p.open()?;
-                    if p.atom()? != "period" {
-                        return Err("bad fk period head".into());
-                    }
-                    read_period(
-                        &mut p,
-                        &mut period_col,
-                        &mut ref_period_col,
-                        &mut on_delete_no_action,
-                        &mut on_update_no_action,
-                    )?;
-                }
             } else if head == "period" {
                 read_period(
                     &mut p,
@@ -26022,6 +26027,16 @@ pub fn decode_constraints(s: &str) -> Result<DecodedConstraints, String> {
                     &mut on_delete_no_action,
                     &mut on_update_no_action,
                 )?;
+            } else if head == "clones" {
+                while !sexpr_is_close(&mut p) {
+                    p.open()?;
+                    let part = p.atom()?;
+                    let nm = p.atom()?;
+                    let par = p.atom()?;
+                    p.close()?;
+                    ref_clones.push((part, nm, par));
+                }
+                p.close()?;
             } else {
                 return Err("bad fk section head".into());
             }
@@ -26046,6 +26061,7 @@ pub fn decode_constraints(s: &str) -> Result<DecodedConstraints, String> {
             ref_period_col,
             on_delete_no_action,
             on_update_no_action,
+            ref_clones,
         });
     }
     p.close()?;

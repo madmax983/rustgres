@@ -1518,16 +1518,30 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
                 why
             ))
         };
+        // v2.55 finisher: the def's table name is the spelling the
+        // CREATE INDEX statement used, which is not always the
+        // storage key (schema-qualified tables since v2.55) —
+        // resolve it, or a checkpoint holding such an index refuses
+        // to load ("no such table" on a live table). An index whose
+        // table has NO live version in the image is catalog debris
+        // (its table was dropped; the index could only have been
+        // written live through the pre-fix DropIndex replay skip) —
+        // skip it instead of refusing to start: it is unreachable
+        // either way, and the refusal bricks the whole data dir.
+        let tkey = eng.db.table_storage_key(&table);
+        let live_version = eng
+            .db
+            .tables
+            .get(&tkey)
+            .and_then(|vs| vs.iter().find(|t| t.dropped_xmax == 0));
+        let Some(t) = live_version else {
+            eprintln!(
+                "checkpoint load: skipping index \"{}\" on dropped table \"{}\"",
+                name, table
+            );
+            continue;
+        };
         let ix: Index = {
-            let versions = eng
-                .db
-                .tables
-                .get(&table)
-                .ok_or_else(|| bad_idx(format!("no such table \"{}\"", table)))?;
-            let t = versions
-                .iter()
-                .find(|t| t.dropped_xmax == 0)
-                .ok_or_else(|| bad_idx(format!("no live version of table \"{}\"", table)))?;
             let mut cols = Vec::with_capacity(col_names.len());
             let mut any_expr = false;
             for (i, c) in col_names.iter().enumerate() {

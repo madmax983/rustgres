@@ -1516,6 +1516,7 @@ pub(crate) fn exec_merge(
                     changed,
                     0,
                     &mut cascade,
+                    &[],
                 )?;
             }
             apply_fk_cascade(eng, ctx, cascade)?;

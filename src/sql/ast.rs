@@ -2744,6 +2744,16 @@ pub struct FkDef {
     pub on_delete_no_action: bool,
     /// v2.31: same for ON UPDATE.
     pub on_update_no_action: bool,
+    /// v2.55: PG19's referenced-side constraint clones
+    /// (addFkRecurseReferenced): one pg_constraint row per partition
+    /// of the referenced tree, all with conrelid = THIS table. Each
+    /// entry is (referenced partition storage key, clone name,
+    /// parent clone name) — the parent clone name is this FK's name
+    /// for direct partitions of the referenced root, else the clone
+    /// name assigned to the parent partition. Only the top
+    /// (is_local) FK of a family carries these; maintained at FK
+    /// creation and on ATTACH/DETACH of referenced partitions.
+    pub ref_clones: Vec<(String, String, String)>,
 }
 
 /// v0.9: the full schema of a CREATE TABLE: columns plus constraints.
@@ -3631,6 +3641,7 @@ impl ParsedFkTail {
             ref_period_col: self.ref_period_col,
             on_delete_no_action: self.on_delete_no_action,
             on_update_no_action: self.on_update_no_action,
+            ref_clones: Vec::new(),
         }
     }
 }
@@ -3753,6 +3764,10 @@ pub(crate) fn pg_fk_auto_name(
         }
         out
     }
+    // v2.55: PG names constraints after the bare relation name —
+    // a schema-qualified storage key must not leak into the name
+    // ("fkpart1.fk_part_a_fkey" for fkpart1.fk_part's auto FK).
+    let table = table.rsplit('.').next().unwrap_or(table);
     // The addition itself is capped at 63 chars by PG.
     let addition = trunc(&cols.join("_"), 63);
     let make = |suffix: &str| -> String {
@@ -3871,7 +3886,11 @@ pub(crate) fn def_add_pkey(
             }
             n.clone()
         }
-        None => choose_auto_name(def, &format!("{}_pkey", table)),
+        // v2.55: auto names use the bare relation name.
+        None => choose_auto_name(
+            def,
+            &format!("{}_pkey", table.rsplit('.').next().unwrap_or(table)),
+        ),
     };
     if !defer_col_check {
         for c in cols {
@@ -3935,7 +3954,7 @@ pub(crate) fn def_add_unique(
             def,
             &format!(
                 "{}_{}_key",
-                table,
+                table.rsplit('.').next().unwrap_or(table),
                 cols.iter()
                     .chain(include.iter())
                     .cloned()
@@ -3989,7 +4008,7 @@ pub(crate) fn def_add_excl(
             def,
             &format!(
                 "{}_{}_excl",
-                table,
+                table.rsplit('.').next().unwrap_or(table),
                 excl.elems
                     .iter()
                     .map(|e| excl_elem_name_part(&e.expr))
@@ -4026,7 +4045,14 @@ pub(crate) fn def_add_check(
             }
             n.clone()
         }
-        None => choose_auto_name(def, &format!("{}_{}_check", table, col)),
+        None => choose_auto_name(
+            def,
+            &format!(
+                "{}_{}_check",
+                table.rsplit('.').next().unwrap_or(table),
+                col
+            ),
+        ),
     };
     // CHECK expressions may only reference this table's columns.
     let mut refs = Vec::new();
@@ -4210,7 +4236,11 @@ pub(crate) fn build_table_def(
                             // so later ADD PRIMARY KEY / ADD
                             // CONSTRAINT / SET NOT NULL can see it.
                             def.checks.push(CheckDef {
-                                name: format!("{}_{}_not_null", table, c.name),
+                                name: format!(
+                                    "{}_{}_not_null",
+                                    table.rsplit('.').next().unwrap_or(table),
+                                    c.name
+                                ),
                                 expr: Expr::IsNull {
                                     expr: Box::new(Expr::Column {
                                         table: None,
@@ -4470,9 +4500,13 @@ pub(crate) fn build_table_def(
                                 )));
                             }
                             def.checks.push(CheckDef {
-                                name: con_name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{}_{}_not_null", table, col)),
+                                name: con_name.clone().unwrap_or_else(|| {
+                                    format!(
+                                        "{}_{}_not_null",
+                                        table.rsplit('.').next().unwrap_or(table),
+                                        col
+                                    )
+                                }),
                                 expr: Expr::IsNull {
                                     expr: Box::new(Expr::Column {
                                         table: None,

@@ -445,6 +445,9 @@ mod v252_partition_join_tests;
 #[path = "test_mods/v253_timestamptz_tests.rs"]
 mod v253_timestamptz_tests;
 #[cfg(test)]
+#[path = "test_mods/v255_tests.rs"]
+mod v255_tests;
+#[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;
 

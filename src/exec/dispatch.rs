@@ -162,7 +162,31 @@ pub(crate) fn execute_inner(
                     "ON COMMIT can only be used on temporary tables".to_string(),
                 ));
             }
+            // v2.55: PG19 namespace.c — an unqualified relation name
+            // is created in the current creation schema (the first
+            // existing schema of the search_path). When that schema
+            // is not public, the table's storage key is qualified
+            // with it (the engine's per-schema namespace model), so
+            // same-named tables in different schemas coexist.
+            let qualified;
+            let name = if !*temp && !name.contains('.') {
+                let sch = create_schema_of(eng, ctx, name);
+                if sch != "public" {
+                    qualified = format!("{}.{}", sch, name);
+                    &qualified
+                } else {
+                    name
+                }
+            } else {
+                name
+            };
             let r = exec_create(eng, ctx, name, def, *temp);
+            // v2.55: an FK installed by CREATE TABLE over an already
+            // partitioned referenced table gets its referenced-side
+            // pg_constraint clones now.
+            if r.is_ok() && !*temp {
+                crate::exec::constraint::init_ref_clones_for_table(eng, ctx, name);
+            }
             // v2.49: record the temp table's ON COMMIT action
             // (DELETE ROWS / DROP) for the commit hook in server.rs.
             if r.is_ok() && *temp && *on_commit >= 2 {
@@ -200,6 +224,20 @@ pub(crate) fn execute_inner(
                     "ON COMMIT can only be used on temporary tables".to_string(),
                 ));
             }
+            // v2.55: creation-schema qualification, as for
+            // CREATE TABLE (see the CreateTable arm).
+            let qualified;
+            let name = if !*temp && !name.contains('.') {
+                let sch = create_schema_of(eng, ctx, name);
+                if sch != "public" {
+                    qualified = format!("{}.{}", sch, name);
+                    &qualified
+                } else {
+                    name
+                }
+            } else {
+                name
+            };
             let r = exec_create_table_as(
                 eng,
                 ctx,

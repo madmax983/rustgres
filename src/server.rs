@@ -2927,7 +2927,16 @@ fn install_current_of(session: &Session, stmt: &Stmt) -> Result<(), ExecError> {
     let Some(Some((cap_table, off))) = cur.tids.get(cur.pos as usize) else {
         return Err(not_updatable());
     };
-    if cap_table != table {
+    // v2.55 finisher: cap_table is the table's STORAGE KEY
+    // (table_name_by_oid returns the map key — schema-qualified
+    // since v2.55), while `table` is the UPDATE/DELETE target as
+    // written. Compare leaf-to-leaf so a schema-qualified capture
+    // matches a bare target (and vice versa); the row actually
+    // updated is the captured (cap_table, off) either way.
+    if cap_table != table
+        && cap_table.rsplit('.').next().unwrap_or(cap_table)
+            != table.rsplit('.').next().unwrap_or(table)
+    {
         return Err(not_updatable());
     }
     crate::exec::set_current_of_row(Some((cap_table.clone(), *off)));
@@ -5152,6 +5161,10 @@ fn install_statement_context(session: &mut Session) {
         );
         crate::exec::set_current_settings(map);
     }
+    // v2.55: the executor's name resolution (find_table/find_index)
+    // follows the session search_path; install it next to the
+    // other per-statement session context.
+    crate::storage::set_search_path(guc_value(session, "search_path").as_deref());
 }
 
 fn run_statement(

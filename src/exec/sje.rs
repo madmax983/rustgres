@@ -1552,6 +1552,16 @@ pub(crate) fn plan_from_item(
         FromItem::Table {
             name, alias, only, ..
         } => {
+            // v2.55: pg_catalog.-qualified references plan against
+            // the bare catalog name (mirrors build_source).
+            let bare_owned: String;
+            let name: &String = match name.strip_prefix("pg_catalog.") {
+                Some(rest) => {
+                    bare_owned = rest.to_string();
+                    &bare_owned
+                }
+                None => name,
+            };
             // v0.78: CTEs shadow everything (like Postgres and the
             // executor's build_source). Plan the CTE body as a subquery
             // scan; the body only sees CTEs defined before it (plus
@@ -1967,12 +1977,14 @@ pub(crate) fn plan_from_item(
                     used,
                 } => {
                     // v0.87: temp indexes live in the session-local map.
+                    // v2.55 fix round: resolve through find_index
+                    // (bare def name vs schema-qualified map key).
                     let ix = eng
                         .db
                         .temp_indexes
                         .get(&session)
                         .and_then(|m| m.get(&index))
-                        .or_else(|| eng.db.indexes.get(&index))
+                        .or_else(|| eng.db.find_index(&index, snap, &[own]))
                         .expect("planned index still present; engine lock held throughout");
                     // v2.30: PG19 index-path rows are the clauselist
                     // estimate over ALL the scan's quals (index cond

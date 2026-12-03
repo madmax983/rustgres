@@ -34,6 +34,16 @@ fn store_state(eng: &Engine, session: u64, st: DeferredFkState) {
     }
 }
 
+/// v2.55: canonical storage form of a table name for deferred
+/// bookkeeping. SET CONSTRAINTS records modes under storage keys
+/// (all_constraints iterates the tables map), while DML callers
+/// pass names as written in the statement — under a non-default
+/// search_path the two forms differ and every lookup missed
+/// (fkpart9's DEFERRED inserts checked immediately).
+fn canon(eng: &Engine, name: &str) -> String {
+    eng.db.table_storage_key(name)
+}
+
 /// Is this FK currently checked deferred for the session? A
 /// non-deferrable or NOT ENFORCED FK is never deferred; an FK being
 /// fired right now is forced immediate (its own cascade planning
@@ -42,15 +52,16 @@ pub(crate) fn fk_mode_deferred(eng: &Engine, session: u64, child: &str, fk: &FkD
     if !fk.deferrable || !fk.enforced {
         return false;
     }
+    let child = canon(eng, child);
     let st = eng.deferred_fk.borrow();
     let Some(st) = st.get(&session) else {
         return fk.initially_deferred;
     };
-    if st.firing.contains(&(child.to_string(), fk.name.clone())) {
+    if st.firing.contains(&(child.clone(), fk.name.clone())) {
         return false;
     }
     st.modes
-        .get(&(child.to_string(), fk.name.clone()))
+        .get(&(child, fk.name.clone()))
         .copied()
         .unwrap_or(fk.initially_deferred)
 }
@@ -67,7 +78,7 @@ pub(crate) fn queue_child_fk(
         .or_default()
         .queue
         .push(PendingFk::Child {
-            child: child.to_string(),
+            child: canon(eng, child),
             fk_name: fk_name.to_string(),
             key,
         });
@@ -138,7 +149,7 @@ pub(crate) fn unique_mode_deferred(
         return false;
     }
     // Mode overrides: this table first, then each partition ancestor.
-    let mut cur = table.to_string();
+    let mut cur = canon(eng, table);
     loop {
         if let Some(m) = st.modes.get(&(cur.clone(), u.name.clone())) {
             return *m;
@@ -181,7 +192,7 @@ pub(crate) fn constraint_deferred_now(
     {
         return false;
     }
-    let mut cur = table.to_string();
+    let mut cur = canon(eng, table);
     loop {
         if let Some(m) = st.modes.get(&(cur.clone(), con_name.to_string())) {
             return *m;
@@ -202,6 +213,7 @@ pub(crate) fn constraint_deferred_now(
 pub(crate) fn queue_excl(eng: &Engine, session: u64, table: &str, con_name: &str) {
     let mut map = eng.deferred_fk.borrow_mut();
     let st = map.entry(session).or_default();
+    let table = &canon(eng, table);
     let exists = st.queue.iter().any(|e| {
         matches!(e, PendingFk::Excl { table: t2, con_name: c }
             if t2 == table && c == con_name)
@@ -227,6 +239,7 @@ fn fire_excl(
 /// v2.07: queue a deferred UNIQUE/PK revalidation (deduplicated: one
 /// entry per (root, constraint) is enough — firing rescans the tree).
 pub(crate) fn queue_unique(eng: &Engine, session: u64, root: &str, con_name: &str) {
+    let root = &canon(eng, root);
     let mut map = eng.deferred_fk.borrow_mut();
     let st = map.entry(session).or_default();
     let exists = st.queue.iter().any(|e| {
@@ -392,8 +405,8 @@ pub(crate) fn queue_parent_fk(
         .or_default()
         .queue
         .push(PendingFk::Parent {
-            parent: parent.to_string(),
-            child: child.to_string(),
+            parent: canon(eng, parent),
+            child: canon(eng, child),
             fk_name: fk_name.to_string(),
             row_id,
             old_values,
@@ -439,11 +452,12 @@ pub(crate) fn trig_mode_deferred(
     let Some(st) = st.get(&session) else {
         return tr.initially_deferred;
     };
-    if st.firing.contains(&(table.to_string(), tr.name.clone())) {
+    let table = &canon(eng, table);
+    if st.firing.contains(&(table.clone(), tr.name.clone())) {
         return false;
     }
     st.modes
-        .get(&(table.to_string(), tr.name.clone()))
+        .get(&(table.clone(), tr.name.clone()))
         .copied()
         .unwrap_or(tr.initially_deferred)
 }
@@ -464,8 +478,8 @@ pub(crate) fn queue_trig(
         .or_default()
         .trig_queue
         .push(PendingTrig {
-            def_table: def_table.to_string(),
-            fire_table: fire_table.to_string(),
+            def_table: canon(eng, def_table),
+            fire_table: canon(eng, fire_table),
             trigger_name: trigger_name.to_string(),
             event,
             old_values,
@@ -689,7 +703,19 @@ fn fire_parent(
         return Ok(());
     }
     let parent_meta = TableMeta::of(&pt);
-    let ref_cols = fk_ref_cols(&parent_meta, &fk)?;
+    // v2.55: `parent` may be an attached leaf with no pkey clone;
+    // resolve the referenced column names from the root's meta.
+    let ref_cols = if fk.ref_cols.is_empty() && parent_meta.pkey.is_none() {
+        match eng
+            .db
+            .find_table(&fk.ref_table, ctx.snap, &ctx.all_xids, ctx.session)
+        {
+            Some(rt) => fk_ref_cols(&TableMeta::of(rt), &fk)?,
+            None => fk_ref_cols(&parent_meta, &fk)?,
+        }
+    } else {
+        fk_ref_cols(&parent_meta, &fk)?
+    };
     let parent_pos: Vec<usize> = ref_cols
         .iter()
         .map(|c| pt.column_index(c).expect("fk ref cols validated at DDL"))
@@ -715,12 +741,24 @@ fn fire_parent(
         .map(|r| r.values.clone());
     // Force this FK immediate while its action is planned, so the
     // planner does not re-queue the very entry being fired.
+    // v2.55: the guard covers the whole partition family — every
+    // clone of this constraint (same name, referencing the same
+    // parent root) must plan immediately during the fire, or firing
+    // one clone's entry just queues the next clone's, ping-ponging
+    // until the drain cap (the fkpart3 deferred-delete hang).
+    let family: Vec<String> =
+        crate::exec::constraint::fks_referencing(eng, ctx.snap, ctx.own, ctx.session, parent)
+            .into_iter()
+            .filter(|(_, f)| f.name == fk_name)
+            .map(|(t, _)| t)
+            .collect();
     {
         let mut map = eng.deferred_fk.borrow_mut();
-        map.entry(ctx.session)
-            .or_default()
-            .firing
-            .insert((child.to_string(), fk_name.to_string()));
+        let st = map.entry(ctx.session).or_default();
+        for t in &family {
+            st.firing.insert((t.clone(), fk_name.to_string()));
+        }
+        st.firing.insert((child.to_string(), fk_name.to_string()));
     }
     let mut out = FkCascade::default();
     let planned = plan_fk_cascade(
@@ -735,11 +773,15 @@ fn fire_parent(
         &[(row_id, old_values.clone(), new_values)],
         0,
         &mut out,
+        &[],
     );
     {
         let mut map = eng.deferred_fk.borrow_mut();
         if let Some(st) = map.get_mut(&ctx.session) {
             st.firing.remove(&(child.to_string(), fk_name.to_string()));
+            for t in &family {
+                st.firing.remove(&(t.clone(), fk_name.to_string()));
+            }
         }
     }
     planned?;

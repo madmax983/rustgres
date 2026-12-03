@@ -594,11 +594,17 @@ pub(crate) fn info_views_scan(
             })
         };
         let yn = |b: bool| Value::text(if b { "YES" } else { "NO" });
+        // v2.55 finisher: report the view's real schema and leaf —
+        // views are stored under schema-qualified keys since v2.55,
+        // and the scan used to print the whole key as the name with
+        // a hardcoded public schema.
+        let vschema = schema_of_key(eng, &vn);
+        let vleaf = vn.rsplit('.').next().unwrap_or(vn.as_str());
         rows.push(QRow {
             cells: Row::new(vec![
                 Value::text("rustgres"),
-                Value::text("public"),
-                Value::text(vn.as_str()),
+                Value::text(vschema.as_str()),
+                Value::text(vleaf),
                 // PG renders pg_get_viewdef (a deparse); we carry
                 // the stored query text — identical for the simple
                 // shapes, a known text gap for exotic ones.

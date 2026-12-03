@@ -1866,9 +1866,9 @@ pub(crate) fn apply_row_inserts(
     for (id, values) in inserts {
         toast_new_row(eng, ctx, table, *id, values)?;
     }
-    for (id, values) in inserts {
-        eng.db.index_insert_row(table, *id, values, ctx.session);
-    }
+    // v2.55 finisher: one target-index computation for the batch
+    // (see Database::index_insert_batch).
+    eng.db.index_insert_batch(table, inserts, ctx.session);
     Ok(())
 }
 
@@ -5363,6 +5363,16 @@ pub(crate) fn exec_update(
 /// only when its successor is unambiguous (the unique row whose
 /// xmin is the captured version's xmax). A deleted row resolves to
 /// None (the DML then affects 0 rows, like PG).
+/// v2.55 finisher: relation-name form equality — the cursor
+/// capture records the STORAGE KEY (schema-qualified since v2.55)
+/// while statement targets and WriteOp records carry the name as
+/// written. Leaf-to-leaf comparison bridges the forms; the row
+/// identity itself comes from the captured (table, offset), never
+/// from this check.
+fn same_rel(a: &str, b: &str) -> bool {
+    a == b || a.rsplit('.').next().unwrap_or(a) == b.rsplit('.').next().unwrap_or(b)
+}
+
 fn resolve_current_of_id(eng: &Engine, ctx: &StmtCtx, cap_table: &str, pos: u32) -> Option<u64> {
     let lt = eng
         .db
@@ -5379,11 +5389,13 @@ fn resolve_current_of_id(eng: &Engine, ctx: &StmtCtx, cap_table: &str, pos: u32)
                     old_id,
                     new_id,
                     ..
-                } if table == cap_table && *old_id == id => {
+                } if same_rel(table, cap_table) && *old_id == id => {
                     next = Some(*new_id);
                     break;
                 }
-                WriteOp::DeleteRow { table, row_id, .. } if table == cap_table && *row_id == id => {
+                WriteOp::DeleteRow { table, row_id, .. }
+                    if same_rel(table, cap_table) && *row_id == id =>
+                {
                     deleted = true;
                     break;
                 }
@@ -5726,7 +5738,7 @@ pub(crate) fn exec_update_inner(
         // v2.47: resolve WHERE CURRENT OF to the live row id (the
         // captured version may have been updated since the fetch).
         let current_of_id: Option<u64> = current_of.as_ref().and_then(|(cap_table, pos)| {
-            if !leaves.iter().any(|(leaf, _)| leaf == cap_table) {
+            if !leaves.iter().any(|(leaf, _)| same_rel(leaf, cap_table)) {
                 return None;
             }
             resolve_current_of_id(eng, ctx, cap_table, *pos)
@@ -6169,6 +6181,63 @@ pub(crate) fn exec_update_inner(
                 moves.push((leaf.clone(), *id, *xmax, dst, Row::new(new_dst)));
             }
         }
+        // v2.55: PG19 ExecCrossPartitionUpdate — a cross-partition
+        // move is refused (0A000) when a foreign key points DIRECTLY
+        // at a non-root ancestor of the source leaf (the ancestor's
+        // own RI triggers cannot be fired for the move).
+        if !moves.is_empty() {
+            let root_key = eng.db.table_storage_key(table);
+            let mut checked_srcs: Vec<&str> = Vec::new();
+            for (src, _, _, _, _) in &moves {
+                if checked_srcs.contains(&src.as_str()) {
+                    continue;
+                }
+                checked_srcs.push(src.as_str());
+                // Ancestors of src, nearest first, excluding the root.
+                let mut cur = src.clone();
+                for _ in 0..10_000 {
+                    let Some(par) = eng
+                        .db
+                        .find_table(&cur, ctx.snap, &ctx.all_xids, ctx.session)
+                        .and_then(|t| t.partition.as_ref())
+                        .and_then(|p| p.parent.clone())
+                    else {
+                        break;
+                    };
+                    let par_key = eng.db.table_storage_key(&par);
+                    if par_key == root_key {
+                        break;
+                    }
+                    let pointed = eng.db.tables.values().any(|vs| {
+                        vs.iter()
+                            .find(|v| crate::storage::table_visible(v, ctx.snap, &ctx.all_xids))
+                            .is_some_and(|t| {
+                                t.fks
+                                    .iter()
+                                    .any(|f| eng.db.table_storage_key(&f.ref_table) == par_key)
+                            })
+                    });
+                    if pointed {
+                        let leaf_of = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
+                        let mut e = exec_err(
+                            "0A000",
+                            "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+                        );
+                        e.detail = Some(format!(
+                            "A foreign key points to ancestor \"{}\" but not the root ancestor \"{}\".",
+                            leaf_of(&par),
+                            leaf_of(table)
+                        ));
+                        e.hint = Some(format!(
+                            "Consider defining the foreign key on table \"{}\".",
+                            leaf_of(table)
+                        ));
+                        return Err(e);
+                    }
+                    cur = par;
+                }
+            }
+        }
         // v0.9: parent-side FK actions (RESTRICT / CASCADE / SET NULL /
         // SET DEFAULT), planned before any mutation. Grouped by the leaf
         // holding the old version; moves plan their delete side.
@@ -6182,11 +6251,37 @@ pub(crate) fn exec_update_inner(
                     .or_default()
                     .push((*id, ov.clone(), Some(nv.clone())));
             }
-            for ((src, id, _, _, _), (_, ov)) in moves.iter().zip(move_old_vals.iter()) {
+            // v2.55: destination leaf per moved row id, for
+            // plan_fk_cascade's per-FK move semantics (a move out
+            // of an FK's referenced relation is a delete there).
+            let move_dsts: Vec<(u64, String)> = moves
+                .iter()
+                .map(|(_, id, _, dst, _)| (*id, dst.clone()))
+                .collect();
+            for ((src, id, _, dst, nv), (_, ov)) in moves.iter().zip(move_old_vals.iter()) {
+                // v2.55: a cross-partition move is an UPDATE for RI
+                // purposes (PG19 fires the ON UPDATE actions with
+                // the row's new image in its new leaf), NOT a
+                // delete. Passing None made plan_fk_cascade apply
+                // the ON DELETE actions and the referencing rows
+                // vanished (fkpart11). Re-express the destination
+                // image in the source leaf's column layout.
+                let src_cols = leaf_cols_of
+                    .iter()
+                    .find(|(n, _)| n == src)
+                    .map(|(_, c)| c.clone());
+                let dst_cols = leaf_cols_of
+                    .iter()
+                    .find(|(n, _)| n == dst)
+                    .map(|(_, c)| c.clone());
+                let new_src = match (src_cols, dst_cols) {
+                    (Some(sc), Some(dc)) => Row::new(reorder_row(&dc, &sc, &nv[..])),
+                    _ => nv.clone(),
+                };
                 by_src
                     .entry(src.as_str())
                     .or_default()
-                    .push((*id, ov.clone(), None));
+                    .push((*id, ov.clone(), Some(new_src)));
             }
             for (src, changed) in &by_src {
                 let src_meta = {
@@ -6208,6 +6303,7 @@ pub(crate) fn exec_update_inner(
                     changed,
                     0,
                     &mut cascade,
+                    &move_dsts,
                 )?;
             }
         }
@@ -7124,7 +7220,7 @@ pub(crate) fn exec_delete_inner(
             };
             // v2.47: resolve WHERE CURRENT OF to the live row id.
             if let Some((cap_table, pos)) = &current_of {
-                if targets.iter().any(|(leaf, _)| leaf == cap_table) {
+                if targets.iter().any(|(leaf, _)| same_rel(leaf, cap_table)) {
                     current_of_id = resolve_current_of_id(eng, ctx, cap_table, *pos);
                 }
             }
@@ -7456,6 +7552,7 @@ pub(crate) fn exec_delete_inner(
                     changed,
                     0,
                     &mut cascade,
+                    &[],
                 )?;
             }
         }
@@ -7919,6 +8016,18 @@ pub(crate) fn exec_drop(
             stmt_set.insert(d);
         }
     }
+    // v2.55: the dep scan iterates tables-map keys (storage form),
+    // while the statement names arrive as written — register the
+    // storage key of every member too, or a co-dropped table in a
+    // non-default schema looks like an external dependent
+    // (DROP TABLE pt, ref under search_path=fkpart9 → 2BP01).
+    {
+        let keys: Vec<String> = stmt_set
+            .iter()
+            .map(|n| eng.db.table_storage_key(n))
+            .collect();
+        stmt_set.extend(keys);
+    }
     // v2.37: policies on OTHER tables whose quals reference a table
     // being dropped are pg_depend dependencies (PG19): RESTRICT
     // fails 2BP01; CASCADE drops the policies first.
@@ -8010,6 +8119,7 @@ pub(crate) fn owned_seqs_of(
     table: &str,
     temp_session: Option<u64>,
 ) -> Vec<String> {
+    let target_key = eng.db.table_storage_key(table);
     let mut out = Vec::new();
     for (name, versions) in &eng.db.sequences {
         if let Some(s) = versions
@@ -8017,7 +8127,12 @@ pub(crate) fn owned_seqs_of(
             .find(|s| crate::storage::seq_visible(s, ctx.snap, ctx.own))
         {
             if let Some((t, _, sess)) = &s.owned_by {
-                if t == table && *sess == temp_session {
+                // v2.55 finisher: owned_by records the table name as
+                // the CREATE path spelled it (creation-qualified);
+                // DROP may spell it bare — compare in key space.
+                if (t == table || eng.db.table_storage_key(t) == target_key)
+                    && *sess == temp_session
+                {
                     out.push(name.clone());
                 }
             }
@@ -8049,6 +8164,30 @@ pub(crate) fn drop_one_table(
         .map(|p| p.children.clone())
         .unwrap_or_default();
     for child in &children {
+        // v2.55 finisher: a child dropped by an earlier statement
+        // whose unlink missed (pre-fix state, or a spelling the
+        // unlink could not canonicalize) must not brick the parent
+        // drop — PG's catalog simply has no such row. Skip only
+        // when an entry exists but no version is visible (i.e. it
+        // really was dropped); a child with NO entry at all keeps
+        // the hard error below, which is a genuine resolution bug.
+        if eng
+            .db
+            .find_table(child, ctx.snap, &ctx.all_xids, ctx.session)
+            .is_none()
+        {
+            let ck = eng.db.table_storage_key(child);
+            let leaf = child.rsplit('.').next().unwrap_or(child);
+            let entry_exists = eng.db.tables.contains_key(&ck)
+                || eng
+                    .db
+                    .tables
+                    .keys()
+                    .any(|k| k.rsplit('.').next().unwrap_or(k) == leaf);
+            if entry_exists {
+                continue;
+            }
+        }
         // Recurse (the child may itself be partitioned).
         drop_one_table(eng, ctx, child, false, cascade, dropped, stmt_set)?;
     }
@@ -8084,12 +8223,36 @@ pub(crate) fn drop_one_table(
         });
         if let Some(parent_name) = temp_part_parent {
             if eng.db.is_temp_table(ctx.session, &parent_name) {
+                // v2.55 finisher: children are recorded under their
+                // storage key; the DROP may spell the child bare —
+                // compare in storage-key space or the unlink misses
+                // and the parent keeps a phantom child. (Computed
+                // before the mutable borrow of the parent.)
+                let nk = eng.db.table_storage_key(name);
+                let child_keys: Vec<String> = {
+                    let pp = eng
+                        .db
+                        .find_table(&parent_name, ctx.snap, &ctx.all_xids, ctx.session);
+                    pp.and_then(|t| t.partition.as_ref())
+                        .map(|pi| {
+                            pi.children
+                                .iter()
+                                .map(|c| eng.db.table_storage_key(c))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
                 if let Some(pp) =
                     eng.db
                         .find_table_mut(&parent_name, ctx.snap, &ctx.all_xids, ctx.session)
                 {
                     if let Some(pi) = pp.partition.as_mut() {
-                        pi.children.retain(|c| c != name);
+                        let mut i = 0;
+                        pi.children.retain(|_| {
+                            let keep = child_keys.get(i) != Some(&nk);
+                            i += 1;
+                            keep
+                        });
                     }
                 }
             } else {
@@ -8223,8 +8386,10 @@ pub(crate) fn drop_one_table(
     // (named in the list, or a partition child already dropped by
     // the recursion above) is not a blocker — its FK dies with it.
     let mut dep_fks: Vec<(String, String)> = Vec::new();
+    // v2.55: compare in storage-key space (see exec_drop).
+    let name_key = eng.db.table_storage_key(name);
     for (tname, vs) in &eng.db.tables {
-        if tname == name || stmt_set.contains(tname) || dropped.contains(tname) {
+        if tname == &name_key || stmt_set.contains(tname) || dropped.contains(tname) {
             continue;
         }
         let Some(ot) = vs
@@ -8234,9 +8399,11 @@ pub(crate) fn drop_one_table(
             continue;
         };
         for fk in &ot.fks {
-            if fk.ref_table == name {
+            if fk.ref_table == name || eng.db.table_storage_key(&fk.ref_table) == name_key {
                 dep_fks.push((tname.clone(), fk.name.clone()));
-            } else if !stmt_set.contains(&fk.ref_table) {
+            } else if !stmt_set.contains(&fk.ref_table)
+                && !stmt_set.contains(&eng.db.table_storage_key(&fk.ref_table))
+            {
                 // v2.48: an FK referencing a partitioned table has a
                 // per-partition dependency on every partition of that
                 // table (PG19's cloned pg_constraint rows), so
@@ -8248,7 +8415,7 @@ pub(crate) fn drop_one_table(
                     .and_then(|t| t.partition.as_ref())
                     .and_then(|p| p.parent.clone());
                 while let Some(a) = anc {
-                    if a == fk.ref_table {
+                    if a == fk.ref_table || a == eng.db.table_storage_key(&fk.ref_table) {
                         dep_fks.push((tname.clone(), fk.name.clone()));
                         break;
                     }
@@ -8322,6 +8489,14 @@ pub(crate) fn drop_one_table(
     // DEPENDENCY_AUTO; never inferred from defaults). Done before the
     // mutable table borrow below.
     let serial_seqs = owned_seqs_of(eng, ctx, name, None);
+    // v2.55 finisher: resolve the storage key BEFORE the mutable
+    // borrow and the dropped_xmax marking below (a version dropped
+    // by `own` is invisible to the resolver — see the DropView
+    // order rule in drop_view_internal).
+    let drop_key = eng
+        .db
+        .resolve_table_key(name, ctx.snap, &ctx.all_xids)
+        .unwrap_or_else(|| eng.db.table_storage_key(name));
     let t = eng
         .db
         .find_table_mut(name, ctx.snap, &ctx.all_xids, ctx.session)
@@ -8332,8 +8507,11 @@ pub(crate) fn drop_one_table(
     // child can be detached from its children list below.
     let part_parent = t.partition.as_ref().and_then(|p| p.parent.clone());
     t.dropped_xmax = ctx.own;
+    // v2.55 fix round: record the storage key (undo and the WAL
+    // converter index `tables` by this name; the as-written
+    // spelling misses for schema-qualified tables).
     ctx.writes.push(WriteOp::DropTable {
-        name: name.to_string(),
+        name: drop_key,
         prev_xmax,
     });
     // v0.70: detach a dropped partition child from its parent's
@@ -8341,12 +8519,34 @@ pub(crate) fn drop_one_table(
     // recursive DROP above already dropped this table's own children.
     if let Some(parent_name) = part_parent {
         if eng.db.is_temp_table(ctx.session, &parent_name) {
+            // v2.55 finisher: same key-space unlink as the temp path
+            // above (children recorded under storage keys; the DROP
+            // may spell the child bare).
+            let nk = eng.db.table_storage_key(name);
+            let child_keys: Vec<String> = {
+                let pp = eng
+                    .db
+                    .find_table(&parent_name, ctx.snap, &ctx.all_xids, ctx.session);
+                pp.and_then(|t| t.partition.as_ref())
+                    .map(|pi| {
+                        pi.children
+                            .iter()
+                            .map(|c| eng.db.table_storage_key(c))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             if let Some(pp) =
                 eng.db
                     .find_table_mut(&parent_name, ctx.snap, &ctx.all_xids, ctx.session)
             {
                 if let Some(pi) = pp.partition.as_mut() {
-                    pi.children.retain(|c| c != name);
+                    let mut i = 0;
+                    pi.children.retain(|_| {
+                        let keep = child_keys.get(i) != Some(&nk);
+                        i += 1;
+                        keep
+                    });
                 }
             }
         } else {
@@ -8387,7 +8587,11 @@ pub(crate) fn drop_one_table(
         .map(|ix| ix.def.name.clone())
         .collect();
     for iname in idx_names {
-        drop_index_internal(eng, ctx, &iname)?;
+        // v2.55: drop by storage key — the bare def name is
+        // ambiguous when several schemas hold a same-named index
+        // (DROP SCHEMA fkpart0..3 CASCADE died on "pkey_pkey").
+        let key = eng.db.index_storage_key(name, &iname);
+        drop_index_internal(eng, ctx, &key)?;
     }
     // v0.72: record the statement-level drop (multi-name DROP).
     dropped.insert(name.to_string());

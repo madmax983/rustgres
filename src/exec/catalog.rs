@@ -6544,6 +6544,10 @@ pub(crate) fn pg_constraint_scan(
     // v2.27: (table name, constraint reference) per emitted row, for
     // the conparentid second pass below.
     let mut meta: Vec<(String, super::locality::ConRef)> = Vec::new();
+    // v2.55: row indices of referenced-side FK clones — their
+    // conparentid is set at emission; the second pass must not
+    // overwrite it.
+    let mut ref_clone_rows: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut names: Vec<&String> = db.tables.keys().collect();
     names.sort();
     if let Some(tmps) = db.temp_tables.get(&session) {
@@ -6904,73 +6908,49 @@ pub(crate) fn pg_constraint_scan(
                 _ => 0,
             };
             meta.push((name.to_string(), r.clone()));
-            // v2.48: PG19 models an FK referencing a PARTITIONED
+            // v2.55: PG19 models an FK referencing a PARTITIONED
             // table as the root row plus one clone row per referenced
             // partition (conrelid stays the FK table, confrelid names
-            // the partition, conparentid points at the root row, and
-            // the clone name is the root name plus the partition's
-            // own name suffix, e.g. selffk_3_1 for partition pk_3_1).
-            // The clones are catalog-only (they back the per-partition
-            // action triggers); enforced/validated mirror the root.
-            if f.is_local
-                && let Some(rt) = db.find_table(&f.ref_table, snap, &[own], session)
-            {
-                let ref_is_partitioned = rt.partition.as_ref().is_some_and(|p| p.is_partitioned);
-                if ref_is_partitioned {
-                    let mut parts: Vec<String> = Vec::new();
-                    fn collect_parts(
-                        db: &Database,
-                        snap: &Snapshot,
-                        own: u64,
-                        session: u64,
-                        tname: &str,
-                        out: &mut Vec<String>,
-                    ) {
-                        if let Some(pt) = db.find_table(tname, snap, &[own], session) {
-                            if let Some(p) = &pt.partition {
-                                for c in &p.children {
-                                    out.push(c.clone());
-                                    collect_parts(db, snap, own, session, c, out);
-                                }
-                            }
+            // the partition). The clones are STORED on the FK
+            // (addFkRecurseReferenced naming: uniquified against the
+            // referencing relation's namespace, conparentid chaining
+            // through the parent partition's clone) — see
+            // FkDef::ref_clones and its maintenance in constraint.rs.
+            // Clones whose partition has left the referenced tree are
+            // filtered defensively.
+            if f.is_local && !f.ref_clones.is_empty() {
+                let mut name_oid: std::collections::HashMap<String, i64> =
+                    std::collections::HashMap::new();
+                name_oid.insert(f.name.clone(), root_oid);
+                for (part_key, clone_name, parent_name) in &f.ref_clones {
+                    let Some(pt) = db.find_table(part_key, snap, &[own], session) else {
+                        continue;
+                    };
+                    let mut ref_cols = if f.ref_cols.is_empty() {
+                        pt.pkey.as_ref().map(|p| p.cols.clone()).unwrap_or_default()
+                    } else {
+                        f.ref_cols.clone()
+                    };
+                    if let Some(rpc) = &f.ref_period_col {
+                        if !ref_cols.contains(rpc) {
+                            ref_cols.push(rpc.clone());
                         }
                     }
-                    collect_parts(db, snap, own, session, &f.ref_table, &mut parts);
-                    let root_bare = f
-                        .ref_table
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(&f.ref_table)
-                        .to_string();
-                    for (i, part) in parts.iter().enumerate() {
-                        let Some(pt) = db.find_table(part, snap, &[own], session) else {
-                            continue;
-                        };
-                        let part_bare = part.rsplit('.').next().unwrap_or(part);
-                        let suffix = match part_bare.strip_prefix(&root_bare) {
-                            Some(rest) if rest.starts_with('_') => rest.to_string(),
-                            _ => format!("_{}", i + 1),
-                        };
-                        let clone_name = format!("{}{}", f.name, suffix);
-                        let mut ref_cols = if f.ref_cols.is_empty() {
-                            pt.pkey.as_ref().map(|p| p.cols.clone()).unwrap_or_default()
-                        } else {
-                            f.ref_cols.clone()
-                        };
-                        if let Some(rpc) = &f.ref_period_col {
-                            if !ref_cols.contains(rpc) {
-                                ref_cols.push(rpc.clone());
-                            }
-                        }
-                        let clone_confkey = int_array(attnums(pt, &ref_cols));
-                        rows.push(mk(fk_cells(
-                            &clone_name,
-                            pt.oid as i64,
-                            clone_confkey,
-                            root_oid,
-                        )));
-                        meta.push((name.to_string(), r.clone()));
-                    }
+                    let clone_confkey = int_array(attnums(pt, &ref_cols));
+                    let parent_oid = name_oid.get(parent_name).copied().unwrap_or(root_oid);
+                    rows.push(mk(fk_cells(
+                        clone_name,
+                        pt.oid as i64,
+                        clone_confkey,
+                        parent_oid,
+                    )));
+                    let clone_oid = match rows.last().map(|r| &r.cells[0]) {
+                        Some(Value::Int(o)) => *o,
+                        _ => 0,
+                    };
+                    name_oid.insert(clone_name.clone(), clone_oid);
+                    ref_clone_rows.insert(meta.len());
+                    meta.push((name.to_string(), r.clone()));
                 }
             }
         }
@@ -6995,6 +6975,9 @@ pub(crate) fn pg_constraint_scan(
         })
         .collect();
     for i in 0..meta.len() {
+        if ref_clone_rows.contains(&i) {
+            continue;
+        }
         let (tname, r) = &meta[i];
         let Some(t) = db.find_table(tname, snap, &[own], session) else {
             continue;
@@ -7009,7 +6992,10 @@ pub(crate) fn pg_constraint_scan(
             continue;
         }
         let parent_oid = snapshot.iter().find_map(|(tn, pr, oid, relid)| {
-            if tn != &pname || *relid != pt.oid as i64 {
+            // v2.55: meta table names are storage keys; the child's
+            // parent pointer is the as-written spelling — compare in
+            // storage-key space.
+            if db.table_storage_key(tn) != db.table_storage_key(&pname) || *relid != pt.oid as i64 {
                 return None;
             }
             let name_match =

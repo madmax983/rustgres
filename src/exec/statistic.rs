@@ -376,22 +376,37 @@ fn resolve_stat_rel(db: &Database, name: &str, ts: &TableStats) -> Option<StatRe
         }
     }
     // Index path: expression statistics stored under the index name.
-    if let Some(ix) = db.indexes.get(name) {
+    // v2.55: the map key may be schema-qualified while the caller
+    // passes the bare index name — fall back to a def-name scan.
+    let ix_found = db.indexes.get(name).or_else(|| {
+        db.indexes
+            .values()
+            .find(|i| i.def.name == name && i.def.dropped_xmax == 0)
+    });
+    if let Some(ix) = ix_found {
         let def = &ix.def;
         if def.dropped_xmax == 0 {
             // Synthetic oid: same 40000+n discipline as index_oid_map
             // (name-sorted over visible index defs).
-            let mut names: Vec<&String> = db
+            // v2.55 finisher: the position must be taken over DEF
+            // NAMES, as index_oid_map_from does for pg_class — the
+            // old code positioned the stats key in the MAP-KEY list,
+            // whose sort order diverges from def names once index
+            // keys are table-qualified, so pg_statistic.starelid no
+            // longer joined to the index's pg_class oid and
+            // restored index statistics vanished from the join.
+            let mut names: Vec<&str> = db
                 .indexes
-                .iter()
-                .filter(|(_, i)| i.def.dropped_xmax == 0)
-                .map(|(n, _)| n)
+                .values()
+                .filter(|i| i.def.dropped_xmax == 0)
+                .map(|i| i.def.name.as_str())
                 .collect();
             names.sort();
+            let gen_n = db.index_oid_gen.get(&def.name).copied().unwrap_or(0);
             let oid = names
                 .iter()
-                .position(|n| *n == name)
-                .map(|p| 40000 + p as i64)
+                .position(|n| *n == def.name.as_str())
+                .map(|p| 40000 + p as i64 + gen_n * 100000)
                 .unwrap_or(0);
             let schema = db
                 .obj_schema

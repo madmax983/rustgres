@@ -1499,6 +1499,9 @@ pub(crate) fn check_exclusion_table_rescan(
 /// (temp-aware) relation namespace? Mirrors PG19's
 /// ChooseRelationName check, which considers indexes and tables.
 fn index_name_taken(eng: &Engine, ctx: &StmtCtx, cand: &str, is_temp: bool) -> bool {
+    // v2.55: `cand` may be a full storage key (schema-qualified);
+    // find_index resolves it exactly. The table check uses the
+    // leaf, like PG's per-schema relation namespace.
     let ix = if is_temp {
         eng.db
             .temp_indexes
@@ -1511,7 +1514,12 @@ fn index_name_taken(eng: &Engine, ctx: &StmtCtx, cand: &str, is_temp: bool) -> b
     };
     ix || eng
         .db
-        .find_table(cand, ctx.snap, &ctx.all_xids, ctx.session)
+        .find_table(
+            cand.rsplit('.').next().unwrap_or(cand),
+            ctx.snap,
+            &ctx.all_xids,
+            ctx.session,
+        )
         .is_some()
 }
 
@@ -1646,10 +1654,14 @@ pub(crate) fn choose_index_name(
     key_names: &[String],
     is_temp: bool,
 ) -> String {
-    let base = format!("{}_{}_idx", table, key_names.join("_"));
+    // v2.55: the generated name is built from the table's leaf
+    // name; uniqueness is judged on the schema-qualified storage
+    // key (the returned name itself stays bare).
+    let leaf = table.rsplit('.').next().unwrap_or(table);
+    let base = format!("{}_{}_idx", leaf, key_names.join("_"));
     let mut cand = base.clone();
     let mut i = 1;
-    while index_name_taken(eng, ctx, &cand, is_temp) {
+    while index_name_taken(eng, ctx, &eng.db.index_storage_key(table, &cand), is_temp) {
         cand = format!("{base}{i}");
         i += 1;
     }
@@ -1680,13 +1692,18 @@ pub(crate) fn relink_index_parent(
     if snapshot.def.parent_index == new_parent {
         return Ok(());
     }
+    // v2.55: write ops and the map insertion use the storage key
+    // (schema-qualified for indexes on schema-qualified tables).
+    let key = eng
+        .db
+        .index_storage_key(&snapshot.def.table, &snapshot.def.name);
     eng.db
         .find_index_mut(name, ctx.snap, &ctx.all_xids)
         .expect("index still present; engine lock held throughout")
         .def
         .dropped_xmax = ctx.own;
     ctx.writes.push(WriteOp::DropIndex {
-        name: name.to_string(),
+        name: key.clone(),
         index: snapshot.clone(),
     });
     let mut def = snapshot.def.clone();
@@ -1697,10 +1714,8 @@ pub(crate) fn relink_index_parent(
         def,
         tree: snapshot.tree.clone(),
     };
-    eng.db.indexes.insert(name.to_string(), ix);
-    ctx.writes.push(WriteOp::CreateIndex {
-        name: name.to_string(),
-    });
+    eng.db.indexes.insert(key.clone(), ix);
+    ctx.writes.push(WriteOp::CreateIndex { name: key });
     Ok(())
 }
 
@@ -1859,8 +1874,10 @@ pub(crate) fn create_child_index(
             name: cname.clone(),
         });
     } else {
-        eng.db.indexes.insert(cname.clone(), ix);
-        ctx.writes.push(WriteOp::CreateIndex { name: cname });
+        // v2.55: schema-qualified storage key (see create_constraint_index).
+        let key = eng.db.index_storage_key(child_table, &cname);
+        eng.db.indexes.insert(key.clone(), ix);
+        ctx.writes.push(WriteOp::CreateIndex { name: key });
     }
     Ok(Some((def, true)))
 }
@@ -2118,24 +2135,32 @@ pub(crate) fn exec_create_index(
     // v1.92: an omitted name is generated like PG19's
     // ChooseIndexName + ChooseRelationName: <table>_<keyparts>_idx,
     // with 1, 2, ... appended until the name is free.
+    // v2.55: the name is built from the table's leaf name and
+    // uniqueness is judged within the table's schema (the storage
+    // key); an explicitly qualified index name contributes only
+    // its leaf (the index lives in the table's schema in PG19).
     let generated_name: String;
+    let leaf_name: &str = name.rsplit('.').next().unwrap_or(name);
     let name: &str = if name.is_empty() {
         let key_part: Vec<String> = columns
             .iter()
             .map(|c| c.name.clone().unwrap_or_else(|| "expr".to_string()))
             .collect();
-        let base = format!("{}_{}_idx", table, key_part.join("_"));
+        let leaf = table.rsplit('.').next().unwrap_or(table);
+        let base = format!("{}_{}_idx", leaf, key_part.join("_"));
         let mut cand = base.clone();
         let mut i = 1;
-        while index_name_taken(eng, ctx, &cand, is_temp) {
+        while index_name_taken(eng, ctx, &eng.db.index_storage_key(table, &cand), is_temp) {
             cand = format!("{base}{i}");
             i += 1;
         }
         generated_name = cand;
         &generated_name
     } else {
-        name
+        leaf_name
     };
+    // v2.55: the permanent-map storage key for this index.
+    let storage_key = eng.db.index_storage_key(table, name);
     let exists = if is_temp {
         eng.db
             .temp_indexes
@@ -2144,7 +2169,9 @@ pub(crate) fn exec_create_index(
             .filter(|ix| index_visible(&ix.def, ctx.snap, &ctx.all_xids))
             .is_some()
     } else {
-        eng.db.find_index(name, ctx.snap, &ctx.all_xids).is_some()
+        eng.db
+            .find_index(&storage_key, ctx.snap, &ctx.all_xids)
+            .is_some()
     };
     if exists {
         if if_not_exists {
@@ -2607,10 +2634,9 @@ pub(crate) fn exec_create_index(
             name: name.to_string(),
         });
     } else {
-        eng.db.indexes.insert(name.to_string(), ix.clone());
-        ctx.writes.push(WriteOp::CreateIndex {
-            name: name.to_string(),
-        });
+        // v2.55: insert under the schema-qualified storage key.
+        eng.db.indexes.insert(storage_key.clone(), ix.clone());
+        ctx.writes.push(WriteOp::CreateIndex { name: storage_key });
     }
     // v2.29: a partitioned index gains a physical child index on
     // every descendant relation (unless created ON ONLY). The v2.25
@@ -3140,8 +3166,13 @@ pub(crate) fn exec_drop_one_index(
         .expect("index still present; engine lock held throughout")
         .def
         .dropped_xmax = ctx.own;
+    // v2.55: the write op names the storage key (WAL replay and
+    // undo address the map by key).
+    let key = eng
+        .db
+        .index_storage_key(&snapshot.def.table, &snapshot.def.name);
     ctx.writes.push(WriteOp::DropIndex {
-        name: name.to_string(),
+        name: key,
         index: snapshot,
     });
     Ok(())

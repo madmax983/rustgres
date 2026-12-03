@@ -13,9 +13,14 @@ use super::*;
 /// the caller skips the record with a warning rather than failing
 /// recovery over it.
 pub(crate) fn live_table<'e>(eng: &'e mut Engine, name: &str) -> Option<&'e mut Table> {
+    // v2.55 finisher: resolve through the storage key — WAL records
+    // written before the conversion canonicalization (below) carry
+    // the as-written spelling, which is not always the map key for
+    // schema-qualified tables.
+    let key = eng.db.table_storage_key(name);
     eng.db
         .tables
-        .get_mut(name)
+        .get_mut(&key)
         .and_then(|vs| vs.iter_mut().find(|t| t.dropped_xmax == 0))
 }
 
@@ -832,10 +837,38 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                 ),
             }
         }
-        WalRecord::DropIndex { name, xmax } => match eng.db.indexes.get_mut(name) {
-            Some(ix) => ix.def.dropped_xmax = *xmax,
-            None => eprintln!("WAL replay: skipping DropIndex \"{}\": no such index", name),
-        },
+        WalRecord::DropIndex { name, xmax } => {
+            // v2.55 finisher: records written before the conversion
+            // canonicalization carry the bare def name while the map
+            // key is schema-qualified — fall back to a def-name scan
+            // (prefer a still-live entry), or the drop is skipped
+            // and the index resurrects as an orphan on recovery.
+            let key = if eng.db.indexes.contains_key(name) {
+                Some(name.clone())
+            } else {
+                let mut live: Option<String> = None;
+                let mut any: Option<String> = None;
+                for (k, ix) in eng.db.indexes.iter() {
+                    if ix.def.name == *name {
+                        if ix.def.dropped_xmax == 0 {
+                            live = Some(k.clone());
+                            break;
+                        }
+                        if any.is_none() {
+                            any = Some(k.clone());
+                        }
+                    }
+                }
+                live.or(any)
+            };
+            match key.and_then(|k| eng.db.indexes.get_mut(&k)) {
+                Some(ix) => ix.def.dropped_xmax = *xmax,
+                None => eprintln!(
+                    "WAL replay: skipping DropIndex \"{}\": no such index",
+                    name
+                ),
+            }
+        }
         WalRecord::AlterTable {
             name,
             columns,
@@ -1108,10 +1141,13 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                 });
         }
         WalRecord::DropView { name, xmax } => {
+            // v2.55 finisher: resolve through the view storage key
+            // (records from before the keying carry written forms).
+            let key = eng.db.view_storage_key(name);
             match eng
                 .db
                 .views
-                .get_mut(name)
+                .get_mut(&key)
                 .and_then(|vs| vs.iter_mut().find(|v| v.dropped_xmax == 0))
             {
                 Some(v) => v.dropped_xmax = *xmax,
@@ -1318,7 +1354,10 @@ pub fn records_for_commit(
                     i += 1;
                     continue;
                 }
-                let Some((values, toast, table_live)) = own_row(eng, family, *row_id) else {
+                let tkey = eng.db.table_storage_key(table);
+                let Some((values, toast, table_live)) =
+                    own_row_in(eng, family, *row_id, Some(&tkey))
+                else {
                     i += 1;
                     continue;
                 };
@@ -1352,9 +1391,9 @@ pub fn records_for_commit(
                     toast_meta,
                 };
                 match out.last_mut() {
-                    Some(WalRecord::InsertRows { table: t, rows }) if t == table => rows.push(row),
+                    Some(WalRecord::InsertRows { table: t, rows }) if *t == tkey => rows.push(row),
                     _ => out.push(WalRecord::InsertRows {
-                        table: table.clone(),
+                        table: tkey.clone(),
                         rows: vec![row],
                     }),
                 }
@@ -1401,18 +1440,21 @@ pub fn records_for_commit(
                     toast: v.toast.clone(),
                     toast_meta: Vec::new(),
                 };
+                // v2.55 finisher: emit the storage key, like
+                // CreateTable — replay resolves exact keys.
+                let tkey = eng.db.table_storage_key(table);
                 match out.last_mut() {
                     Some(WalRecord::DeleteRows {
                         table: t,
                         ids,
                         old_rows,
                         xmax,
-                    }) if t == table && *xmax == own => {
+                    }) if *t == tkey && *xmax == own => {
                         ids.push(*row_id);
                         old_rows.push(old);
                     }
                     _ => out.push(WalRecord::DeleteRows {
-                        table: table.clone(),
+                        table: tkey,
                         ids: vec![*row_id],
                         old_rows: vec![old],
                         xmax: own,
@@ -1472,18 +1514,21 @@ pub fn records_for_commit(
                     toast: new_toast,
                     toast_meta: new_toast_meta,
                 };
+                // v2.55 finisher: emit the storage key, like
+                // CreateTable — replay resolves exact keys.
+                let tkey = eng.db.table_storage_key(table);
                 match out.last_mut() {
                     Some(WalRecord::UpdateRows {
                         table: t,
                         old: olds,
                         new: news,
                         xmax,
-                    }) if t == table && *xmax == own => {
+                    }) if *t == tkey && *xmax == own => {
                         olds.push(old);
                         news.push(new);
                     }
                     _ => out.push(WalRecord::UpdateRows {
-                        table: table.clone(),
+                        table: tkey,
                         old: vec![old],
                         new: vec![new],
                         xmax: own,
@@ -2191,7 +2236,27 @@ pub fn records_for_commit(
                 // this transaction's own outright removal. A
                 // duplicate DropIndex record is harmless at replay
                 // (the handler just re-marks the entry).
-                let won = match eng.db.indexes.get(name) {
+                // v2.55 finisher: the op name may be the bare def
+                // name while the map key is schema-qualified —
+                // resolve to the key so the ownership probe reads
+                // the real entry and the emitted record replays
+                // against the key (the bare-name record was skipped
+                // at replay, resurrecting the index).
+                let key: String = if eng.db.indexes.contains_key(name) {
+                    name.clone()
+                } else {
+                    eng.db
+                        .indexes
+                        .iter()
+                        .find(|(_, ix)| {
+                            ix.def.name == *name
+                                && (ix.def.dropped_xmax == own || ix.def.created_xmin == own)
+                        })
+                        .or_else(|| eng.db.indexes.iter().find(|(_, ix)| ix.def.name == *name))
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_else(|| name.clone())
+                };
+                let won = match eng.db.indexes.get(&key) {
                     Some(ix) => ix.def.dropped_xmax == own || ix.def.created_xmin == own,
                     None => true,
                 };
@@ -2200,7 +2265,7 @@ pub fn records_for_commit(
                     continue; // overwritten by a concurrent drop; theirs wins
                 }
                 out.push(WalRecord::DropIndex {
-                    name: name.clone(),
+                    name: key,
                     xmax: own,
                 });
             }
@@ -2216,6 +2281,31 @@ pub fn records_for_commit(
 /// v0.39: also returns the row version's per-cell toast flags, so the
 /// commit path can WAL-log them (and the value-id provenance).
 pub(crate) fn own_row(eng: &Engine, family: &[u64], row_id: u64) -> Option<(Row, Vec<u32>, bool)> {
+    own_row_in(eng, family, row_id, None)
+}
+
+pub(crate) fn own_row_in(
+    eng: &Engine,
+    family: &[u64],
+    row_id: u64,
+    only_table: Option<&str>,
+) -> Option<(Row, Vec<u32>, bool)> {
+    if let Some(tname) = only_table {
+        if let Some(versions) = eng.db.tables.get(tname) {
+            for t in versions {
+                if let Some(pos) = t.row_pos(row_id) {
+                    let v = &t.rows[pos];
+                    if !family.contains(&v.xmin) {
+                        continue;
+                    }
+                    let dropped = t.dropped_xmax != 0
+                        && !family.contains(&t.dropped_xmax)
+                        && eng.xid_committed(t.dropped_xmax);
+                    return Some((v.values.clone(), v.toast.clone(), !dropped));
+                }
+            }
+        }
+    }
     for versions in eng.db.tables.values() {
         for t in versions {
             if let Some(pos) = t.row_pos(row_id) {

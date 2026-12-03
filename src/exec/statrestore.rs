@@ -366,8 +366,17 @@ fn resolve_target(q: &Q, schema: &str, name: &str) -> Option<Target> {
         }
     }
     // Indexes (visible defs only).
+    // v2.55 finisher: a partitioned index and its per-partition
+    // clones share (schema, name) — PG resolves the name to the
+    // partitioned index itself, so prefer the def that is not a
+    // clone (parent_index.is_none()); a clone is only the fallback
+    // when no parent def matches. (Since index keys became
+    // table-qualified, the child's key sorts before the parent's
+    // and the first-match loop silently picked the clone, landing
+    // restored relpages on the wrong index.)
     let mut inames: Vec<&String> = db.indexes.keys().collect();
     inames.sort();
+    let mut clone_fallback: Option<Target> = None;
     for iname in inames {
         let ix = &db.indexes[iname];
         let def = &ix.def;
@@ -413,8 +422,15 @@ fn resolve_target(q: &Q, schema: &str, name: &str) -> Option<Target> {
         }
         let partitioned =
             table.is_some_and(|t| t.partition.as_ref().is_some_and(|p| p.is_partitioned));
-        return Some(Target {
-            key: iname.clone(),
+        let target = Target {
+            // v2.55 finisher: the stats maps (rel_stats, stats,
+            // stats_inh) key indexes by their bare def name — that
+            // is what ANALYZE writes and pg_class/pg_statistic read.
+            // Target.key was the index MAP key, which was the bare
+            // name until index keys became table-qualified in
+            // v2.55; restored stats then landed under a key nothing
+            // reads.
+            key: base.to_string(),
             name: base.to_string(),
             schema: ischema,
             is_index: true,
@@ -424,9 +440,15 @@ fn resolve_target(q: &Q, schema: &str, name: &str) -> Option<Target> {
             cols,
             domains,
             composites,
-        });
+        };
+        if def.parent_index.is_none() {
+            return Some(target);
+        }
+        if clone_fallback.is_none() {
+            clone_fallback = Some(target);
+        }
     }
-    None
+    clone_fallback
 }
 
 /// MAINTAIN privilege on the stats target (PG's rule for all six

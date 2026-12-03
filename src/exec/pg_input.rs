@@ -3946,7 +3946,7 @@ fn relation_exists(q: &Q, name: &str) -> bool {
         .db
         .find_table(name, q.snap, &q.all_xids, q.session)
         .is_some()
-        || q.eng.db.views.contains_key(name)
+        || q.eng.db.find_view(name, q.snap, q.own).is_some()
         || q.eng.db.sequences.contains_key(name)
         || q.eng.db.find_type(name).is_some()
         // v2.35: indexes are relations for regclass purposes; their

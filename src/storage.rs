@@ -5529,6 +5529,49 @@ pub fn set_extra_float_digits(v: i32) {
     EXTRA_FLOAT_DIGITS.with(|c| c.set(v));
 }
 
+thread_local! {
+    /// v2.55: the session `search_path`, parsed to its schema list
+    /// (PG19 namespace.c): `$user`, `pg_catalog` and `pg_temp` are
+    /// dropped (the catalog is virtual in this engine and temp
+    /// tables live in their own map, consulted before the path).
+    /// Installed per statement by the server next to the other
+    /// session-context values; empty means "never installed" and
+    /// resolves as the PG default (`public` only, for this engine's
+    /// bare-name storage of public relations).
+    static SEARCH_PATH: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// v2.55: install the session search_path (raw GUC text) for the
+/// statement about to run.
+pub fn set_search_path(raw: Option<&str>) {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(raw) = raw {
+        for part in raw.split(',') {
+            let e = part.trim().trim_matches('"');
+            if e.is_empty() || e == "$user" || e == "pg_catalog" || e == "pg_temp" {
+                continue;
+            }
+            out.push(e.to_string());
+        }
+    }
+    SEARCH_PATH.with(|c| *c.borrow_mut() = out);
+}
+
+/// v2.55: the effective search_path schema list for name
+/// resolution: the installed list, or `["public"]` when the server
+/// never installed one (unit tests, WAL recovery).
+pub(crate) fn search_path_schemas() -> Vec<String> {
+    SEARCH_PATH.with(|c| {
+        let v = c.borrow();
+        if v.is_empty() {
+            vec!["public".to_string()]
+        } else {
+            v.clone()
+        }
+    })
+}
+
 fn extra_float_digits() -> i32 {
     EXTRA_FLOAT_DIGITS.with(|c| c.get())
 }
@@ -7234,31 +7277,139 @@ impl Database {
         found
     }
 
+    /// v2.55 finisher: candidate storage keys for a view reference,
+    /// mirroring table_key_candidates — views created in a
+    /// non-public schema are stored under `schema.name` (the
+    /// create path canonicalizes), public views under the bare
+    /// name, and pre-v2.55 views sit under the bare name with an
+    /// obj_schema attribution (the dotted-reference fallback).
+    fn view_key_candidates(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some((sch, base)) = name.rsplit_once('.') {
+            out.push(name.to_string());
+            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch)
+                && self.views.contains_key(base)
+            {
+                out.push(base.to_string());
+            }
+            return out;
+        }
+        for s in search_path_schemas() {
+            let cand = if s == "public" {
+                name.to_string()
+            } else {
+                format!("{}.{}", s, name)
+            };
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        if !out.iter().any(|c| c == name) {
+            out.push(name.to_string());
+        }
+        out
+    }
+
+    /// v2.55 finisher: the unique dotted view key whose leaf is
+    /// `name` (bare references only), mirroring table_suffix_key.
+    fn view_suffix_key(&self, name: &str) -> Option<String> {
+        if name.contains('.') {
+            return None;
+        }
+        let suffix = format!(".{}", name);
+        let mut found: Option<String> = None;
+        for (k, vs) in self.views.iter() {
+            if !k.contains('.') {
+                continue;
+            }
+            if !vs.iter().any(|v| v.dropped_xmax == 0) {
+                continue;
+            }
+            if k.len() > suffix.len() && k.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(k.clone());
+            }
+        }
+        found
+    }
+
+    /// v2.55 finisher: resolve a view reference to the storage key
+    /// holding a VISIBLE version, or None. Callers that index
+    /// `views` directly (drop/replace/undo paths) must go through
+    /// here — the written name is not always the key.
+    pub fn resolve_view_key(&self, name: &str, snap: &Snapshot, own: u64) -> Option<String> {
+        for key in self.view_key_candidates(name) {
+            if self
+                .views
+                .get(&key)
+                .is_some_and(|vs| vs.iter().any(|v| view_visible(v, snap, own)))
+            {
+                return Some(key);
+            }
+        }
+        if let Some(key) = self.view_suffix_key(name) {
+            if self
+                .views
+                .get(&key)
+                .is_some_and(|vs| vs.iter().any(|v| view_visible(v, snap, own)))
+            {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// v2.55 finisher: contains-key variant of resolve_view_key,
+    /// mirroring table_storage_key.
+    pub fn view_storage_key(&self, name: &str) -> String {
+        for key in self.view_key_candidates(name) {
+            if self.views.contains_key(&key) {
+                return key;
+            }
+        }
+        if let Some(key) = self.view_suffix_key(name) {
+            if self.views.contains_key(&key) {
+                return key;
+            }
+        }
+        name.to_string()
+    }
+
     /// First view version with `name` visible to (`snap`, `own`).
     pub fn find_view(&self, name: &str, snap: &Snapshot, own: u64) -> Option<&ViewDef> {
-        if let Some(v) = self
-            .views
-            .get(name)
-            .and_then(|vs| vs.iter().find(|v| view_visible(v, snap, own)))
-        {
-            return Some(v);
-        }
-        // v2.16: schema fallback (see find_table).
-        if let Some((sch, base)) = name.rsplit_once('.') {
-            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch) {
-                return self
-                    .views
-                    .get(base)
-                    .and_then(|vs| vs.iter().find(|v| view_visible(v, snap, own)));
+        // v2.55 finisher: candidate resolution, mirroring find_table
+        // (before this, find_view saw only the exact key plus the
+        // dotted->bare attribution fallback, so a view created under
+        // a non-default search_path was invisible to bare references
+        // from other search_paths and collided with same-leaf views
+        // in other schemas under the shared bare key).
+        for key in self.view_key_candidates(name) {
+            if let Some(v) = self
+                .views
+                .get(&key)
+                .and_then(|vs| vs.iter().find(|v| view_visible(v, snap, own)))
+            {
+                return Some(v);
             }
+        }
+        if let Some(key) = self.view_suffix_key(name) {
+            return self
+                .views
+                .get(&key)
+                .and_then(|vs| vs.iter().find(|v| view_visible(v, snap, own)));
         }
         None
     }
 
     /// Mutable variant of [`Database::find_view`].
     pub fn find_view_mut(&mut self, name: &str, snap: &Snapshot, own: u64) -> Option<&mut ViewDef> {
+        let key = self
+            .resolve_view_key(name, snap, own)
+            .unwrap_or_else(|| self.view_storage_key(name));
         self.views
-            .get_mut(name)
+            .get_mut(&key)
             .and_then(|vs| vs.iter_mut().find(|v| view_visible(v, snap, own)))
     }
 
@@ -7281,6 +7432,82 @@ impl Database {
             .and_then(|vs| vs.iter_mut().find(|s| seq_visible(s, snap, own)))
     }
 
+    /// v2.55: candidate storage keys for a permanent-table
+    /// reference, in resolution order (PG19 namespace.c, adapted to
+    /// this engine's key model where public relations are stored
+    /// under their bare name and other schemas' relations under
+    /// `schema.name`):
+    /// - a dotted reference tries its exact key, then the bare key
+    ///   when `obj_schema` attributes the bare table to that schema
+    ///   (the v2.16 fallback);
+    /// - a bare reference tries each search_path schema's key in
+    ///   order (`public` maps to the bare key), then the bare key
+    ///   itself (the historical public fallback), then a UNIQUE
+    ///   dotted key with this leaf (the find_type rule — a bare
+    ///   reference to a relation created inside a CREATE SCHEMA
+    ///   block or under an earlier search_path still resolves when
+    ///   exactly one schema holds it).
+    fn table_key_candidates(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some((sch, base)) = name.rsplit_once('.') {
+            out.push(name.to_string());
+            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch)
+                && self.tables.contains_key(base)
+            {
+                out.push(base.to_string());
+            }
+            return out;
+        }
+        for s in search_path_schemas() {
+            let cand = if s == "public" {
+                name.to_string()
+            } else {
+                format!("{}.{}", s, name)
+            };
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        if !out.iter().any(|c| c == name) {
+            out.push(name.to_string());
+        }
+        out
+    }
+
+    /// v2.55: the unique dotted storage key whose leaf is `name`
+    /// (bare references only), or None when zero or several schemas
+    /// hold such a table. Computed lazily by the find paths — this
+    /// scans the key set, so it only runs after the cheap
+    /// candidates miss.
+    fn table_suffix_key(&self, name: &str) -> Option<String> {
+        if name.contains('.') {
+            return None;
+        }
+        let suffix = format!(".{}", name);
+        let mut found: Option<String> = None;
+        for (k, vs) in self.tables.iter() {
+            // v2.55 finisher: only dotted keys can match a dotted
+            // suffix — skipping the (usually vast) bare-key majority
+            // keeps this fallback from taxing every resolution miss
+            // with a full catalog scan.
+            if !k.contains('.') {
+                continue;
+            }
+            // A key whose every version is dropped does not make
+            // a live name ambiguous.
+            if !vs.iter().any(|t| t.dropped_xmax == 0) {
+                continue;
+            }
+            if k.len() > suffix.len() && k.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(k.clone());
+            }
+        }
+        found
+    }
+
     /// First table version with `name` visible to (`snap`, `own`).
     pub fn find_table(
         &self,
@@ -7301,24 +7528,20 @@ impl Database {
                 return Some(t);
             }
         }
-        if let Some(t) = self
-            .tables
-            .get(name)
-            .and_then(|vs| vs.iter().find(|t| table_visible(t, snap, owns)))
-        {
-            return Some(t);
-        }
-        // v2.16: schema fallback — a qualified reference `s.t` to a
-        // table stored under its bare name whose obj_schema
-        // attribution is exactly `s` (ALTER TABLE SET SCHEMA on an
-        // unqualified name, or CREATE SCHEMA elements stored bare).
-        if let Some((sch, base)) = name.rsplit_once('.') {
-            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch) {
-                return self
-                    .tables
-                    .get(base)
-                    .and_then(|vs| vs.iter().find(|t| table_visible(t, snap, owns)));
+        for key in self.table_key_candidates(name) {
+            if let Some(t) = self
+                .tables
+                .get(&key)
+                .and_then(|vs| vs.iter().find(|t| table_visible(t, snap, owns)))
+            {
+                return Some(t);
             }
+        }
+        if let Some(key) = self.table_suffix_key(name) {
+            return self
+                .tables
+                .get(&key)
+                .and_then(|vs| vs.iter().find(|t| table_visible(t, snap, owns)));
         }
         None
     }
@@ -7330,16 +7553,54 @@ impl Database {
     /// that index `tables` directly must resolve through here: the
     /// raw written name is not always a key (ALTER ... SET SCHEMA
     /// on an unqualified name keeps the bare key).
+    /// v2.55: resolution now follows find_table's candidate order
+    /// (search_path, then the unique dotted suffix).
     pub fn table_storage_key(&self, name: &str) -> String {
-        if self.tables.contains_key(name) {
-            return name.to_string();
+        for key in self.table_key_candidates(name) {
+            if self.tables.contains_key(&key) {
+                return key;
+            }
         }
-        if let Some((sch, base)) = name.rsplit_once('.') {
-            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch) {
-                return base.to_string();
+        if let Some(key) = self.table_suffix_key(name) {
+            if self.tables.contains_key(&key) {
+                return key;
             }
         }
         name.to_string()
+    }
+
+    /// v2.55 fix round 2: resolve a table reference to its storage
+    /// key, requiring a version VISIBLE to (`snap`, `owns`) — the
+    /// exact key find_table's permanent-table search would hit.
+    /// table_storage_key alone is not sufficient for callers that
+    /// index `tables` directly: it prefers `contains_key`, so a
+    /// dropped-only entry under an earlier candidate (e.g. a bare
+    /// key whose versions are all dropped) shadows the live dotted
+    /// key find_table actually resolved via a later candidate or
+    /// the suffix fallback — indexing the dropped entry then finds
+    /// no visible version (the alter_swap "visible above" panic on
+    /// GRANT ALL ON ALL TABLES IN SCHEMA, where roles.rs iterates
+    /// raw map keys through this path).
+    pub fn resolve_table_key(&self, name: &str, snap: &Snapshot, owns: &[u64]) -> Option<String> {
+        for key in self.table_key_candidates(name) {
+            if self
+                .tables
+                .get(&key)
+                .is_some_and(|vs| vs.iter().any(|t| table_visible(t, snap, owns)))
+            {
+                return Some(key);
+            }
+        }
+        if let Some(key) = self.table_suffix_key(name) {
+            if self
+                .tables
+                .get(&key)
+                .is_some_and(|vs| vs.iter().any(|t| table_visible(t, snap, owns)))
+            {
+                return Some(key);
+            }
+        }
+        None
     }
 
     /// Mutable variant of [`Database::find_table`].
@@ -7350,6 +7611,13 @@ impl Database {
         owns: &[u64],
         session: u64,
     ) -> Option<&mut Table> {
+        // v2.55: resolve the storage key first (find_table's
+        // candidate order) so only one mutable borrow is live.
+        // Fix round 2: prefer the visibility-aware resolution so a
+        // dropped-only candidate cannot shadow the live key.
+        let key = self
+            .resolve_table_key(name, snap, owns)
+            .unwrap_or_else(|| self.table_storage_key(name));
         // v0.22: a session-local temp table shadows the permanent one.
         if let Some(t) = self
             .temp_tables
@@ -7358,19 +7626,6 @@ impl Database {
         {
             return Some(t);
         }
-        // v2.16: schema fallback (see find_table) — resolve the
-        // storage key first so only one mutable borrow is live.
-        let key: String = if self.tables.contains_key(name) {
-            name.to_string()
-        } else if let Some((sch, base)) = name.rsplit_once('.') {
-            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch) {
-                base.to_string()
-            } else {
-                name.to_string()
-            }
-        } else {
-            name.to_string()
-        };
         self.tables
             .get_mut(&key)
             .and_then(|vs| vs.iter_mut().find(|t| table_visible(t, snap, owns)))
@@ -7620,11 +7875,120 @@ impl Database {
 
     // -- v0.8: secondary index maintenance -------------------------------
 
+    /// v2.55: the storage key for an index named `ix_name` on
+    /// `table`. PG19 keeps index names in the owning table's
+    /// schema namespace; this engine's index map is global, so an
+    /// index on a schema-qualified table (storage key `s.t`) is
+    /// keyed `s.<ix_name>` while its IndexDef.name stays the bare
+    /// name (pg_class.relname). Indexes on bare (public) tables
+    /// keep the historical bare key.
+    pub fn index_storage_key(&self, table: &str, ix_name: &str) -> String {
+        if ix_name.contains('.') {
+            return ix_name.to_string();
+        }
+        let tkey = self.table_storage_key(table);
+        if let Some((sch, _)) = tkey.split_once('.') {
+            return format!("{}.{}", sch, ix_name);
+        }
+        ix_name.to_string()
+    }
+
+    /// v2.55: candidate storage keys for an index reference, in
+    /// resolution order: the exact key; for a dotted reference the
+    /// bare key when `obj_schema` attributes it to that schema; for
+    /// a bare reference each search_path schema's key, then the
+    /// bare key.
+    fn index_key_candidates(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some((sch, base)) = name.rsplit_once('.') {
+            out.push(name.to_string());
+            if self.obj_schema.get(base).map(|s| s.as_str()) == Some(sch)
+                && self.indexes.contains_key(base)
+            {
+                out.push(base.to_string());
+            }
+            return out;
+        }
+        for s in search_path_schemas() {
+            if s == "public" {
+                continue;
+            }
+            let cand = format!("{}.{}", s, name);
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        out.push(name.to_string());
+        out
+    }
+
+    /// v2.55: the unique dotted index key whose leaf is `name`
+    /// (bare references only), or None when zero or several
+    /// schemas hold such an index.
+    fn index_suffix_key(&self, name: &str) -> Option<String> {
+        if name.contains('.') {
+            return None;
+        }
+        let suffix = format!(".{}", name);
+        let mut found: Option<String> = None;
+        for (k, ix) in self.indexes.iter() {
+            // Dropped indexes stay in the map for MVCC; they do
+            // not make a live name ambiguous.
+            if ix.def.dropped_xmax != 0 {
+                continue;
+            }
+            if k.len() > suffix.len() && k.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(k.clone());
+            }
+        }
+        found
+    }
+
+    /// v2.55: resolve an index reference to its storage key, when
+    /// a visible index matches.
+    pub fn resolve_index_key(&self, name: &str, snap: &Snapshot, owns: &[u64]) -> Option<String> {
+        for key in self.index_key_candidates(name) {
+            if self
+                .indexes
+                .get(&key)
+                .is_some_and(|ix| index_visible(&ix.def, snap, owns))
+            {
+                return Some(key);
+            }
+        }
+        if let Some(key) = self.index_suffix_key(name) {
+            if self
+                .indexes
+                .get(&key)
+                .is_some_and(|ix| index_visible(&ix.def, snap, owns))
+            {
+                return Some(key);
+            }
+        }
+        None
+    }
+
     /// Index definition visible to (`snap`, `own`), if any.
     pub fn find_index(&self, name: &str, snap: &Snapshot, owns: &[u64]) -> Option<&Index> {
-        self.indexes
-            .get(name)
-            .filter(|ix| index_visible(&ix.def, snap, owns))
+        for key in self.index_key_candidates(name) {
+            if let Some(ix) = self
+                .indexes
+                .get(&key)
+                .filter(|ix| index_visible(&ix.def, snap, owns))
+            {
+                return Some(ix);
+            }
+        }
+        if let Some(key) = self.index_suffix_key(name) {
+            return self
+                .indexes
+                .get(&key)
+                .filter(|ix| index_visible(&ix.def, snap, owns));
+        }
+        None
     }
 
     /// Mutable twin of [`Database::find_index`].
@@ -7634,13 +7998,34 @@ impl Database {
         snap: &Snapshot,
         owns: &[u64],
     ) -> Option<&mut Index> {
+        let key = self.resolve_index_key(name, snap, owns)?;
         self.indexes
-            .get_mut(name)
+            .get_mut(&key)
             .filter(|ix| index_visible(&ix.def, snap, owns))
     }
 
     /// All index definitions on `table` visible to (`snap`, `own`),
     /// sorted by name for determinism.
+
+    /// v2.55 finisher: cheap index-ownership test for the per-row
+    /// index-maintenance scans. The v2.55 key-space comparison
+    /// resolved EVERY index's def.table through table_storage_key
+    /// on EVERY row — and that resolution can fall into
+    /// table_suffix_key, an O(#tables) scan, making bulk inserts
+    /// O(rows x indexes x tables) (30s+ timeouts with ~1500 indexes
+    /// present, vs ~2s on the pre-v2.55 exact compare). def.table
+    /// realistically appears in one of three spellings of the same
+    /// table: as written at DML time, its storage key, or the bare
+    /// leaf of the key (the CREATE INDEX statement's spelling when
+    /// the table lives under a qualified key) — string equality
+    /// against that set is exact for those forms and O(1).
+    #[inline(always)]
+    fn index_table_matches(def_table: &str, table: &str, want: &str) -> bool {
+        def_table == table
+            || def_table == want
+            || def_table == want.rsplit('.').next().unwrap_or(want)
+    }
+
     pub fn visible_indexes_for(
         &self,
         table: &str,
@@ -7663,10 +8048,21 @@ impl Database {
             out.sort_by(|a, b| a.def.name.cmp(&b.def.name));
             return out;
         }
+        // v2.55: compare in storage-key space — IndexDef.table is
+        // recorded in whatever form the creating statement used,
+        // while callers pass the name as written (DROP TABLE pt
+        // under search_path=fkpart9 orphaned pt's PK index).
+        // v2.55 finisher: via the cheap spelling set (see
+        // index_table_matches) — this runs per statement, not per
+        // row, but the same O(indexes x tables) hazard applies.
+        let want = self.table_storage_key(table);
         let mut out: Vec<&Index> = self
             .indexes
             .values()
-            .filter(|ix| ix.def.table == table && index_visible(&ix.def, snap, owns))
+            .filter(|ix| {
+                Self::index_table_matches(&ix.def.table, table, &want)
+                    && index_visible(&ix.def, snap, owns)
+            })
             .collect();
         out.sort_by(|a, b| a.def.name.cmp(&b.def.name));
         out
@@ -7713,18 +8109,90 @@ impl Database {
             }
             return;
         }
+        // v2.55: iterate (key, index) pairs — the map key is the
+        // authoritative handle (it may be schema-qualified while
+        // def.name stays bare).
+        // v2.55 fix round: compare def.table in storage-key space,
+        // like visible_indexes_for — def.table records the creating
+        // statement's spelling (qualified for tables created under a
+        // non-public search_path) while callers pass the name as
+        // written; the exact comparison silently maintained NO index
+        // for schema-qualified tables (unique checks then saw empty
+        // trees: rowsecurity's document_pkey leaks).
+        let want = self.table_storage_key(table);
         let targets: Vec<(String, Vec<usize>)> = self
             .indexes
-            .values()
+            .iter()
             // v0.88: expression / partial indexes are catalog-only (never
             // built or maintained).
-            .filter(|ix| ix.def.table == table && ix.def.dropped_xmax == 0 && ix.def.planner_usable)
-            .map(|ix| (ix.def.name.clone(), ix.def.cols.clone()))
+            .filter(|(_, ix)| {
+                Self::index_table_matches(&ix.def.table, table, &want)
+                    && ix.def.dropped_xmax == 0
+                    && ix.def.planner_usable
+            })
+            .map(|(k, ix)| (k.clone(), ix.def.cols.clone()))
             .collect();
         for (name, cols) in targets {
             let key = IndexKey(cols.iter().map(|&c| values[c].clone()).collect());
             if let Some(ix) = self.indexes.get_mut(&name) {
                 ix.insert(key, row_id);
+            }
+        }
+    }
+
+    /// v2.55 finisher: batch form of [`Self::index_insert_row`] —
+    /// the target-index list is computed ONCE for the whole batch
+    /// instead of rescanning the index map per row (the scan is
+    /// O(#indexes); a bulk INSERT...SELECT over N rows paid it N
+    /// times, which in a fat catalog blew the 30s statement budget
+    /// even with the cheap spelling-set compare).
+    pub fn index_insert_batch(&mut self, table: &str, rows: &[(u64, Row)], session: u64) {
+        if self.is_temp_table(session, table) {
+            let targets: Vec<(String, Vec<usize>)> = self
+                .temp_indexes
+                .get(&session)
+                .map(|m| {
+                    m.values()
+                        .filter(|ix| {
+                            ix.def.table == table
+                                && ix.def.dropped_xmax == 0
+                                && ix.def.planner_usable
+                        })
+                        .map(|ix| (ix.def.name.clone(), ix.def.cols.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (row_id, values) in rows {
+                for (name, cols) in &targets {
+                    let key = IndexKey(cols.iter().map(|&c| values[c].clone()).collect());
+                    if let Some(ix) = self
+                        .temp_indexes
+                        .get_mut(&session)
+                        .and_then(|m| m.get_mut(name))
+                    {
+                        ix.insert(key, *row_id);
+                    }
+                }
+            }
+            return;
+        }
+        let want = self.table_storage_key(table);
+        let targets: Vec<(String, Vec<usize>)> = self
+            .indexes
+            .iter()
+            .filter(|(_, ix)| {
+                Self::index_table_matches(&ix.def.table, table, &want)
+                    && ix.def.dropped_xmax == 0
+                    && ix.def.planner_usable
+            })
+            .map(|(k, ix)| (k.clone(), ix.def.cols.clone()))
+            .collect();
+        for (row_id, values) in rows {
+            for (name, cols) in &targets {
+                let key = IndexKey(cols.iter().map(|&c| values[c].clone()).collect());
+                if let Some(ix) = self.indexes.get_mut(name) {
+                    ix.insert(key, *row_id);
+                }
             }
         }
     }
@@ -7743,12 +8211,18 @@ impl Database {
     /// table shape, so it keeps the strict variant, where a mismatch is a
     /// bug that should surface.
     pub fn index_insert_row_replay(&mut self, table: &str, row_id: u64, values: &[Value]) {
+        // v2.55 fix round: storage-key comparison (see index_insert_row).
+        let want = self.table_storage_key(table);
         let targets: Vec<(String, Vec<usize>)> = self
             .indexes
-            .values()
-            .filter(|ix| ix.def.table == table && ix.def.dropped_xmax == 0 && ix.def.planner_usable)
-            .filter(|ix| ix.def.cols.iter().all(|&c| c < values.len()))
-            .map(|ix| (ix.def.name.clone(), ix.def.cols.clone()))
+            .iter()
+            .filter(|(_, ix)| {
+                Self::index_table_matches(&ix.def.table, table, &want)
+                    && ix.def.dropped_xmax == 0
+                    && ix.def.planner_usable
+            })
+            .filter(|(_, ix)| ix.def.cols.iter().all(|&c| c < values.len()))
+            .map(|(k, ix)| (k.clone(), ix.def.cols.clone()))
             .collect();
         for (name, cols) in targets {
             let key = IndexKey(cols.iter().map(|&c| values[c].clone()).collect());
@@ -7763,13 +8237,22 @@ impl Database {
     /// and VACUUM of dead versions. (DELETE/UPDATE keep the entry — the
     /// version still exists, just invisibly.)
     pub fn index_remove_row(&mut self, table: &str, row_id: u64, values: &[Value]) {
+        // v2.55: iterate (key, index) pairs — the map key is the
+        // authoritative handle (it may be schema-qualified while
+        // def.name stays bare).
+        // v2.55 fix round: storage-key comparison (see index_insert_row).
+        let want = self.table_storage_key(table);
         let targets: Vec<(String, Vec<usize>)> = self
             .indexes
-            .values()
+            .iter()
             // v0.88: expression / partial indexes are catalog-only (never
             // built or maintained).
-            .filter(|ix| ix.def.table == table && ix.def.dropped_xmax == 0 && ix.def.planner_usable)
-            .map(|ix| (ix.def.name.clone(), ix.def.cols.clone()))
+            .filter(|(_, ix)| {
+                Self::index_table_matches(&ix.def.table, table, &want)
+                    && ix.def.dropped_xmax == 0
+                    && ix.def.planner_usable
+            })
+            .map(|(k, ix)| (k.clone(), ix.def.cols.clone()))
             .collect();
         for (name, cols) in targets {
             let key = IndexKey(cols.iter().map(|&c| values[c].clone()).collect());
@@ -10134,7 +10617,17 @@ pub fn undo_write_op(eng: &mut Engine, owns: &[u64], op: &WriteOp) {
         }
         WriteOp::DropTable { name, prev_xmax } => {
             if let Some(versions) = eng.db.tables.get_mut(name) {
-                if let Some(t) = versions.iter_mut().find(|t| owns.contains(&t.dropped_xmax)) {
+                // v2.55: reset the LAST version dropped by us — the
+                // one live at drop time. Earlier versions may also
+                // carry our dropped_xmax (a partitioned parent's
+                // child-unlink ALTERs during the same DROP); reviving
+                // the first match resurrects a stale duplicate that
+                // shadows later commits (see the AlterTable undo).
+                if let Some(t) = versions
+                    .iter_mut()
+                    .rev()
+                    .find(|t| owns.contains(&t.dropped_xmax))
+                {
                     t.dropped_xmax = *prev_xmax;
                 }
             }
@@ -10355,18 +10848,35 @@ pub fn undo_write_op(eng: &mut Engine, owns: &[u64], op: &WriteOp) {
         } => {
             // Remove our altered version (under the new name if renamed),
             // then restore the previous table under its original name.
+            // v2.55: restore AT the position the altered-away version
+            // occupied, not at the end of the list. find_table takes
+            // the FIRST visible version; when a later DropTable undo
+            // has already resurrected the original in place (DROP of
+            // a partitioned parent inside a txn first ALTERs it via
+            // child unlinking), an appended restored copy duplicates
+            // it, and every subsequent version commit lands AFTER
+            // the stale copy and is shadowed by it — ALTERs and
+            // ATTACHes on the parent silently lost their effect
+            // (foreign_key.sql fk_partitioned_fk_4 detach).
             let target = renamed_to.as_deref().unwrap_or(name);
+            let pos = eng.db.tables.get(target).and_then(|versions| {
+                versions.iter().position(|t| {
+                    t.created_xmin == prev.created_xmin && owns.contains(&t.dropped_xmax)
+                })
+            });
             if let Some(versions) = eng.db.tables.get_mut(target) {
                 versions.retain(|t| !owns.contains(&t.created_xmin));
                 if versions.is_empty() {
                     eng.db.tables.remove(target);
                 }
             }
-            eng.db
-                .tables
-                .entry(name.clone())
-                .or_default()
-                .push(prev.clone());
+            let versions = eng.db.tables.entry(name.clone()).or_default();
+            match pos {
+                Some(p) if p <= versions.len() => {
+                    versions.insert(p.min(versions.len()), prev.clone())
+                }
+                _ => versions.push(prev.clone()),
+            }
             // v0.42: a row-rewriting ALTER (ADD/DROP COLUMN) mints fresh
             // row ids and migrates index entries at exec time, so rolling
             // back must restore the old id->key mapping or index scans

@@ -64,6 +64,16 @@ pub(crate) fn from_schema_item(
             col_aliases,
             ..
         } => {
+            // v2.55: pg_catalog.-qualified references describe
+            // against the bare catalog name (mirrors build_source).
+            let bare_owned: String;
+            let name: &String = match name.strip_prefix("pg_catalog.") {
+                Some(rest) => {
+                    bare_owned = rest.to_string();
+                    &bare_owned
+                }
+                None => name,
+            };
             // v0.23: `FROM tbl [AS] x (a, b, c)` — positional column
             // renames, applied on every describe sub-path (the executor
             // already applies them; the describe path ignored them).

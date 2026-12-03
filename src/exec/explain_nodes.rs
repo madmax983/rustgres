@@ -2801,7 +2801,10 @@ pub(crate) fn plan_select(
                                 .temp_indexes
                                 .get(&session)
                                 .and_then(|m| m.get(&hint.index))
-                                .or_else(|| eng.db.indexes.get(&hint.index))
+                                // v2.55 fix round: find_index resolves
+                                // the bare def name to the (possibly
+                                // schema-qualified) map key.
+                                .or_else(|| eng.db.find_index(&hint.index, snap, &[own]))
                                 .map(|ix| ix.def.col_names.clone())
                                 .unwrap_or_default();
                             pg_scan_output(

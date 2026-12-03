@@ -6484,7 +6484,7 @@ pub(crate) fn eval_satisfies_hash_partition(
             }
             // A view (or any non-table relation) opens fine in PG
             // and then fails the hash-partitioned check below.
-            if q.eng.db.views.contains_key(base) {
+            if q.eng.db.find_view(base, q.snap, q.own).is_some() {
                 return Err(exec_err(
                     "22023",
                     format!("\"{}\" is not a hash partitioned table", base),
@@ -7395,6 +7395,37 @@ pub(crate) fn eval_func(
                 for p in q.eng.db.publications.values() {
                     if p.oid as i64 == *oid {
                         return Ok(Value::text(format!("publication {}", p.name)));
+                    }
+                }
+                return Err(exec_err(
+                    "22023",
+                    format!("could not find object with OID {}", oid),
+                ));
+            }
+            // pg_constraint (2606): "constraint X on table Y"
+            // (objectaddress.c). Resolved through the same
+            // pg_constraint scan that assigns the OIDs.
+            2606 => {
+                let (_, rows) =
+                    crate::exec::catalog::pg_constraint_scan(&q.eng.db, q.snap, q.own, q.session);
+                for row in &rows {
+                    if let (Value::Int(ro), Value::Text(cname), Value::Int(relid)) =
+                        (&row.cells[0], &row.cells[1], &row.cells[8])
+                    {
+                        if *ro == *oid {
+                            let tname = q
+                                .eng
+                                .db
+                                .tables
+                                .iter()
+                                .find(|(_, vs)| vs.iter().any(|t| t.oid as i64 == *relid))
+                                .map(|(k, _)| crate::exec::cast::regclass_display_name(q, k))
+                                .unwrap_or_else(|| relid.to_string());
+                            return Ok(Value::text(format!(
+                                "constraint {} on table {}",
+                                cname, tname
+                            )));
+                        }
                     }
                 }
                 return Err(exec_err(
