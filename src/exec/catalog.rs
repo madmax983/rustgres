@@ -5768,6 +5768,16 @@ pub(crate) fn pg_type_schema() -> Vec<QCol> {
 /// `ALTER TABLE attmp_array2 RENAME TO _attmp_array`, attmp_array's
 /// array type is `__attmp_array`, exactly as PG reports it).
 pub(crate) fn array_type_name(db: &Database, base: &str) -> String {
+    let taken = array_type_name_taken_set(db);
+    array_type_name_with(&taken, base)
+}
+
+/// The set of type and relation names `array_type_name` collides
+/// against. Building this once and reusing it across every
+/// `array_type_name_with` call in a single `pg_type_scan` avoids
+/// rebuilding an O(T+N)-sized `HashSet` on each of the T+N calls a
+/// full scan makes.
+fn array_type_name_taken_set(db: &Database) -> std::collections::HashSet<&str> {
     let mut taken: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for k in db.types.keys() {
         taken.insert(k.as_str());
@@ -5775,6 +5785,10 @@ pub(crate) fn array_type_name(db: &Database, base: &str) -> String {
     for k in db.tables.keys() {
         taken.insert(k.rsplit('.').next().unwrap_or(k));
     }
+    taken
+}
+
+fn array_type_name_with(taken: &std::collections::HashSet<&str>, base: &str) -> String {
     let mut cand = format!("_{}", base);
     while taken.contains(cand.as_str()) {
         cand = format!("_{}", cand);
@@ -5784,6 +5798,9 @@ pub(crate) fn array_type_name(db: &Database, base: &str) -> String {
 
 pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
     let schema = pg_type_schema();
+    // Built once and reused by every array_type_name_with call below
+    // instead of being rebuilt per type/table (see array_type_name).
+    let taken = array_type_name_taken_set(db);
     let mut names: Vec<&String> = db.types.keys().collect();
     names.sort();
     let mut out: Vec<QRow> = Vec::new();
@@ -5851,7 +5868,7 @@ pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
                 Value::SingleChar(b','),
                 Value::Int(0),
                 Value::Int(0),
-                Value::Int(name_oid(&array_type_name(db, name)) as i64),
+                Value::Int(name_oid(&array_type_name_with(&taken, name)) as i64),
                 Value::Int(0),
                 Value::Int(0),
                 Value::Int(0),
@@ -5918,7 +5935,7 @@ pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
         let align = if st.composite.is_some() { b'd' } else { b'i' };
         out.push(array_row(
             name_oid(name) as i64,
-            &array_type_name(db, name),
+            &array_type_name_with(&taken, name),
             align,
         ));
     }
@@ -5929,7 +5946,7 @@ pub(crate) fn pg_type_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
             continue;
         };
         let base = key.rsplit('.').next().unwrap_or(key);
-        let arr = array_type_name(db, base);
+        let arr = array_type_name_with(&taken, base);
         out.push(QRow {
             cells: Row::new(vec![
                 Value::Int(name_oid(base) as i64),

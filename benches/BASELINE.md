@@ -2,6 +2,150 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `array_type_name` rebuilds the full type/table name set on every call — fix — 2026-12-02
+
+Fixes the target identified in the baseline entry immediately below
+this one.
+
+### Hypothesis
+
+`array_type_name(db, base)` (`src/exec/catalog.rs`) builds a fresh
+`HashSet<&str>` over every type name and every table name on each
+call, just to find a collision-free array-type name for one `base`.
+`pg_type_scan` calls it once per user type and once per table (two
+call sites, each inside a loop over `db.types` / `db.tables`), so
+one `pg_type_scan` invocation rebuilds that O(T+N)-sized set T+N
+times -- O((T+N)^2) total, even though the set is identical on every
+call within the same scan (the catalog does not change mid-scan).
+Hoisting the set-build out of the loops and reusing it across every
+call site inside `pg_type_scan` removes the quadratic blowup without
+changing which name any type or table resolves to.
+
+### Change
+
+`src/exec/catalog.rs`: split `array_type_name` into
+`array_type_name_taken_set(db)` (builds the `HashSet<&str>`) and
+`array_type_name_with(taken, base)` (the existing collision-walk
+loop, now taking the set as a parameter). The public
+`array_type_name(db, base)` wrapper is unchanged in behavior --
+still builds its own set and calls `array_type_name_with` -- so
+cast.rs's single-call site (`regtype` array-name resolution) is
+untouched. `pg_type_scan` now calls `array_type_name_taken_set`
+once at the top of the function and passes the result to
+`array_type_name_with` at all three of its call sites instead of
+calling `array_type_name` fresh each time. Same inputs, same
+collision rule, same order of calls -- only how many times the set
+gets rebuilt changed. All 1643 tests pass unchanged; `cargo clippy
+--all-targets --all-features -- -D warnings` has the same 1729
+pre-existing findings before and after (none in the changed lines).
+
+### Measurement
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--rounds 10`:
+
+| tables | Ir before | Ir after | delta |
+|---|---|---|---|
+| 100 | 2,605,525,592 | 287,340,453 | **-89.0%** |
+| 200 | 9,879,654,829 | 580,350,228 | **-94.1%** |
+| 400 | 38,441,484,917 | 1,208,973,898 | **-96.9%** |
+
+The asymptotic shape changes too: before, `Ir` grew ~3.8-3.9x per
+doubling of the table count (O(n^2)); after, it grows ~2.0-2.1x per
+doubling (580,350,228 / 287,340,453 = 2.02x; 1,208,973,898 /
+580,350,228 = 2.08x) -- O(n), matching the fix.
+
+`callgrind_annotate --inclusive=yes` on the kept `--tables 400
+--rounds 3` logs: `pg_type_scan` drops from 95.51% to **10.62%** of
+total `Ir` (inclusive); `array_type_name_taken_set` (2.37%) +
+`array_type_name_with` (1.27%) together replace the 95.15%
+`array_type_name` used to cost. Both the `Ir` delta (floor: >=5%)
+and the asymptotic-complexity improvement (demonstrated across 3
+input sizes) clear the impact floor by a wide margin. Profiles
+committed: `benches/profiles/callgrind.out.pgtype-{base,after}-n400r3-2026-12-02`.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_pgtype_scan.py --tool callgrind --sizes --rounds 10
+python3 benches/profile_pgtype_scan.py --tool callgrind --tables 400 --rounds 3 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --auto=no --inclusive=yes /tmp/cg.out | \
+    grep -i "array_type_name\|pg_type_scan"
+```
+
+
+## Bolt: `pg_type_scan` calls `array_type_name` once per type/table, rebuilding an O(T+N) name set each time — baseline — 2026-12-02
+
+### Workload
+
+v2.54 added per-relation rowtype/array-type rows to `pg_type`
+(`src/exec/catalog.rs::pg_type_scan`): every user type now also gets
+an array-type row, and every table gets both a rowtype row and an
+array-type row, matching PG19's "every relation has a composite type
+and an array type" rule. This path had never been profiled. New
+harness `benches/profile_pgtype_scan.py` (self-contained
+callgrind/dhat driver, same pattern as `profile_analyze.py`): create
+N ordinary tables, then run `SELECT * FROM pg_type` -- the catalog
+introspection every ORM/driver runs at connect time and after DDL
+(psycopg2, SQLAlchemy, JDBC, `psql \d`) to refresh its type-OID
+cache. `--rounds` repeats the same `SELECT * FROM pg_type` against
+the static schema (the catalog does not mutate between selects),
+the same multiplier trick `profile_analyze.py` uses.
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--tables {100,200,400} --rounds 10`:
+
+| tables | rounds | `Ir` | ratio vs. half the tables |
+|---|---|---|---|
+| 100 | 10 | 2,605,525,592 | -- |
+| 200 | 10 | 9,879,654,829 | **3.79x** |
+| 400 | 10 | 38,441,484,917 | **3.89x** |
+
+Doubling the table count should double the per-row catalog-scan work
+(~2x) if the scan were linear in the number of types+tables; instead
+`Ir` grows ~3.8-3.9x per doubling, consistent with O(n^2).
+
+`callgrind_annotate --inclusive=yes` on a kept log
+(`--tables 400 --rounds 3`, `benches/profiles/callgrind.out.pgtype-base-n400r3-2026-12-02`)
+confirms the mechanism: `pg_type_scan` is **95.51%** of total `Ir`
+(inclusive), and essentially the whole of that -- `array_type_name`
+alone -- is **95.15%** of total `Ir` (inclusive). The top self-cost
+entries underneath it are `core::hash::sip::Sip13Rounds::{c,d}_rounds`,
+`sip::Hasher::write` and `sip::u8to64_le`: `std`'s default-hasher
+`SipHash13` mixing the keys of a `HashSet<&str>` that gets rebuilt
+from scratch on every single call.
+
+### Hypothesis
+
+`array_type_name(db, base)` builds a fresh `HashSet<&str>` over
+every type name and every table name on each call, just to find a
+collision-free array-type name for one `base`. `pg_type_scan` calls
+it once per user type and once per table (two call sites, each
+inside a `for` loop over `db.types` / `db.tables`), so one
+`pg_type_scan` invocation rebuilds that O(T+N)-sized set T+N times --
+O((T+N)^2) total, when the set is identical on every call within the
+same scan (the catalog does not change mid-scan). Hoisting the
+set-build out of the loops and reusing it across all three call
+sites inside `pg_type_scan` should remove the quadratic blowup
+without changing which name any type or table resolves to (same
+inputs, same collision rule, same order of calls).
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_pgtype_scan.py --tool callgrind --sizes --rounds 10
+python3 benches/profile_pgtype_scan.py --tool callgrind --tables 400 --rounds 3 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --auto=no --inclusive=yes /tmp/cg.out | \
+    grep -i "array_type_name\|pg_type_scan"
+```
+
+
 ## Bolt: session TimeZone lookups clone a String just to borrow it — fix — 2026-12-01
 
 ### Workload
