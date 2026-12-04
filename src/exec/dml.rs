@@ -377,6 +377,13 @@ pub(crate) fn coerce_value(
             Some(Value::Numeric(Numeric::from_i64(*i as i64)))
         }
         (Value::Int(i), ColType::BigInt) => Some(Value::BigInt(*i)),
+        // v2.56: int4 -> regclass is an identity assignment cast
+        // (the oid rides as Value::Int; regclass rendering happens
+        // at output). eval_cast cannot do it (it needs the
+        // catalog), which broke tableoid generated columns of
+        // regclass type.
+        (Value::Int(i), ColType::Regclass) => Some(Value::Int(*i)),
+        (Value::BigInt(i), ColType::Regclass) => Some(Value::Int(*i as i64)),
         (Value::Int(i), ColType::Float4) => Some(Value::Float4(*i as f32)),
         (Value::Int(i), ColType::Float) => Some(Value::Float(*i as f64)),
         (Value::Int(i), ColType::Numeric(_)) => Some(Value::Numeric(Numeric::from_i64(*i))),
@@ -416,7 +423,10 @@ pub(crate) fn coerce_value(
     // timestamp(tz), timestamp(tz) -> date are all castcontext 'a').
     // eval_assign_cast / eval_cast implement exactly those
     // conversions; everything else stays a 42804 type mismatch.
-    let io_or_family = matches!(col_type, ColType::Text | ColType::Oid)
+    // v2.56: regclass joins the oid family here — int4 -> regclass
+    // is a PG assignment cast (a tableoid generated column of
+    // regclass type computes into it).
+    let io_or_family = matches!(col_type, ColType::Text | ColType::Oid | ColType::Regclass)
         || (matches!(
             v,
             Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_)
@@ -505,6 +515,11 @@ pub(crate) fn describe_returning(
     qual: &str,
     extra: &[Vec<QCol>],
     returning: &[SelectItem],
+    // v2.56: PG19 RETURNING old/new aliases (UPDATE/DELETE only):
+    // `old.*` / `new.*` expand to the target's columns qualified
+    // by "old"/"new", and old.col / new.col resolve against extra
+    // old/new scopes appended to the type schema.
+    old_new: bool,
 ) -> Result<(Vec<(String, ColType)>, Vec<SelectItem>), ExecError> {
     let t = eng
         .db
@@ -542,6 +557,20 @@ pub(crate) fn describe_returning(
                             alias: None,
                         });
                     }
+                }
+            }
+            SelectItem::AllOf(q) if old_new && (q == "old" || q == "new") => {
+                // v2.56: RETURNING old.* / new.* (PG19): the
+                // pre-/post-image of the target row, output names
+                // are the bare column names.
+                for (n, _) in &t.columns {
+                    expanded.push(SelectItem::Expr {
+                        expr: Expr::Column {
+                            table: Some(q.clone()),
+                            name: n.clone(),
+                        },
+                        alias: None,
+                    });
                 }
             }
             SelectItem::AllOf(q) if q == qual => {
@@ -592,6 +621,31 @@ pub(crate) fn describe_returning(
         hidden: false,
         src_ord: 0,
     }));
+    // v2.56: append the old/new scopes only when the expanded list
+    // actually references them — unqualified references must keep
+    // resolving to the target row alone.
+    if old_new {
+        let uses_old_new = expanded.iter().any(|it| {
+            let SelectItem::Expr { expr, .. } = it else {
+                return false;
+            };
+            let mut refs = Vec::new();
+            crate::sql::collect_col_refs(expr, &mut refs);
+            refs.iter()
+                .any(|(q, _)| q.as_deref() == Some("old") || q.as_deref() == Some("new"))
+        });
+        if uses_old_new {
+            for qn in ["old", "new"] {
+                combined.extend(t.columns.iter().map(|(n, ty)| QCol {
+                    qual: qn.to_string(),
+                    name: n.clone(),
+                    ty: *ty,
+                    hidden: false,
+                    src_ord: 0,
+                }));
+            }
+        }
+    }
     let schemas: Vec<Vec<QCol>> = vec![combined];
     let refs: Vec<&[QCol]> = schemas.iter().map(|s| s.as_slice()).collect();
     let mut out = Vec::new();
@@ -4725,6 +4779,25 @@ pub(crate) fn exec_insert_inner(
                             ));
                         }
                     }
+                    // v2.56: generated values are computed BEFORE
+                    // the store image is snapshotted — the stored
+                    // row must carry the computed cells (the
+                    // RETURNING image always did; the store image
+                    // was a stale pre-compute clone, so a later
+                    // statement reading the stored generated cell
+                    // saw the previous version's value).
+                    let mut new_values = new_values;
+                    compute_generated_columns(
+                        eng,
+                        ctx.snap,
+                        ctx.own,
+                        ctx.session,
+                        ctx.role,
+                        &meta_for_upsert,
+                        &mut new_values,
+                    )?;
+                    // v2.53: timestamp typmod rounding at assignment.
+                    apply_ts_typmods(&meta_for_upsert, &mut new_values);
                     // Store and index in conflict-target order.
                     let mut store_values: Vec<Value> = if partitioned_upsert {
                         let lu = &leaf_ctxs[&ctable];
@@ -4754,18 +4827,6 @@ pub(crate) fn exec_insert_inner(
                             ),
                         ));
                     }
-                    let mut new_values = new_values;
-                    compute_generated_columns(
-                        eng,
-                        ctx.snap,
-                        ctx.own,
-                        ctx.session,
-                        ctx.role,
-                        &meta_for_upsert,
-                        &mut new_values,
-                    )?;
-                    // v2.53: timestamp typmod rounding at assignment.
-                    apply_ts_typmods(&meta_for_upsert, &mut new_values);
                     check_row_constraints(
                         eng,
                         ctx.snap,
@@ -5077,6 +5138,7 @@ pub(crate) fn exec_insert_inner(
             alias.as_deref().unwrap_or(table),
             &[],
             eff_returning,
+            false,
         )?;
         let schema: Vec<QCol> = meta_for_upsert
             .columns
@@ -5599,9 +5661,12 @@ pub(crate) fn exec_update_inner(
     // order); rows whose partition key changed are planned as moves
     // (src leaf, old id, prev xmax, dst leaf, new values in dst order).
     // `ret_new` carries every new row in parent order for RETURNING.
-    let (plan, moves, ret_new, ret_from, ret_prov_ids, from_schema): (
+    let (plan, moves, ret_new, ret_old, ret_from, ret_prov_ids, from_schema): (
         Vec<(String, u64, u64, Row)>,
         Vec<(String, u64, u64, String, Row)>,
+        Vec<Row>,
+        // v2.56: pre-update images in parent order, parallel to
+        // ret_new (RETURNING old.*).
         Vec<Row>,
         Vec<Option<Row>>,
         // v1.40: (old row id, destination leaf) per ret_new row.
@@ -5631,8 +5696,11 @@ pub(crate) fn exec_update_inner(
             .collect::<Result<_, _>>()?;
         // v2.03: PG19 — a generated column can only be updated to
         // DEFAULT (428C9); the value is always computed.
-        for ((name, _), &ci) in sets.iter().zip(set_cols.iter()) {
-            if meta.gen_cols.get(ci).is_some_and(|g| g.is_some()) {
+        // v2.56: SET gen = DEFAULT is exactly that legal form —
+        // skip it here (the assignment evaluates to the computed
+        // value downstream, like the identity guard below).
+        for ((name, expr), &ci) in sets.iter().zip(set_cols.iter()) {
+            if meta.gen_cols.get(ci).is_some_and(|g| g.is_some()) && !is_bare_default_expr(expr) {
                 return Err(exec_err(
                     "428C9",
                     format!("column \"{}\" can only be updated to DEFAULT", name),
@@ -5834,6 +5902,7 @@ pub(crate) fn exec_update_inner(
         let mut plan: Vec<(String, u64, u64, Row)> = Vec::new();
         let mut moves: Vec<(String, u64, u64, String, Row)> = Vec::new();
         let mut ret_new: Vec<Row> = Vec::new();
+        let mut ret_old: Vec<Row> = Vec::new();
         // v1.40: (old row id, destination leaf) per ret_new row, for
         // RETURNING system columns. The new version id is allocated
         // in the apply loop below.
@@ -6152,6 +6221,8 @@ pub(crate) fn exec_update_inner(
                 .or_default()
                 .push((*id, Row::new(new_dst.clone())));
             ret_new.push(Row::new(new_values.clone()));
+            // v2.56: the pre-update image, in target column order.
+            ret_old.push(Row::new(values.to_vec()));
             // v1.40: `dst` is the leaf holding the new version (the
             // source `leaf` when the row does not move).
             ret_prov_ids.push((*id, dst.clone()));
@@ -6454,7 +6525,15 @@ pub(crate) fn exec_update_inner(
         // Apply the cascade after the unique checks pass.
         apply_fk_cascade(eng, ctx, cascade)?;
         let from_schema = from_data.map(|(s, _)| s);
-        (plan, moves, ret_new, ret_from, ret_prov_ids, from_schema)
+        (
+            plan,
+            moves,
+            ret_new,
+            ret_old,
+            ret_from,
+            ret_prov_ids,
+            from_schema,
+        )
     };
     // v2.24: a partition move is heap_delete + ExecInsert in PG19
     // (nodeModifyTable.c): the destination leaf's BEFORE INSERT row
@@ -6469,8 +6548,8 @@ pub(crate) fn exec_update_inner(
     // final image in PG). A trigger returning NULL suppresses the
     // insert side of the move; the delete side — and its FK cascade,
     // already applied above — still happens, as in PG.
-    let (moves, mut ret_new, mut ret_from, mut ret_prov_ids) = if moves.is_empty() {
-        (moves, ret_new, ret_from, ret_prov_ids)
+    let (moves, mut ret_new, mut ret_old, mut ret_from, mut ret_prov_ids) = if moves.is_empty() {
+        (moves, ret_new, ret_old, ret_from, ret_prov_ids)
     } else {
         // The ret_new slot of each move, in moves order: ret entries
         // were pushed in encounter order alongside plan rows, and row
@@ -6488,7 +6567,7 @@ pub(crate) fn exec_update_inner(
             }
         }
         if slots.len() != moves.len() {
-            (moves, ret_new, ret_from, ret_prov_ids)
+            (moves, ret_new, ret_old, ret_from, ret_prov_ids)
         } else {
             let parent_cols: Vec<(String, ColType)> = {
                 let t = eng
@@ -6572,13 +6651,15 @@ pub(crate) fn exec_update_inner(
             }
             let mut ret_from = ret_from;
             let mut ret_prov_ids = ret_prov_ids;
+            let mut ret_old = ret_old;
             drop_slots.sort_unstable_by(|a, b| b.cmp(a));
             for s in drop_slots {
                 ret_new.remove(s);
+                ret_old.remove(s);
                 ret_from.remove(s);
                 ret_prov_ids.remove(s);
             }
-            (new_moves, ret_new, ret_from, ret_prov_ids)
+            (new_moves, ret_new, ret_old, ret_from, ret_prov_ids)
         }
     };
     // v2.02: replica-identity guard for partitioned targets.
@@ -6723,21 +6804,25 @@ pub(crate) fn exec_update_inner(
                     kept_img.insert((*old_id, dst.clone()), img);
                 }
                 let mut n_ret: Vec<Row> = Vec::with_capacity(ret_new.len());
+                let mut n_old: Vec<Row> = Vec::with_capacity(ret_old.len());
                 let mut n_from: Vec<Option<Row>> = Vec::with_capacity(ret_from.len());
                 let mut n_prov: Vec<(u64, String)> = Vec::with_capacity(ret_prov_ids.len());
                 for (i, (rid, rdst)) in ret_prov_ids.iter().enumerate() {
                     let key = (*rid, rdst.clone());
                     if let Some(img) = kept_img.get(&key) {
                         n_ret.push(img.clone());
+                        n_old.push(ret_old[i].clone());
                         n_from.push(ret_from.get(i).cloned().unwrap_or(None));
                         n_prov.push(key);
                     } else if move_keys.contains(&key) {
                         n_ret.push(ret_new[i].clone());
+                        n_old.push(ret_old[i].clone());
                         n_from.push(ret_from.get(i).cloned().unwrap_or(None));
                         n_prov.push(key);
                     }
                 }
                 ret_new = n_ret;
+                ret_old = n_old;
                 ret_from = n_from;
                 ret_prov_ids = n_prov;
             }
@@ -6975,6 +7060,7 @@ pub(crate) fn exec_update_inner(
             rqual,
             &extra,
             returning,
+            true,
         )?;
         let schema: Vec<QCol> = {
             let t = eng
@@ -7014,8 +7100,69 @@ pub(crate) fn exec_update_inner(
         let from_qual: Option<String> = from_schema
             .as_ref()
             .and_then(|fs| fs.first().map(|c| c.qual.clone()));
+        // v2.56: RETURNING old/new frames (PG19) — present only
+        // when the expanded list references them. They precede the
+        // target frame: unqualified refs resolve to the LAST frame
+        // (the target), qualified old./new. refs find their frame.
+        let uses_old_new = returning_expanded.iter().any(|it| {
+            let SelectItem::Expr { expr, .. } = it else {
+                return false;
+            };
+            let mut refs = Vec::new();
+            crate::sql::collect_col_refs(expr, &mut refs);
+            refs.iter()
+                .any(|(q, _)| q.as_deref() == Some("old") || q.as_deref() == Some("new"))
+        });
+        let old_schema: Vec<QCol> = schema
+            .iter()
+            .map(|c| QCol {
+                qual: "old".to_string(),
+                ..c.clone()
+            })
+            .collect();
+        let new_schema: Vec<QCol> = schema
+            .iter()
+            .map(|c| QCol {
+                qual: "new".to_string(),
+                ..c.clone()
+            })
+            .collect();
+        // v2.56: RETURNING images must carry computed VIRTUAL
+        // generated values — the stored cells are write-time
+        // placeholders, stale after an UPDATE changes a source
+        // column (PG computes them for the RETURNING image;
+        // evaluation errors propagate). Applies to the plain
+        // target image too, not only old/new.
+        {
+            let t = eng
+                .db
+                .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+                .expect("table still visible; engine lock held throughout");
+            if t.gen_cols.iter().any(|g| g.is_some()) {
+                let meta = TableMeta::of(t);
+                for row in ret_new.iter_mut().chain(ret_old.iter_mut()) {
+                    let mut cells = std::mem::take(row).into_cells();
+                    if cells.len() == meta.columns.len() {
+                        compute_generated_columns_strict(
+                            eng,
+                            ctx.snap,
+                            ctx.own,
+                            ctx.session,
+                            ctx.role,
+                            &meta,
+                            &mut cells,
+                        )?;
+                    }
+                    *row = Row::new(cells);
+                }
+            }
+        }
         let mut out_rows = Vec::with_capacity(ret_new.len());
-        for ((new_values, frow_opt), rp) in ret_new.iter().zip(ret_from.iter()).zip(ret_prov.iter())
+        for (((new_values, old_values), frow_opt), rp) in ret_new
+            .iter()
+            .zip(ret_old.iter())
+            .zip(ret_from.iter())
+            .zip(ret_prov.iter())
         {
             // v0.76: UPDATE ... FROM — RETURNING sees the FROM columns too.
             // Combine into a single schema (FROM first, then target) so
@@ -7031,7 +7178,12 @@ pub(crate) fn exec_update_inner(
                 }
                 _ => (schema.clone(), new_values.to_vec()),
             };
-            let scopes: Vec<(&[QCol], &[Value])> = vec![(&cschema, &cvalues)];
+            let mut scopes: Vec<(&[QCol], &[Value])> = Vec::new();
+            if uses_old_new {
+                scopes.push((&old_schema, old_values));
+                scopes.push((&new_schema, new_values));
+            }
+            scopes.push((&cschema, &cvalues));
             // v1.40: provenance for the scope's ranges — the FROM range
             // (if any) first, then the target. The FROM entry is a
             // sentinel: only its qualifier participates.
@@ -7698,6 +7850,7 @@ pub(crate) fn exec_delete_inner(
             qual,
             &extra,
             returning,
+            true,
         )?;
         let schema: Vec<QCol> = {
             let t = eng
@@ -7734,6 +7887,61 @@ pub(crate) fn exec_delete_inner(
         let using_qual: Option<String> = using_schema
             .as_ref()
             .and_then(|us| us.first().map(|c| c.qual.clone()));
+        // v2.56: RETURNING images must carry computed VIRTUAL
+        // generated values (the deleted rows' stored cells are
+        // write-time placeholders, possibly stale after UPDATEs).
+        let mut ret_vals = ret_vals;
+        {
+            let t = eng
+                .db
+                .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+                .expect("table still visible; engine lock held throughout");
+            if t.gen_cols.iter().any(|g| g.is_some()) {
+                let meta = TableMeta::of(t);
+                for row in ret_vals.iter_mut() {
+                    let mut cells = std::mem::take(row).into_cells();
+                    if cells.len() == meta.columns.len() {
+                        compute_generated_columns_strict(
+                            eng,
+                            ctx.snap,
+                            ctx.own,
+                            ctx.session,
+                            ctx.role,
+                            &meta,
+                            &mut cells,
+                        )?;
+                    }
+                    *row = Row::new(cells);
+                }
+            }
+        }
+        // v2.56: RETURNING old/new frames (PG19) — old is the
+        // deleted row, new is all-NULL. Present only when the
+        // expanded list references them; they precede the target
+        // frame so unqualified refs still resolve to the target.
+        let uses_old_new = returning_expanded.iter().any(|it| {
+            let SelectItem::Expr { expr, .. } = it else {
+                return false;
+            };
+            let mut refs = Vec::new();
+            crate::sql::collect_col_refs(expr, &mut refs);
+            refs.iter()
+                .any(|(q, _)| q.as_deref() == Some("old") || q.as_deref() == Some("new"))
+        });
+        let old_schema: Vec<QCol> = schema
+            .iter()
+            .map(|c| QCol {
+                qual: "old".to_string(),
+                ..c.clone()
+            })
+            .collect();
+        let new_schema: Vec<QCol> = schema
+            .iter()
+            .map(|c| QCol {
+                qual: "new".to_string(),
+                ..c.clone()
+            })
+            .collect();
         let mut out_rows = Vec::with_capacity(ret_vals.len());
         for ((values, urow_opt), rp) in ret_vals.iter().zip(ret_using.iter()).zip(ret_prov.iter()) {
             // v0.76: DELETE ... USING — RETURNING sees the USING columns
@@ -7750,6 +7958,13 @@ pub(crate) fn exec_delete_inner(
                     }
                     _ => (schema.clone(), values.to_vec()),
                 };
+            let null_row: Vec<Value> = vec![Value::Null; values.len()];
+            let mut scopes: Vec<(&[QCol], &[Value])> = Vec::new();
+            if uses_old_new {
+                scopes.push((&old_schema, values));
+                scopes.push((&new_schema, &null_row));
+            }
+            scopes.push((&cschema, &cvalues));
             // v1.40: provenance for the scope's ranges — the USING range
             // (if any) first, then the target. The USING entry is a
             // sentinel: only its qualifier participates.
@@ -7770,7 +7985,7 @@ pub(crate) fn exec_delete_inner(
                 ctx.own,
                 ctx.session,
                 ctx.role,
-                &[(&cschema, &cvalues)],
+                &scopes,
                 prov.as_slice(),
                 &returning_expanded,
                 &ctes,
@@ -7919,6 +8134,23 @@ pub(crate) fn exec_truncate(
         // If it is, it returns the leaves. We want the leaves in both
         // cases (for a non-partitioned table, the "leaf" is itself).
         expanded.extend(leaves);
+        // v2.56: PG's TRUNCATE also truncates inheritance descendants
+        // (truncate.c: the named relation's whole inheritance tree is
+        // truncated unless ONLY is given; this engine's TRUNCATE has
+        // no ONLY form). Exposed by generated_virtual: TRUNCATE gtest1
+        // must clear gtest1_1 / gtestx rows before the COPY section.
+        for d in eng
+            .db
+            .inheritance_descendants(t, ctx.snap, ctx.own, ctx.session)
+        {
+            expanded.extend(collect_partition_leaves(
+                &eng.db,
+                &d,
+                ctx.snap,
+                ctx.own,
+                ctx.session,
+            ));
+        }
     }
     // Deduplicate (a table might appear via CASCADE and as a partition).
     expanded.sort();

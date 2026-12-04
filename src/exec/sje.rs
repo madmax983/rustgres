@@ -1615,6 +1615,7 @@ pub(crate) fn plan_from_item(
             // v0.9: information_schema virtual tables plan as scans.
             if name == "information_schema.tables"
                 || name == "information_schema.columns"
+                || name == "information_schema.column_column_usage"
                 || name == "information_schema.sequences"
                 || name == "information_schema.table_privileges"
                 || name == "information_schema.role_table_grants"

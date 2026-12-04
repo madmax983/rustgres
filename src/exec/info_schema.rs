@@ -70,6 +70,7 @@ pub(crate) fn info_columns_schema() -> Vec<QCol> {
 /// caller supplies), in schema order.
 #[allow(clippy::too_many_arguments)]
 fn info_column_row(
+    table_schema: &str,
     table: &str,
     column: &str,
     ordinal: i64,
@@ -81,12 +82,16 @@ fn info_column_row(
     // identity_start, identity_increment, identity_maximum,
     // identity_minimum, identity_cycle).
     identity_cells: Vec<Value>,
+    // v2.56: is_generated ('ALWAYS'/'NEVER') and the deparsed
+    // generation expression (NULL for plain columns).
+    is_generated: &str,
+    generation_expression: Value,
 ) -> QRow {
     let t = |v: &str| Value::text(v);
     QRow {
         cells: Row::new(vec![
             t("rustgres"),
-            t("public"),
+            t(table_schema),
             t(table),
             t(column),
             Value::Int(ordinal),
@@ -127,8 +132,8 @@ fn info_column_row(
             identity_cells[4].clone(), // identity_maximum
             identity_cells[5].clone(), // identity_minimum
             identity_cells[6].clone(), // identity_cycle
-            t("NEVER"),                // is_generated
-            Value::Null,               // generation_expression
+            t(is_generated),
+            generation_expression,
             t(is_updatable),
         ]),
         prov: Vec::new(),
@@ -244,8 +249,17 @@ pub(crate) fn info_columns_scan(
                         .unwrap_or_else(|| Value::text("NO")),
                 ]
             };
+            // v2.56: real schema/leaf (was a hardcoded "public"
+            // and the full storage key) and the generated-column
+            // cells (PG19: is_generated ALWAYS for stored and
+            // virtual alike, expression deparsed).
+            let (is_gen, gen_expr) = match t.gen_cols.get(i).and_then(|g| g.as_ref()) {
+                Some((e, _)) => ("ALWAYS", Value::text(policy_expr_text(e))),
+                None => ("NEVER", Value::Null),
+            };
             rows.push(info_column_row(
-                &tn,
+                &schema_of_key(eng, &tn),
+                tn.rsplit('.').next().unwrap_or(&tn),
                 cn,
                 // v1.44: ordinal_position is PG's attnum (gaps
                 // survive DROP COLUMN), not the dense position.
@@ -255,6 +269,8 @@ pub(crate) fn info_columns_scan(
                 &format!("{:?}", ty),
                 "YES",
                 identity_cells,
+                is_gen,
+                gen_expr,
             ));
         }
     }
@@ -301,7 +317,8 @@ pub(crate) fn info_columns_scan(
                 None => Value::Null,
             };
             rows.push(info_column_row(
-                &vn,
+                &schema_of_key(eng, &vn),
+                vn.rsplit('.').next().unwrap_or(&vn),
                 cn,
                 i as i64 + 1,
                 vdefault,
@@ -309,7 +326,94 @@ pub(crate) fn info_columns_scan(
                 &format!("{:?}", ty),
                 if upd { "YES" } else { "NO" },
                 no_identity.clone(),
+                "NEVER",
+                Value::Null,
             ));
+        }
+    }
+    (schema, rows)
+}
+
+// v2.56: information_schema.column_column_usage (PG19): one row
+// per (referenced column, generated column) pair — column_name is
+// the column the generation expression reads, dependent_column
+// the generated column itself.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn info_column_column_usage_schema() -> Vec<QCol> {
+    [
+        ("table_catalog", ColType::Text),
+        ("table_schema", ColType::Text),
+        ("table_name", ColType::Text),
+        ("column_name", ColType::Text),
+        ("dependent_column", ColType::Text),
+    ]
+    .into_iter()
+    .map(|(n, ty)| QCol {
+        qual: "information_schema.column_column_usage".to_string(),
+        name: n.to_string(),
+        ty,
+        hidden: false,
+        src_ord: 0,
+    })
+    .collect()
+}
+
+pub(crate) fn info_column_column_usage_scan(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+) -> (Vec<QCol>, Vec<QRow>) {
+    let _ = session;
+    let db = &eng.db;
+    let schema = info_column_column_usage_schema();
+    let mut rows = Vec::new();
+    let mut tables: Vec<(String, Table)> = db
+        .tables
+        .iter()
+        .filter(|(_, vs)| {
+            vs.iter()
+                .any(|t| crate::storage::table_visible(t, snap, &[own]))
+        })
+        .map(|(n, vs)| {
+            let t = vs
+                .iter()
+                .find(|t| crate::storage::table_visible(t, snap, &[own]))
+                .expect("filtered")
+                .clone();
+            (n.clone(), t)
+        })
+        .collect();
+    tables.sort_by(|a, b| a.0.cmp(&b.0));
+    for (tn, t) in tables {
+        let tschema = schema_of_key(eng, &tn);
+        let tleaf = tn.rsplit('.').next().unwrap_or(&tn);
+        for (gi, g) in t.gen_cols.iter().enumerate() {
+            let Some((e, _)) = g.as_ref() else { continue };
+            let Some((gname, _)) = t.columns.get(gi) else {
+                continue;
+            };
+            let mut refs = Vec::new();
+            crate::sql::collect_col_refs(e, &mut refs);
+            let mut seen: Vec<String> = Vec::new();
+            for (_, r) in refs {
+                if t.columns.iter().any(|(n, _)| n == &r) && !seen.contains(&r) {
+                    seen.push(r);
+                }
+            }
+            for r in seen {
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::text("rustgres"),
+                        Value::text(tschema.as_str()),
+                        Value::text(tleaf),
+                        Value::text(r.as_str()),
+                        Value::text(gname.as_str()),
+                    ]),
+                    prov: Vec::new(),
+                });
+            }
         }
     }
     (schema, rows)

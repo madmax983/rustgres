@@ -1249,6 +1249,49 @@ pub(crate) fn exec_alter_one(
                     ));
                 }
             }
+            // v2.56: PG19 virtual generated-column restrictions for
+            // ADD COLUMN: the new column's own named type (domain /
+            // user-defined), and any inline UNIQUE / PRIMARY KEY /
+            // FOREIGN KEY declared over it.
+            if let Some((_, stored)) = generated {
+                if !*stored {
+                    if let Some(n) = named_type {
+                        let leaf_n = n.rsplit('.').next().unwrap_or(n);
+                        if eng
+                            .db
+                            .find_type(leaf_n)
+                            .is_some_and(|st| st.domain.is_some())
+                        {
+                            check_virtual_gen_col_type(eng, col, Some(leaf_n), None)?;
+                        } else if eng.db.find_type(leaf_n).is_some()
+                            || matches!(col_type, ColType::Composite)
+                        {
+                            check_virtual_gen_col_type(eng, col, None, Some(leaf_n))?;
+                        }
+                    }
+                }
+                if let Some(t0) = eng
+                    .db
+                    .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+                {
+                    let mut cols = t0.columns.clone();
+                    cols.push((col.to_string(), col_type.clone()));
+                    let mut gc = t0.gen_cols.clone();
+                    while gc.len() < cols.len() {
+                        gc.push(None);
+                    }
+                    gc[cols.len() - 1] = generated.clone();
+                    for u in uniques {
+                        check_unique_gen_columns(&cols, &gc, u, false)?;
+                    }
+                    if let Some(pk) = pkey {
+                        check_unique_gen_columns(&cols, &gc, pk, true)?;
+                    }
+                    for fk in fks {
+                        check_fk_gen_columns(&cols, &gc, fk)?;
+                    }
+                }
+            }
             let res = alter_add_column(
                 eng,
                 ctx,
@@ -2340,12 +2383,12 @@ pub(crate) fn exec_alter_one(
         } => alter_set_identity(eng, ctx, name, col, *generated, opts, only),
         // v2.05: SET EXPRESSION / DROP EXPRESSION (PG19).
         AlterAction::AlterColumnSetExpression { name: col, expr } => {
-            alter_column_expression(eng, ctx, name, col, Some(expr.clone()), false)
+            alter_column_expression(eng, ctx, name, col, Some(expr.clone()), false, only)
         }
         AlterAction::AlterColumnDropExpression {
             name: col,
             if_exists,
-        } => alter_column_expression(eng, ctx, name, col, None, *if_exists),
+        } => alter_column_expression(eng, ctx, name, col, None, *if_exists, only),
         AlterAction::RenameColumn { old, new } => {
             alter_rename_column_ext(eng, ctx, name, old, new, only, true)
         }
@@ -3066,6 +3109,65 @@ pub(crate) fn alter_column_type(
     )
 }
 
+/// v2.36/v2.56: PG19 find_composite_type_dependencies — a column
+/// of any relation typed by THIS relation's row type blocks
+/// ALTER COLUMN TYPE and SET EXPRESSION (0A000; foreign-table
+/// wording when the target is a foreign table). Only direct
+/// column uses are modeled; PG also recurses through views and
+/// composite types.
+pub(crate) fn check_rowtype_dependents(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+) -> Result<(), ExecError> {
+    let target_key = eng.db.table_storage_key(name);
+    let mut keys: Vec<String> = eng.db.tables.keys().cloned().collect();
+    keys.sort();
+    for uname in &keys {
+        let Some(u) = eng
+            .db
+            .find_table(uname, ctx.snap, &ctx.all_xids, ctx.session)
+        else {
+            continue;
+        };
+        for (ci, (cname, _)) in u.columns.iter().enumerate() {
+            let Some(cn) = u.composite_types.get(ci).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            // A name that resolves in the type registry is a
+            // standalone type use, not a row-type use (the
+            // cast path's precedence).
+            if eng.db.find_type(cn).is_some() {
+                continue;
+            }
+            if eng.db.table_storage_key(cn) == target_key
+                && eng
+                    .db
+                    .find_table(cn, ctx.snap, &ctx.all_xids, ctx.session)
+                    .is_some()
+            {
+                let tbase = target_key.rsplit('.').next().unwrap_or(&target_key);
+                let ubase = uname.rsplit('.').next().unwrap_or(uname);
+                return Err(exec_err(
+                    "0A000",
+                    if foreign_meta_key(&eng.db, name).is_some() {
+                        format!(
+                            "cannot alter foreign table \"{}\" because column \"{}.{}\" uses its row type",
+                            tbase, ubase, cname
+                        )
+                    } else {
+                        format!(
+                            "cannot alter table \"{}\" because column \"{}.{}\" uses its row type",
+                            tbase, ubase, cname
+                        )
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// v1.97: `bypass_typed` serves ALTER TYPE ... CASCADE propagation
 /// into typed tables (the OF type itself ordered the change).
 #[allow(clippy::too_many_arguments)]
@@ -3166,59 +3268,9 @@ pub(crate) fn alter_column_type_ext(
             "cannot alter column type of typed table".to_string(),
         ));
     }
-    // v2.36: PG19 find_composite_type_dependencies — a column of
-    // any relation typed by THIS relation's row type blocks the
-    // change (0A000; foreign-table wording when the target is a
-    // foreign table; foreign_data's ft1 / use_ft1_column_type).
-    // Only direct column uses are modeled; PG also recurses
-    // through views and composite types.
-    {
-        let target_key = eng.db.table_storage_key(name);
-        let mut keys: Vec<String> = eng.db.tables.keys().cloned().collect();
-        keys.sort();
-        for uname in &keys {
-            let Some(u) = eng
-                .db
-                .find_table(uname, ctx.snap, &ctx.all_xids, ctx.session)
-            else {
-                continue;
-            };
-            for (ci, (cname, _)) in u.columns.iter().enumerate() {
-                let Some(cn) = u.composite_types.get(ci).and_then(|o| o.as_ref()) else {
-                    continue;
-                };
-                // A name that resolves in the type registry is a
-                // standalone type use, not a row-type use (the
-                // cast path's precedence).
-                if eng.db.find_type(cn).is_some() {
-                    continue;
-                }
-                if eng.db.table_storage_key(cn) == target_key
-                    && eng
-                        .db
-                        .find_table(cn, ctx.snap, &ctx.all_xids, ctx.session)
-                        .is_some()
-                {
-                    let tbase = target_key.rsplit('.').next().unwrap_or(&target_key);
-                    let ubase = uname.rsplit('.').next().unwrap_or(uname);
-                    return Err(exec_err(
-                        "0A000",
-                        if foreign_meta_key(&eng.db, name).is_some() {
-                            format!(
-                                "cannot alter foreign table \"{}\" because column \"{}.{}\" uses its row type",
-                                tbase, ubase, cname
-                            )
-                        } else {
-                            format!(
-                                "cannot alter table \"{}\" because column \"{}.{}\" uses its row type",
-                                tbase, ubase, cname
-                            )
-                        },
-                    ));
-                }
-            }
-        }
-    }
+    // v2.36: PG19 find_composite_type_dependencies (extracted to
+    // a helper in v2.56 so SET EXPRESSION shares the check).
+    check_rowtype_dependents(eng, ctx, name)?;
     // v1.97: PG19 ATExecAlterColumnType — a column inherited from
     // a parent (inheritance or partition tree) cannot be altered
     // directly in the child (42P16). Parent-driven propagation
@@ -3375,6 +3427,49 @@ pub(crate) fn alter_column_type_ext(
         },
         None => false,
     };
+    // v2.56: PG19 ATExecAlterColumnType generated-column guards.
+    {
+        // A base column used by a generation expression cannot be
+        // retyped (0A000 with DETAIL naming the generated column).
+        for (j, g) in t.gen_cols.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            let Some((gexpr, _)) = g else { continue };
+            let mut refs = Vec::new();
+            crate::sql::collect_col_refs(gexpr, &mut refs);
+            if refs.iter().any(|(_, r)| r.eq_ignore_ascii_case(col)) {
+                return Err(exec_err_detail(
+                    "0A000",
+                    "cannot alter type of a column used by a generated column",
+                    format!(
+                        "Column \"{}\" is used by generated column \"{}\".",
+                        col, t.columns[j].0
+                    ),
+                ));
+            }
+        }
+        // The generated column itself: USING is banned, and a
+        // VIRTUAL generated column cannot take a domain type.
+        if let Some((_, stored)) = t.gen_cols.get(idx).cloned().flatten() {
+            if using_expr.is_some() {
+                return Err(exec_err_detail(
+                    "0A000",
+                    "cannot specify USING when altering type of generated column",
+                    format!("Column \"{}\" is a generated column.", col),
+                ));
+            }
+            if !stored && named_is_domain {
+                return Err(exec_err(
+                    "0A000",
+                    format!(
+                        "virtual generated column \"{}\" cannot have a domain type",
+                        col
+                    ),
+                ));
+            }
+        }
+    }
     // v2.15: PG19 recreates the FK constraints over an altered
     // column, re-running the type-compatibility check (42804) —
     // e.g. comment_test_child (text) referencing comment_test.id
@@ -3879,8 +3974,20 @@ pub(crate) fn alter_add_column_ext(
         }
         next.gen_cols[idx] = Some(g.clone());
         // Same expression rules as CREATE TABLE (immutable, own
-        // non-generated columns only).
-        validate_generated_expr_for_add(eng, &next.columns, &next.gen_cols, &g.0)?;
+        // non-generated columns only). v2.56: named types of the
+        // existing columns ride along for the virtual-column
+        // user-defined-type ban.
+        let named: Vec<Option<String>> = (0..next.columns.len())
+            .map(|i| {
+                named_type_at(
+                    &next.domain_types,
+                    &next.composite_types,
+                    &next.enum_types,
+                    i,
+                )
+            })
+            .collect();
+        validate_generated_expr_for_add(eng, &next.columns, &next.gen_cols, &named, !g.1, &g.0)?;
     }
     // v2.28: keep identity metadata parallel to `columns`.
     while next.identity.len() < next.columns.len() - 1 {
@@ -5111,6 +5218,19 @@ pub(crate) fn alter_add_constraint(
             ));
         }
     }
+    // v2.56: PG19 generated-column constraint bans at ADD
+    // CONSTRAINT time: UNIQUE / PRIMARY KEY / FOREIGN KEY over a
+    // virtual generated column, and FK actions over any generated
+    // column (the action check precedes the virtual ban).
+    if let Some(u) = unique {
+        check_unique_gen_columns(&t.columns, &t.gen_cols, u, false)?;
+    }
+    if let Some(pk) = pkey {
+        check_unique_gen_columns(&t.columns, &t.gen_cols, pk, true)?;
+    }
+    if let Some(f) = fk {
+        check_fk_gen_columns(&t.columns, &t.gen_cols, f)?;
+    }
     // v1.97: PG19 verifyNotNullPKCompatible — a NOT VALID
     // not-null constraint on a primary-key column, on the table
     // or any of its partitions, blocks ADD PRIMARY KEY (55000).
@@ -5661,7 +5781,12 @@ pub(crate) fn alter_add_constraint(
         }
         let mut refs = Vec::new();
         collect_col_refs(&c.expr, &mut refs);
-        for (_, r) in &refs {
+        for (qual, r) in &refs {
+            // v2.56: a bare reference to the table's own leaf name
+            // is a whole-row variable, not a column.
+            if qual.is_none() && r.eq_ignore_ascii_case(name.rsplit('.').next().unwrap_or(name)) {
+                continue;
+            }
             if meta.column_index(r).is_none() {
                 return Err(exec_err(
                     "42703",
@@ -6365,6 +6490,71 @@ fn rebuild_table_indexes(eng: &mut Engine, ctx: &StmtCtx, tname: &str) {
 /// (PG emits a NOTICE). SET on a STORED column rewrites live rows
 /// with the new expression; DROP on a VIRTUAL column materializes
 /// the computed values into the rows before clearing the marker.
+/// v2.56: recompute a table's visible rows under `meta` in strict
+/// mode, as RowVersions (SET EXPRESSION revalidation probes: the
+/// catalog is not touched, only the values are checked).
+fn computed_probe_rows(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    src: &crate::storage::Table,
+    meta: &TableMeta,
+) -> Result<Vec<crate::storage::RowVersion>, ExecError> {
+    let mut out = Vec::new();
+    for rv in &src.rows {
+        if row_visible(rv, ctx.snap, &ctx.all_xids) {
+            let mut cells = rv.values.to_vec();
+            compute_generated_columns_strict(
+                eng,
+                ctx.snap,
+                ctx.own,
+                ctx.session,
+                ctx.role,
+                meta,
+                &mut cells,
+            )?;
+            out.push(crate::storage::RowVersion {
+                values: crate::storage::Row::new(cells),
+                ..rv.clone()
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// v2.56: PG19 SET EXPRESSION revalidation over probe rows:
+/// NOT NULL columns must stay non-null (23502, "contains null
+/// values") and every enforced CHECK must hold (23514, "is
+/// violated by some row"). `leaf` is the relation name used in the
+/// messages (the partition's own name for descendants).
+fn revalidate_probe_rows(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    leaf: &str,
+    probe: &crate::storage::Table,
+) -> Result<(), ExecError> {
+    for rv in &probe.rows {
+        for (i, (cn, _)) in probe.columns.iter().enumerate() {
+            if probe.not_null.get(i).copied().unwrap_or(false)
+                && matches!(rv.values.get(i), Some(Value::Null) | None)
+            {
+                return Err(exec_err(
+                    "23502",
+                    format!(
+                        "column \"{}\" of relation \"{}\" contains null values",
+                        cn, leaf
+                    ),
+                ));
+            }
+        }
+    }
+    for check in &probe.checks {
+        if check.enforced {
+            validate_check_rows(eng, ctx, probe, leaf, check)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn alter_column_expression(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -6372,6 +6562,7 @@ pub(crate) fn alter_column_expression(
     col: &str,
     new_expr: Option<crate::sql::Expr>,
     if_exists: bool,
+    only: bool,
 ) -> Result<ExecResult, ExecError> {
     let t = eng
         .db
@@ -6403,6 +6594,44 @@ pub(crate) fn alter_column_expression(
             ),
         ));
     };
+    if new_expr.is_none() {
+        // v2.56: PG19 ATExecDropExpression guards, in PG's order:
+        // an inherited column first, then ONLY-with-children, then
+        // the virtual ban.
+        if !t.att_is_local(ci) {
+            return Err(exec_err(
+                "42P16",
+                "cannot drop generation expression from inherited column".to_string(),
+            ));
+        }
+        if only
+            && (!direct_inheritance_children(eng, ctx, name).is_empty()
+                || t.partition.as_ref().is_some_and(|p| !p.children.is_empty()))
+        {
+            return Err(exec_err(
+                "42P16",
+                "ALTER TABLE / DROP EXPRESSION must be applied to child tables too".to_string(),
+            ));
+        }
+        if !stored {
+            return Err(exec_err_detail(
+                "0A000",
+                "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                format!(
+                    "Column \"{}\" of relation \"{}\" is a virtual generated column.",
+                    col,
+                    name.rsplit('.').next().unwrap_or(name)
+                ),
+            ));
+        }
+    } else if stored {
+        // v2.56: PG19 — for STORED columns, SET EXPRESSION shares
+        // the row-type dependency ban with ALTER COLUMN TYPE
+        // (gtest31, bug #18970: the stored cases must fail
+        // cleanly). VIRTUAL columns store nothing, and PG lets
+        // their SET EXPRESSION through.
+        check_rowtype_dependents(eng, ctx, name)?;
+    }
     let mut next = t.clone();
     while next.gen_cols.len() < next.columns.len() {
         next.gen_cols.push(None);
@@ -6513,44 +6742,29 @@ pub(crate) fn alter_column_expression(
             rewrite_rows(eng, ctx, lname, ldef, &meta_old, &meta_new, ldef.clone())?;
         }
     } else if new_expr.is_some() {
-        // SET on VIRTUAL stores no values, but PG19 still
-        // verifies the new expression against existing rows when
-        // the column is NOT NULL (verify_new_notnull) — over the
-        // named table and every partition leaf.
-        if next.not_null.get(ci).copied().unwrap_or(false) {
-            let mut cdef_owned: Vec<crate::storage::Table> = vec![next.clone()];
-            for (_, ldef) in &descendants {
+        // SET on VIRTUAL stores no values, but PG19 still verifies
+        // the new expression against existing rows: NOT NULL via
+        // verify_new_notnull (23502) and CHECK constraints against
+        // the recomputed rows (23514) — over the named table and
+        // every partition leaf. v2.56: strict compute + full
+        // revalidation (previously NOT NULL only).
+        {
+            let meta_new = TableMeta::of(&next);
+            let mut probe = next.clone();
+            probe.rows = computed_probe_rows(eng, ctx, &t, &meta_new)?;
+            revalidate_probe_rows(eng, ctx, name.rsplit('.').next().unwrap_or(name), &probe)?;
+            for (lname, ldef) in &descendants {
                 let mut cdef = ldef.clone();
                 cdef.gen_cols = next.gen_cols.clone();
-                cdef_owned.push(cdef);
-            }
-            let mut defs: Vec<&crate::storage::Table> = vec![&t];
-            defs.extend(descendants.iter().map(|(_, ldef)| ldef));
-            for (tdef, cdef) in defs.iter().zip(cdef_owned.iter()) {
-                let meta_new = TableMeta::of(cdef);
-                for rv in &tdef.rows {
-                    if row_visible(rv, ctx.snap, &ctx.all_xids) {
-                        let mut cells = rv.values.to_vec();
-                        compute_generated_columns(
-                            eng,
-                            ctx.snap,
-                            ctx.own,
-                            ctx.session,
-                            ctx.role,
-                            &meta_new,
-                            &mut cells,
-                        )?;
-                        if matches!(cells.get(ci), Some(Value::Null)) {
-                            return Err(exec_err(
-                                "23502",
-                                format!(
-                                    "column \"{}\" of relation \"{}\" contains null values",
-                                    col, name
-                                ),
-                            ));
-                        }
-                    }
-                }
+                let meta_d = TableMeta::of(&cdef);
+                let mut probe_d = ldef.clone();
+                probe_d.rows = computed_probe_rows(eng, ctx, ldef, &meta_d)?;
+                revalidate_probe_rows(
+                    eng,
+                    ctx,
+                    lname.rsplit('.').next().unwrap_or(lname),
+                    &probe_d,
+                )?;
             }
         }
         alter_swap(eng, ctx, name, None, next, None)?;
@@ -6885,6 +7099,17 @@ pub(crate) fn alter_set_default(
             format!("column \"{}\" of relation \"{}\" does not exist", col, name),
         )
     })?;
+    // v2.56: PG19 ATExecColumnDefault — a generated column has no
+    // default to set or drop (0A000).
+    if t.gen_cols.get(ci).is_some_and(|g| g.is_some()) {
+        return Err(exec_err(
+            "0A000",
+            format!(
+                "column \"{}\" of relation \"{}\" is a generated column",
+                col, name
+            ),
+        ));
+    }
     // v2.28: PG19 ATExecSetDefault — an identity column's default is
     // its sequence; SET DEFAULT is rejected (55000).
     if default.is_some() && t.identity_at(ci) != 0 {

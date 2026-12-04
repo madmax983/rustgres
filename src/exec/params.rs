@@ -1703,6 +1703,7 @@ pub fn describe_columns(
                         alias.as_deref().unwrap_or(table),
                         &[],
                         returning,
+                        false,
                     )?
                     .0,
                 ))
@@ -1732,6 +1733,7 @@ pub fn describe_columns(
                         alias.as_deref().unwrap_or(table),
                         &extra,
                         returning,
+                        true,
                     )?
                     .0,
                 ))
@@ -1791,6 +1793,7 @@ pub fn describe_columns(
                         alias.as_deref().unwrap_or(table),
                         &extra,
                         returning,
+                        true,
                     )?
                     .0,
                 ))

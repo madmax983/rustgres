@@ -170,9 +170,14 @@ pub(crate) fn exec_merge(
     {
         fn walk(item: &FromItem, out: &mut Vec<String>) {
             match item {
-                FromItem::Table { name, .. } => {
-                    out.push(name.rsplit('.').next().unwrap_or(name).to_string())
-                }
+                // v2.56: compare EFFECTIVE names — an aliased
+                // source entry does not collide with the target
+                // (PG: MERGE INTO t USING t AS src is legal).
+                FromItem::Table { name, alias, .. } => out.push(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()),
+                ),
                 FromItem::Join { left, right, .. } => {
                     walk(left, out);
                     walk(right, out);
@@ -185,10 +190,11 @@ pub(crate) fn exec_merge(
             walk(it, &mut names);
         }
         let tbase = table.rsplit('.').next().unwrap_or(table);
-        if names.iter().any(|n| n.eq_ignore_ascii_case(tbase)) {
+        let teff = alias.clone().unwrap_or_else(|| tbase.to_string());
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&teff)) {
             return Err(exec_err(
                 "42712",
-                format!("name \"{}\" specified more than once", tbase),
+                format!("name \"{}\" specified more than once", teff),
             ));
         }
     }

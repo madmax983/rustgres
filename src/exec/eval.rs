@@ -3460,7 +3460,23 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             let v = eval_expr(q, scopes, x)?;
             // v0.73: a whole-row value is null iff every field is null
             // (PG19 ExecEvalNullTest / IS NULL semantics).
-            Ok(Value::Bool(crate::storage::value_is_null(&v) != *neg))
+            // v2.56: IS NOT NULL on a row value is TRUE iff NO field
+            // is null — not the plain negation of IS NULL (a row
+            // with some null fields fails both tests in PG;
+            // generated_virtual gtest20c's whole-row CHECK relies
+            // on this).
+            let r = if *neg {
+                match &v {
+                    Value::Null => false,
+                    Value::Record(fields) => fields
+                        .iter()
+                        .all(|(_, f)| !crate::storage::value_is_null(f)),
+                    _ => true,
+                }
+            } else {
+                crate::storage::value_is_null(&v)
+            };
+            Ok(Value::Bool(r))
         }
         // v0.48: `IS [NOT] DISTINCT FROM` — the NULL-safe comparison
         // (PG19): NULLs compare equal and never produce unknown; NaN
@@ -4318,6 +4334,7 @@ pub(crate) fn subplan_inner_is_base_table(q: &Q, name: &str) -> bool {
     }
     if name == "information_schema.tables"
         || name == "information_schema.columns"
+        || name == "information_schema.column_column_usage"
         || name == "information_schema.sequences"
         || name == "information_schema.table_privileges"
         || name == "information_schema.role_table_grants"

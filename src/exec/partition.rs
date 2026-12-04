@@ -1128,6 +1128,61 @@ pub(crate) fn attach_partition(
             ));
         }
     }
+    // v2.56: PG19 ATTACH generated-column agreement: a generated
+    // parent column requires a generated child column of the same
+    // kind (expressions may differ); a plain parent column forbids
+    // a generated child column (generated_virtual gtest23).
+    {
+        let parent_t = eng
+            .db
+            .find_table(parent_name, ctx.snap, &ctx.all_xids, ctx.session)
+            .expect("parent resolved above");
+        let child_t = eng
+            .db
+            .find_table(child_name, ctx.snap, &ctx.all_xids, ctx.session)
+            .expect("child resolved above");
+        for (pi, (pname, _)) in parent_t.columns.iter().enumerate() {
+            let pgen = parent_t.gen_cols.get(pi).cloned().flatten();
+            let cgen = child_t
+                .column_index(pname)
+                .and_then(|i| child_t.gen_cols.get(i).cloned().flatten());
+            match (pgen, cgen) {
+                (Some(_), None) => {
+                    return Err(exec_err(
+                        "0A000",
+                        format!(
+                            "column \"{}\" in child table must be a generated column",
+                            pname
+                        ),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(exec_err(
+                        "42P16",
+                        format!(
+                            "column \"{}\" in child table must not be a generated column",
+                            pname
+                        ),
+                    ));
+                }
+                (Some((_, ps)), Some((_, cs))) if ps != cs => {
+                    return Err(exec_err_detail(
+                        "0A000",
+                        format!(
+                            "column \"{}\" in child table inherits from generated column of different kind",
+                            pname
+                        ),
+                        format!(
+                            "Parent column is {}, child column is {}.",
+                            if ps { "STORED" } else { "VIRTUAL" },
+                            if cs { "STORED" } else { "VIRTUAL" }
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     // v1.97: PG19 MergeCheckConstraint on ATTACH — a parent's
     // validated NOT NULL constraint conflicts with a child's
     // NOT VALID not-null constraint on the same column (42P17).
@@ -3237,6 +3292,39 @@ fn is_eligible_before_insert_row_trigger(tr: &TriggerDef) -> bool {
 /// Bodies are parsed once per call (they were validated at CREATE
 /// FUNCTION time, so a parse failure here is a defensive 0A000).
 #[allow(clippy::too_many_arguments)]
+/// v2.56 (item 14): recompute generated columns on a row image
+/// after BEFORE row triggers fired — PG computes generated values
+/// AFTER the triggers, so a trigger's assignment to a generated
+/// column is discarded (generated_virtual gtest26). No-op unless
+/// the row's width and column names match the table's own layout.
+pub(crate) fn recompute_gen_after_trigger(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    table: &str,
+    cols: &[(String, ColType)],
+    vals: &mut Vec<Value>,
+) -> Result<(), ExecError> {
+    let meta = {
+        let Some(t) = eng
+            .db
+            .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        else {
+            return Ok(());
+        };
+        if !t.gen_cols.iter().any(|g| g.is_some())
+            || vals.len() != t.columns.len()
+            || !cols
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .eq(t.columns.iter().map(|(n, _)| n.as_str()))
+        {
+            return Ok(());
+        }
+        TableMeta::of(t)
+    };
+    compute_generated_columns(eng, ctx.snap, ctx.own, ctx.session, ctx.role, &meta, vals)
+}
+
 pub(crate) fn fire_before_insert_triggers(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -3278,6 +3366,7 @@ pub(crate) fn fire_before_insert_triggers(
     let mut out: Vec<Option<Row>> = Vec::with_capacity(rows.len());
     for row in rows {
         let mut cur: Option<Vec<Value>> = Some(row[..].to_vec());
+        let mut fired_any = false;
         for (tr, body) in firing.iter().zip(bodies.iter()) {
             let Some(row_vals) = cur.take() else { break };
             // v2.09: WHEN gates BEFORE row triggers too (PG19
@@ -3308,6 +3397,12 @@ pub(crate) fn fire_before_insert_triggers(
                 continue;
             }
             cur = exec_trigger_body(eng, ctx, &tctx, cols, Some(&row_vals), None, body)?;
+            fired_any = true;
+        }
+        if fired_any {
+            if let Some(vals) = &mut cur {
+                recompute_gen_after_trigger(eng, ctx, table, cols, vals)?;
+            }
         }
         out.push(cur.map(Row::new));
     }
@@ -4819,6 +4914,7 @@ pub(crate) fn fire_before_update_triggers(
 ) -> Result<Option<Vec<Value>>, ExecError> {
     let defs = trigger_defs_for_leaf(eng, ctx, leaf);
     let mut cur: Vec<Value> = new_row.to_vec();
+    let mut fired_any = false;
     for (def_table, tr) in &defs {
         let _ = def_table;
         if tr.timing != TriggerTiming::Before
@@ -4881,9 +4977,15 @@ pub(crate) fn fire_before_update_triggers(
             )
         })?;
         match exec_trigger_body(eng, ctx, &tctx, cols, Some(&cur), Some(old_row), &body)? {
-            Some(nv) => cur = nv,
+            Some(nv) => {
+                cur = nv;
+                fired_any = true;
+            }
             None => return Ok(None),
         }
+    }
+    if fired_any {
+        recompute_gen_after_trigger(eng, ctx, leaf, cols, &mut cur)?;
     }
     Ok(Some(cur))
 }

@@ -3646,6 +3646,28 @@ pub(crate) fn plan_order_scan(
         | FromItem::Function { .. } => return None,
     };
     let t = eng.db.find_table(table_name, snap, &[own], session)?;
+    // v2.56: a bare table name shared by live tables in more than one
+    // schema makes the name-keyed index resolution below ambiguous:
+    // visible_indexes_for / find_index resolve in storage-key space
+    // and can hand back the OTHER schema's index, whose row ids then
+    // order this table's rows wrongly (generated_virtual's gtest1
+    // once generated_stored's gtest1 existed: ORDER BY a returned
+    // heap order). Falling back to the sort is always correct.
+    if !table_name.contains('.') {
+        let mut live_with_leaf = 0usize;
+        for (k, vs) in &eng.db.tables {
+            if k.rsplit('.').next().unwrap_or(k.as_str()) == table_name
+                && vs
+                    .iter()
+                    .any(|v| crate::storage::table_visible(v, snap, &[own]))
+            {
+                live_with_leaf += 1;
+            }
+        }
+        if live_with_leaf > 1 {
+            return None;
+        }
+    }
     // v2.03: RLS-enabled tables never take the index-order fast path.
     // The scan layer drops the hint for RLS tables (policy quals must
     // filter before any ordering/LIMIT shortcut); if the planner still

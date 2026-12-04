@@ -385,6 +385,12 @@ pub(crate) fn exec_create(
         }
     }
     let eff_def = create_table_from_def(eng, ctx, name, def, temp)?;
+    // v2.56: PG19 virtual generated-column restrictions, validated
+    // against the fully merged (LIKE / INHERITS / PARTITION OF)
+    // definition: domain / user-defined column types, UNIQUE / PK /
+    // FK bans, and the partition-key ban. An error aborts the
+    // statement, rolling the just-created table back.
+    validate_virtual_gen_restrictions(eng, &eff_def, name)?;
     // v2.16: PG19 StoreRelCheck — NO INHERIT constraints cannot
     // land on a partitioned table (42P16), whether written inline
     // or copied in via LIKE. Checked on the created table (the
@@ -433,6 +439,13 @@ pub(crate) fn exec_create(
             let mut refs = Vec::new();
             collect_col_refs(&c.expr, &mut refs);
             for (qual, r) in refs {
+                // v2.56: a bare reference to the table's own leaf
+                // name is a whole-row variable, not a column
+                // (PG19 CHECK (gtest20c IS NOT NULL)).
+                if qual.is_none() && r.eq_ignore_ascii_case(name.rsplit('.').next().unwrap_or(name))
+                {
+                    continue;
+                }
                 if qual.is_none() && !eff_def.columns.iter().any(|(n, _)| n == &r) {
                     return Err(exec_err(
                         "42703",

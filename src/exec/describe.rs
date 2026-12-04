@@ -161,6 +161,18 @@ pub(crate) fn from_schema_item(
                 out.push(apply_aliases(schema)?);
                 return Ok(());
             }
+            if name == "information_schema.column_column_usage" {
+                let qual = alias.clone().unwrap_or_else(|| name.clone());
+                let schema: Vec<QCol> = info_column_column_usage_schema()
+                    .into_iter()
+                    .map(|mut c| {
+                        c.qual = qual.clone();
+                        c
+                    })
+                    .collect();
+                out.push(apply_aliases(schema)?);
+                return Ok(());
+            }
             // v2.18: information_schema.views.
             if name == "information_schema.views" {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
@@ -950,6 +962,7 @@ pub(crate) fn describe_cte_dml(
                     alias.as_deref().unwrap_or(table),
                     &[],
                     returning,
+                    false,
                 )?
                 .0)
             }
@@ -975,6 +988,7 @@ pub(crate) fn describe_cte_dml(
                     alias.as_deref().unwrap_or(table),
                     &extra,
                     returning,
+                    true,
                 )?
                 .0)
             }
@@ -1000,6 +1014,7 @@ pub(crate) fn describe_cte_dml(
                     alias.as_deref().unwrap_or(table),
                     &extra,
                     returning,
+                    true,
                 )?
                 .0)
             }

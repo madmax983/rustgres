@@ -46,7 +46,15 @@ pub fn copy_ncols(
             .db
             .find_table(table, snap, &[own], session)
             .ok_or_else(|| exec_err("42P01", format!("relation \"{}\" does not exist", table)))?;
-        Ok(TableMeta::of(t).columns.len())
+        // v2.56: PG19 copy.c — with no explicit column list, COPY
+        // covers the non-generated columns only.
+        let meta = TableMeta::of(t);
+        Ok(meta
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| meta.gen_cols.get(*i).is_none_or(|g| g.is_none()))
+            .count())
     }
 }
 
@@ -72,10 +80,15 @@ pub fn copy_column_names(
                 .ok_or_else(|| {
                     exec_err("42P01", format!("relation \"{}\" does not exist", table))
                 })?;
-            Ok(TableMeta::of(t)
+            // v2.56: default COPY column list excludes generated
+            // columns (PG19 copy.c).
+            let meta = TableMeta::of(t);
+            Ok(meta
                 .columns
                 .iter()
-                .map(|(n, _)| n.clone())
+                .enumerate()
+                .filter(|(i, _)| meta.gen_cols.get(*i).is_none_or(|g| g.is_none()))
+                .map(|(_, (n, _))| n.clone())
                 .collect())
         }
     }
@@ -97,7 +110,14 @@ pub fn copy_to_rows(
             .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(", "),
-        None => "*".to_string(),
+        // v2.56: COPY TO with no column list emits the
+        // non-generated columns (an explicit list, not `*`, so
+        // generated columns stay out — PG19 copy.c).
+        None => copy_column_names(eng, ctx.snap, ctx.own, ctx.session, table, &None)?
+            .iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", "),
     };
     let sql = format!(
         "SELECT {} FROM \"{}\"",

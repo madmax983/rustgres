@@ -448,6 +448,9 @@ mod v253_timestamptz_tests;
 #[path = "test_mods/v255_tests.rs"]
 mod v255_tests;
 #[cfg(test)]
+#[path = "test_mods/v256_tests.rs"]
+mod v256_tests;
+#[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;
 

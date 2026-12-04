@@ -384,6 +384,9 @@ pub(crate) fn pg_attribute_schema() -> Vec<QCol> {
         // engine physically removes dropped columns from the table
         // definition, so every scanned attribute is live: false.
         ("attisdropped", ColType::Bool),
+        // v2.56: attgenerated ('' / 's' stored / 'v' virtual),
+        // appended at the end like the v2.27+ columns.
+        ("attgenerated", ColType::Text),
     ]
     .into_iter()
     .map(|(n, ty)| QCol {
@@ -433,6 +436,9 @@ pub(crate) fn pg_attribute_scan(
                         Value::Int(0),
                         Value::text(""),
                         Value::Bool(false),
+                        // v2.56: attgenerated — catalog columns
+                        // are never generated.
+                        Value::text(""),
                     ]),
                     prov: Vec::new(),
                 });
@@ -471,6 +477,12 @@ pub(crate) fn pg_attribute_scan(
                     // v2.54: attisdropped — scanned attributes are
                     // live by construction.
                     Value::Bool(false),
+                    // v2.56: attgenerated.
+                    Value::text(match t.gen_cols.get(i).and_then(|g| g.as_ref()) {
+                        Some((_, true)) => "s",
+                        Some((_, false)) => "v",
+                        None => "",
+                    }),
                 ]),
                 prov: Vec::new(),
             });

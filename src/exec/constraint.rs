@@ -37,6 +37,9 @@ pub(crate) struct TableMeta {
     /// v2.28: identity kinds, parallel to `columns` (0 / b'a' / b'd'),
     /// normalized to full length by `TableMeta::of`.
     pub(crate) identity: Vec<u8>,
+    /// v2.56: the table's OID (`pg_class.oid`), for evaluating
+    /// `tableoid` inside generation expressions.
+    pub(crate) oid: u32,
 }
 
 impl TableMeta {
@@ -56,6 +59,7 @@ impl TableMeta {
             fks: t.fks.clone(),
             gen_cols: t.gen_cols.clone(),
             identity: (0..t.columns.len()).map(|i| t.identity_at(i)).collect(),
+            oid: t.oid,
         }
     }
 
@@ -445,13 +449,35 @@ pub(crate) fn domain_default<'e>(
 /// non-generated columns. Without this, an expression the s-expr
 /// codec cannot represent (e.g. an aggregate) would be stored and
 /// then fail WAL replay on every restart.
+/// v2.56: the user-defined type name recorded for column `i` of a
+/// def/meta shape (domain first, then composite, then enum), if any.
+/// PG19 treats every named (non-builtin) type alike for the virtual
+/// generated-column restrictions.
+pub(crate) fn named_type_at(
+    domain_types: &[Option<String>],
+    composite_types: &[Option<String>],
+    enum_types: &[Option<String>],
+    i: usize,
+) -> Option<String> {
+    domain_types
+        .get(i)
+        .cloned()
+        .flatten()
+        .or_else(|| composite_types.get(i).cloned().flatten())
+        .or_else(|| enum_types.get(i).cloned().flatten())
+}
+
 pub(crate) fn validate_generated_columns(
     eng: &Engine,
     def: &crate::sql::TableDef,
 ) -> Result<(), ExecError> {
-    for g in def.gen_cols.iter() {
-        let Some((expr, _)) = g else { continue };
-        gen_expr_walk(eng, &def.columns, &def.gen_cols, expr)?;
+    for (i, g) in def.gen_cols.iter().enumerate() {
+        let Some((expr, stored)) = g else { continue };
+        let named: Vec<Option<String>> = (0..def.columns.len())
+            .map(|j| named_type_at(&def.domain_types, &def.composite_types, &def.enum_types, j))
+            .collect();
+        let _ = i;
+        gen_expr_walk(eng, &def.columns, &def.gen_cols, &named, !stored, expr)?;
     }
     Ok(())
 }
@@ -460,29 +486,324 @@ pub(crate) fn validate_generated_columns(
 /// table's shape (ALTER TABLE ADD COLUMN ... GENERATED): the same
 /// rules as CREATE (own non-generated columns only, immutable
 /// functions only), with `gen_cols` describing the post-ADD shape.
+/// v2.56: `named` carries the per-column user-defined type names and
+/// `virt` the new column's kind (virtual columns face the extra
+/// PG19 user-defined type/function bans).
 pub(crate) fn validate_generated_expr_for_add(
     eng: &Engine,
     columns: &[(String, crate::sql::ColType)],
     gen_cols: &[Option<(Expr, bool)>],
+    named: &[Option<String>],
+    virt: bool,
     expr: &Expr,
 ) -> Result<(), ExecError> {
-    gen_expr_walk(eng, columns, gen_cols, expr)
+    gen_expr_walk(eng, columns, gen_cols, named, virt, expr)
+}
+
+/// v2.56: PG19's virtual generated-column type restrictions
+/// (heap.c CheckAttributeType): a VIRTUAL generated column may not
+/// have a domain type, nor any other user-defined type. `domain` is
+/// the column's recorded domain; `named` its recorded named type
+/// (composite / enum / range / rowtype). Stored columns are exempt.
+pub(crate) fn check_virtual_gen_col_type(
+    eng: &Engine,
+    col: &str,
+    domain: Option<&str>,
+    named: Option<&str>,
+) -> Result<(), ExecError> {
+    if domain.is_some() {
+        return Err(exec_err(
+            "0A000",
+            format!(
+                "virtual generated column \"{}\" cannot have a domain type",
+                col
+            ),
+        ));
+    }
+    if let Some(n) = named {
+        // A name that resolves to a builtin type (oid, varchar,
+        // ...) is not user-defined — the parser records such
+        // columns through the named channel too.
+        if crate::sql::coltype_by_name(n.rsplit('.').next().unwrap_or(n)).is_ok() {
+            return Ok(());
+        }
+        // A named type that is itself a domain (recorded through
+        // the composite channel) takes the domain message.
+        if eng.db.find_type(n).is_some_and(|st| st.domain.is_some()) {
+            return Err(exec_err(
+                "0A000",
+                format!(
+                    "virtual generated column \"{}\" cannot have a domain type",
+                    col
+                ),
+            ));
+        }
+        return Err(exec_err_detail(
+            "0A000",
+            format!(
+                "virtual generated column \"{}\" cannot have a user-defined type",
+                col
+            ),
+            "Virtual generated columns that make use of user-defined types are not yet supported.",
+        ));
+    }
+    Ok(())
+}
+
+/// v2.56: PG19 — UNIQUE / PRIMARY KEY constraints may not include
+/// a VIRTUAL generated column (indexcmds.c, 0A000). Stored
+/// generated columns are fine.
+pub(crate) fn check_unique_gen_columns(
+    columns: &[(String, crate::sql::ColType)],
+    gen_cols: &[Option<(Expr, bool)>],
+    key: &crate::sql::UniqueDef,
+    is_pkey: bool,
+) -> Result<(), ExecError> {
+    for c in &key.cols {
+        let Some(p) = columns
+            .iter()
+            .position(|(cn, _)| cn.eq_ignore_ascii_case(c))
+        else {
+            continue;
+        };
+        if let Some((_, false)) = gen_cols.get(p).and_then(|g| g.as_ref()) {
+            return Err(exec_err(
+                "0A000",
+                if is_pkey {
+                    "primary keys on virtual generated columns are not supported".to_string()
+                } else {
+                    "unique constraints on virtual generated columns are not supported".to_string()
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// v2.56: PG19 tablecmds.c — a foreign key containing ANY generated
+/// column rejects the CASCADE / SET NULL / SET DEFAULT actions
+/// (42601, checked first); a foreign key on a VIRTUAL generated
+/// column is banned outright (0A000). Stored generated columns with
+/// NO ACTION / RESTRICT are fine.
+pub(crate) fn check_fk_gen_columns(
+    columns: &[(String, crate::sql::ColType)],
+    gen_cols: &[Option<(Expr, bool)>],
+    fk: &crate::sql::FkDef,
+) -> Result<(), ExecError> {
+    let mut any_virtual = false;
+    let mut any_gen = false;
+    for c in &fk.cols {
+        let Some(p) = columns
+            .iter()
+            .position(|(cn, _)| cn.eq_ignore_ascii_case(c))
+        else {
+            continue;
+        };
+        if let Some((_, stored)) = gen_cols.get(p).and_then(|g| g.as_ref()) {
+            any_gen = true;
+            if !*stored {
+                any_virtual = true;
+            }
+        }
+    }
+    if !any_gen {
+        return Ok(());
+    }
+    use crate::sql::FkAction;
+    if matches!(
+        fk.on_update,
+        FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault
+    ) {
+        return Err(exec_err(
+            "42601",
+            "invalid ON UPDATE action for foreign key constraint containing generated column",
+        ));
+    }
+    if matches!(
+        fk.on_delete,
+        FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault
+    ) {
+        return Err(exec_err(
+            "42601",
+            "invalid ON DELETE action for foreign key constraint containing generated column",
+        ));
+    }
+    if any_virtual {
+        return Err(exec_err(
+            "0A000",
+            "foreign key constraints on virtual generated columns are not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// v2.56: PG19 tablecmds.c — a partition key may not reference a
+/// generated column of either kind, directly, inside an expression,
+/// or via a whole-row reference (0A000 with DETAIL).
+pub(crate) fn check_partition_key_gen_columns(
+    def: &crate::sql::TableDef,
+    table_name: &str,
+) -> Result<(), ExecError> {
+    let Some(p) = &def.partition else {
+        return Ok(());
+    };
+    if p.parent.is_some() {
+        return Ok(());
+    }
+    let leaf = table_name.rsplit('.').next().unwrap_or(table_name);
+    for k in &p.keys {
+        match k {
+            crate::sql::PartitionKeyDef::Column(cname, _) => {
+                if let Some(pos) = def
+                    .columns
+                    .iter()
+                    .position(|(cn, _)| cn.eq_ignore_ascii_case(cname))
+                {
+                    if def.gen_cols.get(pos).is_some_and(|g| g.is_some()) {
+                        return Err(exec_err_detail(
+                            "0A000",
+                            "cannot use generated column in partition key",
+                            format!("Column \"{}\" is a generated column.", def.columns[pos].0),
+                        ));
+                    }
+                }
+            }
+            crate::sql::PartitionKeyDef::Expr(e, _) => {
+                let mut refs = Vec::new();
+                crate::sql::collect_col_refs(e, &mut refs);
+                for (qual, r) in &refs {
+                    // A bare reference to the table itself is a
+                    // whole-row reference: it covers every column,
+                    // generated ones included.
+                    if qual.is_none()
+                        && r.eq_ignore_ascii_case(leaf)
+                        && !def.columns.iter().any(|(cn, _)| cn.eq_ignore_ascii_case(r))
+                    {
+                        if let Some((cn, _)) = def
+                            .columns
+                            .iter()
+                            .zip(def.gen_cols.iter())
+                            .find(|(_, g)| g.is_some())
+                            .map(|(c, _)| c)
+                        {
+                            return Err(exec_err_detail(
+                                "0A000",
+                                "cannot use generated column in partition key",
+                                format!("Column \"{}\" is a generated column.", cn),
+                            ));
+                        }
+                    }
+                    if let Some(pos) = def
+                        .columns
+                        .iter()
+                        .position(|(cn, _)| cn.eq_ignore_ascii_case(r))
+                    {
+                        if def.gen_cols.get(pos).is_some_and(|g| g.is_some()) {
+                            return Err(exec_err_detail(
+                                "0A000",
+                                "cannot use generated column in partition key",
+                                format!("Column \"{}\" is a generated column.", def.columns[pos].0),
+                            ));
+                        }
+                    }
+                }
+                // WholeRow nodes are not column refs; walk for them.
+                let mut wr = false;
+                super::eval::walk_expr(e, &mut |x| {
+                    if matches!(x, Expr::WholeRow { .. }) {
+                        wr = true;
+                    }
+                });
+                if wr {
+                    if let Some((cn, _)) = def
+                        .columns
+                        .iter()
+                        .zip(def.gen_cols.iter())
+                        .find(|(_, g)| g.is_some())
+                        .map(|(c, _)| c)
+                    {
+                        return Err(exec_err_detail(
+                            "0A000",
+                            "cannot use generated column in partition key",
+                            format!("Column \"{}\" is a generated column.", cn),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// v2.56: the full PG19 virtual generated-column restriction set
+/// for a CREATE TABLE definition (after LIKE/INHERITS expansion):
+/// per-column type bans, UNIQUE/PK bans, FK action + virtual bans,
+/// and the partition-key ban. The expression-level bans (user
+/// functions / user types / tableoid) live in gen_expr_walk.
+pub(crate) fn validate_virtual_gen_restrictions(
+    eng: &Engine,
+    def: &crate::sql::TableDef,
+    table_name: &str,
+) -> Result<(), ExecError> {
+    for (i, g) in def.gen_cols.iter().enumerate() {
+        let Some((_, stored)) = g else { continue };
+        if *stored {
+            continue;
+        }
+        let (col, _) = &def.columns[i];
+        let domain = def.domain_types.get(i).cloned().flatten();
+        let named = named_type_at(&def.domain_types, &def.composite_types, &def.enum_types, i);
+        // The domain message wins when the column is domain-typed;
+        // named_type_at already prefers the domain slot, so pass
+        // the composite/enum name only when there is no domain.
+        let named = if domain.is_some() { None } else { named };
+        check_virtual_gen_col_type(eng, col, domain.as_deref(), named.as_deref())?;
+    }
+    if let Some(pk) = &def.pkey {
+        check_unique_gen_columns(&def.columns, &def.gen_cols, pk, true)?;
+    }
+    for u in &def.uniques {
+        check_unique_gen_columns(&def.columns, &def.gen_cols, u, false)?;
+    }
+    for fk in &def.fks {
+        check_fk_gen_columns(&def.columns, &def.gen_cols, fk)?;
+    }
+    check_partition_key_gen_columns(def, table_name)?;
+    Ok(())
 }
 
 const GEN_SYSTEM_COLS: [&str; 6] = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+
+/// v2.56: PG19's "generation expression uses user-defined type"
+/// (heap.c, 0A000 with the virtual-columns DETAIL).
+fn gen_uses_user_type_err() -> ExecError {
+    exec_err_detail(
+        "0A000",
+        "generation expression uses user-defined type",
+        "Virtual generated columns that make use of user-defined types are not yet supported.",
+    )
+}
 
 fn gen_expr_walk(
     eng: &Engine,
     columns: &[(String, crate::sql::ColType)],
     gen_cols: &[Option<(Expr, bool)>],
+    named: &[Option<String>],
+    virt: bool,
     e: &Expr,
 ) -> Result<(), ExecError> {
     match e {
         Expr::Column { table: qual, name } => {
             let lname = name.to_lowercase();
+            // v2.56: PG19 allows `tableoid` in generation
+            // expressions (parse_relation.c); every other system
+            // column is 42P10.
+            if lname == "tableoid" && qual.is_none() {
+                return Ok(());
+            }
             if GEN_SYSTEM_COLS.contains(&lname.as_str()) {
                 return Err(exec_err(
-                    "0A000",
+                    "42P10",
                     format!(
                         "cannot use system column \"{}\" in column generation expression",
                         name
@@ -510,6 +831,21 @@ fn gen_expr_walk(
                         name
                     ),
                 )),
+                // v2.56: a VIRTUAL generation expression may not
+                // reference a column of user-defined type (heap.c).
+                // Builtin type names recorded through the named
+                // channel (oid & friends) do not count.
+                Some(p)
+                    if virt
+                        && named.get(p).is_some_and(|n| {
+                            n.as_ref().is_some_and(|n| {
+                                crate::sql::coltype_by_name(n.rsplit('.').next().unwrap_or(n))
+                                    .is_err()
+                            })
+                        }) =>
+                {
+                    Err(gen_uses_user_type_err())
+                }
                 _ => Ok(()),
             }
         }
@@ -533,10 +869,41 @@ fn gen_expr_walk(
         }
         Expr::Func { name, args, .. } => {
             let lname = name.to_lowercase();
-            if lname == "generate_series"
-                || lname == "generate_subscripts"
-                || eng.db.functions.contains_key(&lname)
-                || !super::publication::IMMUTABLE_FUNCS.contains(&lname.as_str())
+            // v2.56: constructors of user-defined range types are
+            // immutable by construction (PG19 creates them as such);
+            // both stored and virtual expressions may call them (a
+            // virtual column over such a type is rejected by the
+            // column-type check, not here).
+            let is_range_ctor = eng.db.find_type(&lname).and_then(|st| st.range).is_some();
+            if lname == "generate_series" || lname == "generate_subscripts" {
+                return Err(exec_err(
+                    "42P17",
+                    "generation expression is not immutable".to_string(),
+                ));
+            }
+            if let Some(defs) = eng.db.functions.get(&lname) {
+                // v2.56: PG19 heap.c — a VIRTUAL generation
+                // expression may not use a user-defined function at
+                // all; a STORED one may use it when it is IMMUTABLE
+                // (the pre-v2.56 code rejected both with 42P17).
+                if virt {
+                    return Err(exec_err_detail(
+                        "0A000",
+                        "generation expression uses user-defined function",
+                        "Virtual generated columns that make use of user-defined functions are not yet supported.",
+                    ));
+                }
+                if !defs
+                    .iter()
+                    .any(|d| d.volatility == crate::sql::FuncVolatility::Immutable)
+                {
+                    return Err(exec_err(
+                        "42P17",
+                        "generation expression is not immutable".to_string(),
+                    ));
+                }
+            } else if !is_range_ctor
+                && !super::publication::IMMUTABLE_FUNCS.contains(&lname.as_str())
             {
                 return Err(exec_err(
                     "42P17",
@@ -544,25 +911,33 @@ fn gen_expr_walk(
                 ));
             }
             for a in args {
-                gen_expr_walk(eng, columns, gen_cols, a)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, a)?;
             }
             Ok(())
+        }
+        // v2.56: a cast to a user-defined type inside a VIRTUAL
+        // generation expression is a use of a user-defined type.
+        Expr::CastNamed { expr, name } => {
+            if virt && eng.db.find_type(name).is_some() {
+                return Err(gen_uses_user_type_err());
+            }
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)
         }
         Expr::UserOp { .. } => Err(exec_err(
             "42P17",
             "generation expression is not immutable".to_string(),
         )),
         Expr::Arith { left, right, .. } | Expr::Cmp { left, right, .. } => {
-            gen_expr_walk(eng, columns, gen_cols, left)?;
-            gen_expr_walk(eng, columns, gen_cols, right)
+            gen_expr_walk(eng, columns, gen_cols, named, virt, left)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, right)
         }
         Expr::Concat(a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-            gen_expr_walk(eng, columns, gen_cols, a)?;
-            gen_expr_walk(eng, columns, gen_cols, b)
+            gen_expr_walk(eng, columns, gen_cols, named, virt, a)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, b)
         }
         Expr::JsonOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            gen_expr_walk(eng, columns, gen_cols, left)?;
-            gen_expr_walk(eng, columns, gen_cols, right)
+            gen_expr_walk(eng, columns, gen_cols, named, virt, left)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, right)
         }
         Expr::Like {
             expr,
@@ -570,23 +945,23 @@ fn gen_expr_walk(
             escape,
             ..
         } => {
-            gen_expr_walk(eng, columns, gen_cols, expr)?;
-            gen_expr_walk(eng, columns, gen_cols, pattern)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, pattern)?;
             if let Some(x) = escape {
-                gen_expr_walk(eng, columns, gen_cols, x)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, x)?;
             }
             Ok(())
         }
         Expr::Regex { expr, pattern, .. } => {
-            gen_expr_walk(eng, columns, gen_cols, expr)?;
-            gen_expr_walk(eng, columns, gen_cols, pattern)
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, pattern)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            gen_expr_walk(eng, columns, gen_cols, expr)?;
-            gen_expr_walk(eng, columns, gen_cols, low)?;
-            gen_expr_walk(eng, columns, gen_cols, high)
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, low)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, high)
         }
         Expr::IsBool { expr, .. }
         | Expr::IsNull { expr, .. }
@@ -594,55 +969,56 @@ fn gen_expr_walk(
         | Expr::BitNot(expr)
         | Expr::Neg(expr)
         | Expr::Cast { expr, .. }
-        | Expr::CastNamed { expr, .. }
         | Expr::NamedArg { expr, .. }
         | Expr::FieldAccess { expr, .. }
-        | Expr::Extract { from: expr, .. } => gen_expr_walk(eng, columns, gen_cols, expr),
+        | Expr::Extract { from: expr, .. } => {
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)
+        }
         Expr::Case {
             operand,
             whens,
             else_,
         } => {
             if let Some(o) = operand {
-                gen_expr_walk(eng, columns, gen_cols, o)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, o)?;
             }
             for (k, r) in whens {
-                gen_expr_walk(eng, columns, gen_cols, k)?;
-                gen_expr_walk(eng, columns, gen_cols, r)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, k)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, r)?;
             }
             if let Some(x) = else_ {
-                gen_expr_walk(eng, columns, gen_cols, x)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, x)?;
             }
             Ok(())
         }
         Expr::Row(elems) | Expr::ArrayCtor { elems, .. } => {
             for x in elems {
-                gen_expr_walk(eng, columns, gen_cols, x)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, x)?;
             }
             Ok(())
         }
         Expr::AtTimeZone { expr, zone } => {
-            gen_expr_walk(eng, columns, gen_cols, expr)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, expr)?;
             if let Some(z) = zone {
-                gen_expr_walk(eng, columns, gen_cols, z)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, z)?;
             }
             Ok(())
         }
         Expr::Subscript { array, indices } => {
-            gen_expr_walk(eng, columns, gen_cols, array)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, array)?;
             for x in indices {
-                gen_expr_walk(eng, columns, gen_cols, x)?;
+                gen_expr_walk(eng, columns, gen_cols, named, virt, x)?;
             }
             Ok(())
         }
         Expr::Slice { array, bounds } => {
-            gen_expr_walk(eng, columns, gen_cols, array)?;
+            gen_expr_walk(eng, columns, gen_cols, named, virt, array)?;
             for (l, u) in bounds {
                 if let Some(l) = l {
-                    gen_expr_walk(eng, columns, gen_cols, l)?;
+                    gen_expr_walk(eng, columns, gen_cols, named, virt, l)?;
                 }
                 if let Some(u) = u {
-                    gen_expr_walk(eng, columns, gen_cols, u)?;
+                    gen_expr_walk(eng, columns, gen_cols, named, virt, u)?;
                 }
             }
             Ok(())
@@ -686,6 +1062,25 @@ pub(crate) fn compute_generated_columns(
     compute_generated_columns_with_schema(eng, snap, own, session, role, meta, &schema, values)
 }
 
+/// v2.56: how a generated-column computation treats VIRTUAL columns
+/// and evaluation errors (PG19 computes virtual columns on READ;
+/// this engine still materializes them on write, within limits).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenComputeMode {
+    /// Write path: compute every generated column; a VIRTUAL
+    /// column whose evaluation/coercion fails stores NULL instead
+    /// of failing the statement (the error resurfaces on read).
+    Write,
+    /// Read path (base-table scan funnel): recompute VIRTUAL
+    /// columns only, from the current meta; errors propagate to
+    /// the reader (an overflowing virtual column fails the SELECT
+    /// with 22003, exactly like PG).
+    ReadVirtual,
+    /// Validation path (SET EXPRESSION revalidation): compute
+    /// every generated column; all errors propagate.
+    Strict,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_generated_columns_with_schema(
     eng: &mut Engine,
@@ -697,49 +1092,218 @@ pub(crate) fn compute_generated_columns_with_schema(
     schema: &[QCol],
     values: &mut [Value],
 ) -> Result<(), ExecError> {
+    compute_generated_impl(
+        eng,
+        snap,
+        own,
+        session,
+        role,
+        meta,
+        schema,
+        values,
+        GenComputeMode::Write,
+    )
+}
+
+/// v2.56: recompute only the VIRTUAL generated columns of a row
+/// being read (base-table scan funnel in build_source). Stored
+/// columns keep their materialized values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_virtual_generated_columns(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    role: &str,
+    meta: &TableMeta,
+    values: &mut [Value],
+) -> Result<(), ExecError> {
+    if meta.gen_cols.iter().all(|g| !matches!(g, Some((_, false)))) {
+        return Ok(());
+    }
+    let schema = generated_columns_schema(meta);
+    compute_generated_impl(
+        eng,
+        snap,
+        own,
+        session,
+        role,
+        meta,
+        &schema,
+        values,
+        GenComputeMode::ReadVirtual,
+    )
+}
+
+/// v2.56: compute every generated column with all errors propagated
+/// (SET EXPRESSION revalidation judges the true new values).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_generated_columns_strict(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    role: &str,
+    meta: &TableMeta,
+    values: &mut [Value],
+) -> Result<(), ExecError> {
     if meta.gen_cols.iter().all(|g| g.is_none()) {
         return Ok(());
     }
-    let n = meta
-        .gen_cols
-        .len()
-        .min(meta.columns.len())
-        .min(values.len());
-    for i in 0..n {
-        let Some((expr, _stored)) = meta.gen_cols.get(i).and_then(|o| o.as_ref()) else {
-            continue;
+    let schema = generated_columns_schema(meta);
+    compute_generated_impl(
+        eng,
+        snap,
+        own,
+        session,
+        role,
+        meta,
+        &schema,
+        values,
+        GenComputeMode::Strict,
+    )
+}
+
+/// v2.56: does any generation expression in `meta` reference the
+/// `tableoid` system column? (The one system column PG19 allows in
+/// generation expressions; evaluation needs the extended scope
+/// built by compute_generated_impl.)
+fn gen_exprs_use_tableoid(meta: &TableMeta) -> bool {
+    let mut found = false;
+    for g in meta.gen_cols.iter().flatten() {
+        super::eval::walk_expr(&g.0, &mut |x| {
+            if let Expr::Column { name, .. } = x {
+                if name.eq_ignore_ascii_case("tableoid") {
+                    found = true;
+                }
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_generated_impl(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    role: &str,
+    meta: &TableMeta,
+    schema: &[QCol],
+    values: &mut [Value],
+    mode: GenComputeMode,
+) -> Result<(), ExecError> {
+    if meta.gen_cols.iter().all(|g| g.is_none()) {
+        return Ok(());
+    }
+    // v2.56: `tableoid` in a generation expression evaluates
+    // against an extended scope: one extra QCol (ty Oid) carrying
+    // the table's own OID, appended to the row.
+    let use_tableoid = gen_exprs_use_tableoid(meta);
+    let ext_schema: Vec<QCol>;
+    let mut ext_values: Vec<Value> = Vec::new();
+    {
+        let (schema, work): (&[QCol], &mut [Value]) = if use_tableoid {
+            let mut s = schema.to_vec();
+            s.push(QCol {
+                qual: String::new(),
+                name: "tableoid".to_string(),
+                ty: ColType::Oid,
+                // NOT hidden: resolve_col skips hidden columns for
+                // unqualified references, and the generation
+                // expression references tableoid unqualified.
+                hidden: false,
+                src_ord: 0,
+            });
+            ext_schema = s;
+            let mut v = values.to_vec();
+            v.push(Value::Int(meta.oid as i64));
+            ext_values = v;
+            (&ext_schema, ext_values.as_mut_slice())
+        } else {
+            (schema, &mut *values)
         };
-        let mut lock_ids = Vec::new();
-        let mut q = Q {
-            eng,
-            snap,
-            own,
-            all_xids: vec![own],
-            session,
-            role,
-            read_only: false,
-            depth: 0,
-            lock_ids: &mut lock_ids,
-            ctes: Vec::new(),
-            wctx: None,
-            srf_vals: Vec::new(),
-            priv_scopes: Vec::new(),
-            priv_role_override: None,
-            hashed_exists: Rc::new(RefCell::new(HashMap::new())),
-            immutable_fn_cache: Rc::new(RefCell::new(HashMap::new())),
-            plan_fold_memo: Rc::new(RefCell::new(HashMap::new())),
-            hashed_in: Rc::new(RefCell::new(Vec::new())),
-            pending_updates: None,
-            write: None,
-        };
-        let frame = Scope {
-            schema,
-            row: values,
-            prov: None,
-        };
-        let v = eval_expr(&mut q, &[frame], expr)?;
-        let (_, ctype) = &meta.columns[i];
-        values[i] = coerce_value(v, ctype, &meta.columns[i].0)?;
+        let n = meta.gen_cols.len().min(meta.columns.len()).min(work.len());
+        for i in 0..n {
+            let Some((expr, stored)) = meta.gen_cols.get(i).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            if mode == GenComputeMode::ReadVirtual && *stored {
+                continue;
+            }
+            let mut lock_ids = Vec::new();
+            let mut q = Q {
+                eng,
+                snap,
+                own,
+                all_xids: vec![own],
+                session,
+                role,
+                read_only: false,
+                depth: 0,
+                lock_ids: &mut lock_ids,
+                ctes: Vec::new(),
+                wctx: None,
+                srf_vals: Vec::new(),
+                priv_scopes: Vec::new(),
+                priv_role_override: None,
+                hashed_exists: Rc::new(RefCell::new(HashMap::new())),
+                immutable_fn_cache: Rc::new(RefCell::new(HashMap::new())),
+                plan_fold_memo: Rc::new(RefCell::new(HashMap::new())),
+                hashed_in: Rc::new(RefCell::new(Vec::new())),
+                pending_updates: None,
+                write: None,
+            };
+            let frame = Scope {
+                schema,
+                row: work,
+                prov: None,
+            };
+            let computed = eval_expr(&mut q, &[frame], expr).and_then(|v| {
+                let (_, ctype) = &meta.columns[i];
+                coerce_value(v, ctype, &meta.columns[i].0)
+            });
+            match computed {
+                Ok(v) => {
+                    // v2.56: regclass values ride as their display text
+                    // in this engine (eval_regclass_cast); a computed
+                    // numeric oid (e.g. from `tableoid`) converts
+                    // through the same display so a regclass generated
+                    // column renders its relation name.
+                    let v = if meta.columns[i].1 == ColType::Regclass {
+                        match &v {
+                            Value::Int(n) => Value::text(regclass_display(&q, *n as u32)),
+                            Value::BigInt(n) => Value::text(regclass_display(&q, *n as u32)),
+                            _ => v,
+                        }
+                    } else {
+                        v
+                    };
+                    work[i] = v;
+                }
+                Err(e) => {
+                    // v2.56: on the write path a failing VIRTUAL column
+                    // stores NULL (PG computes it on read, where the
+                    // error resurfaces); stored columns keep failing
+                    // the statement, as do all read/validation paths.
+                    if mode == GenComputeMode::Write && !*stored {
+                        work[i] = Value::Null;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    if use_tableoid {
+        // Copy the computed cells back into the caller's row (the
+        // working buffer carries one extra tableoid cell).
+        let m = values.len().min(ext_values.len());
+        values[..m].clone_from_slice(&ext_values[..m]);
     }
     Ok(())
 }
@@ -869,12 +1433,42 @@ pub(crate) fn check_row_constraints(
             src_ord: 0,
         })
         .collect();
+    // v2.56: a CHECK may reference the table itself as a whole-row
+    // variable (`CHECK (gtest20c IS NOT NULL)`): the bare name
+    // resolves through the whole-row fallback in eval, which needs
+    // a scope whose qualifier is the table's leaf name. Such checks
+    // evaluate against a second schema variant carrying that qual;
+    // all other checks keep the historical unqualified schema.
+    let leaf = table.rsplit('.').next().unwrap_or(table);
+    let schema_wr: Vec<QCol> = meta
+        .columns
+        .iter()
+        .map(|(n, ty)| QCol {
+            qual: leaf.to_string(),
+            name: n.clone(),
+            ty: ty.clone(),
+            hidden: false,
+            src_ord: 0,
+        })
+        .collect();
+    let check_uses_wholerow = |e: &Expr| -> bool {
+        let mut refs = Vec::new();
+        crate::sql::collect_col_refs(e, &mut refs);
+        refs.iter().any(|(qual, r)| {
+            qual.is_none() && r.eq_ignore_ascii_case(leaf) && meta.column_index(r).is_none()
+        })
+    };
     for check in &meta.checks {
         // v2.06: a NOT ENFORCED constraint is catalogued, not
         // evaluated (PG19 conenforced).
         if !check.enforced {
             continue;
         }
+        let schema = if check_uses_wholerow(&check.expr) {
+            &schema_wr
+        } else {
+            &schema
+        };
         let mut lock_ids = Vec::new();
         let mut q = Q {
             eng,
@@ -901,7 +1495,7 @@ pub(crate) fn check_row_constraints(
             write: None,
         };
         let frame = Scope {
-            schema: &schema,
+            schema,
             row: values,
             prov: None,
         };

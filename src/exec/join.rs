@@ -3480,6 +3480,18 @@ pub(crate) fn build_source(
                     .collect();
                 return Ok((apply_aliases(schema)?, rows));
             }
+            // v2.56: information_schema.column_column_usage.
+            if name == "information_schema.column_column_usage" {
+                let (schema, rows) = info_column_column_usage_scan(q.eng, q.snap, q.own, q.session);
+                let schema: Vec<QCol> = schema
+                    .into_iter()
+                    .map(|mut c| {
+                        c.qual = qual.clone();
+                        c
+                    })
+                    .collect();
+                return Ok((apply_aliases(schema)?, rows));
+            }
             // v2.18: information_schema.views.
             if name == "information_schema.views" {
                 let (schema, rows) = info_views_scan(q.eng, q.snap, q.own, q.session);
@@ -4409,6 +4421,39 @@ pub(crate) fn build_source(
                 };
                 (schema, rows)
             };
+            // v2.56 (item 5b): recompute VIRTUAL generated columns
+            // on read — their stored cells are write-time
+            // placeholders (PG computes them at scan time, so
+            // evaluation errors such as 22003 surface on SELECT).
+            // Every base-table access path funnels into `rows`
+            // here with cells in table-column order (partition /
+            // inheritance remapping already done), and the meta is
+            // the scanned table's own, so parent scans use the
+            // parent's expression and child scans the child's.
+            let mut rows = rows;
+            {
+                let t = q
+                    .eng
+                    .db
+                    .find_table(name, q.snap, &q.all_xids, q.session)
+                    .cloned();
+                if let Some(t) = t {
+                    if t.gen_cols.iter().any(|g| matches!(g, Some((_, false)))) {
+                        let meta = TableMeta::of(&t);
+                        for qrow in rows.iter_mut() {
+                            let mut cells = std::mem::take(&mut qrow.cells).into_cells();
+                            if cells.len() != meta.columns.len() {
+                                qrow.cells = Row::new(cells);
+                                continue;
+                            }
+                            compute_virtual_generated_columns(
+                                q.eng, q.snap, q.own, q.session, q.role, &meta, &mut cells,
+                            )?;
+                            qrow.cells = Row::new(cells);
+                        }
+                    }
+                }
+            }
             if pgstat_lock_excess > 0 {
                 record_lock_fastpath(q.eng, pgstat_lock_excess);
             }

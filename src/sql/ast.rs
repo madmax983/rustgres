@@ -4064,6 +4064,12 @@ pub(crate) fn def_add_check(
                 q, r
             )));
         }
+        // v2.56: a bare reference to the table's own leaf name is
+        // a whole-row variable, not a column (PG19 CHECK
+        // (gtest20c IS NOT NULL)).
+        if r.eq_ignore_ascii_case(table.rsplit('.').next().unwrap_or(table)) {
+            continue;
+        }
         if !defer_col_check && !def_col_exists(def, &r) {
             return Err(err(format!("column \"{}\" does not exist", r)));
         }

@@ -1976,6 +1976,28 @@ fn materialize_old_rows(
 /// synthesized join SELECT (PG's multi-match cardinality error
 /// surfaces from the inner path for kept rows; firing uses the
 /// first pair per distinct old row).
+/// v2.56 (item 13): recompute generated columns on a rule
+/// action's NEW row image, mirroring materialize_insert_rows —
+/// rule quals and actions must see current generated values, not
+/// the stale stored ones.
+fn recompute_gen_for_rule(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    table: &str,
+    new: &mut Vec<Value>,
+) -> Result<(), ExecError> {
+    if let Some(t) = eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+    {
+        if t.gen_cols.iter().any(|g| g.is_some()) && new.len() == t.columns.len() {
+            let meta = TableMeta::of(t);
+            compute_generated_columns(eng, ctx.snap, ctx.own, ctx.session, ctx.role, &meta, new)?;
+        }
+    }
+    Ok(())
+}
+
 fn materialize_update_pairs(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -2007,6 +2029,7 @@ fn materialize_update_pairs(
                 let v = eval_over_row(eng, ctx, &qual, &cols, &old, e)?;
                 new[ci] = coerce_value(v, &cols[ci].1, cname)?;
             }
+            recompute_gen_for_rule(eng, ctx, table, &mut new)?;
             out.push((old, new));
         }
         return Ok(out);
@@ -2113,6 +2136,7 @@ fn materialize_update_pairs(
             let k = set_exprs.iter().position(|x| x == e).unwrap();
             new[ci] = coerce_value(srow[ncols + k].clone(), &cols[ci].1, cname)?;
         }
+        recompute_gen_for_rule(eng, ctx, table, &mut new)?;
         out.push((old, new));
     }
     Ok(out)
