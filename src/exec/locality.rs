@@ -155,6 +155,39 @@ pub(crate) fn att_inhcount(
     n
 }
 
+/// A table's resolved direct parents' column-name sets, built once
+/// per table instead of per column. `att_inhcount` (above) resolves
+/// `direct_parents(t)` and linearly rescans each parent's full
+/// `columns` vec (`Table::column_index`) for every attribute row,
+/// which is fine for `att_inhcount`'s other, single-column call
+/// sites but makes a full per-table attribute scan (every column of
+/// every table, e.g. `catalog::pg_attribute_scan`) pay an O(columns)
+/// rescan per column -- O(columns^2) per table. Building each
+/// parent's name set once here and testing membership per column
+/// with [`att_inhcount_with`] keeps the same semantics
+/// (`pt.column_index(col).is_some()`, same direct-parent resolution)
+/// at O(columns) total per table.
+pub(crate) fn att_inhcount_parents<'a>(
+    db: &'a Database,
+    snap: &Snapshot,
+    xids: &[u64],
+    session: u64,
+    t: &Table,
+) -> Vec<std::collections::HashSet<&'a str>> {
+    direct_parents(t)
+        .into_iter()
+        .filter_map(|pname| db.find_table(&pname, snap, xids, session))
+        .map(|pt| pt.columns.iter().map(|(n, _)| n.as_str()).collect())
+        .collect()
+}
+
+/// PG19 attinhcount for column `col`, from a table's already-resolved
+/// [`att_inhcount_parents`] sets (one call per table instead of one
+/// `find_table` + full column rescan per column).
+pub(crate) fn att_inhcount_with(parents: &[std::collections::HashSet<&str>], col: &str) -> i64 {
+    parents.iter().filter(|s| s.contains(col)).count() as i64
+}
+
 /// The stored local bit for constraint `r` on table `t` (PG19
 /// conislocal). For NOT NULL this is the column's nn_local bit.
 /// Partition CHECK/UNIQUE/PK/FK copies are never local while
