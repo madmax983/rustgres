@@ -250,7 +250,7 @@ pub(crate) fn from_schema_item(
             }
             // v0.9: views describe as their stored SELECT's schema.
             if let Some(view) = eng.db.find_view(name, snap, own) {
-                let stmt = parse_statement(&view.query).map_err(sql_err)?;
+                let stmt = eng.cached_view_parse(&view.query).map_err(sql_err)?;
                 let select = match stmt {
                     Stmt::Select(s) => s,
                     _ => {
