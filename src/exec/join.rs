@@ -3614,7 +3614,7 @@ pub(crate) fn build_source(
                         ));
                     }
                 }
-                let stmt = parse_statement(&view.query).map_err(sql_err)?;
+                let stmt = q.eng.cached_view_parse(&view.query).map_err(sql_err)?;
                 let select = match stmt {
                     Stmt::Select(s) => s,
                     _ => {
