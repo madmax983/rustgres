@@ -11832,3 +11832,122 @@ python3 benches/profile_analyze.py --tool callgrind --rows 4000 --rounds 5 \
     --keep-log /tmp/cg.out
 callgrind_annotate --auto=no /tmp/cg.out | head -30
 ```
+
+## v2.56 VIRTUAL generated-column scan funnel's whole-table clone (2026-12-06)
+
+### Workload
+
+`benches/profile_virtualgen_scan.py`: `SELECT * FROM t` repeated
+`--queries` times against a plain table (int/text/numeric columns,
+`--rows` rows, no generated columns). This is the single most common
+query shape in any program using this engine, and it funnels through
+`exec::join::build_source`'s "every base-table access path funnels
+into `rows` here" step -- the v2.56 VIRTUAL-generated-column recompute
+hook and the RLS filter hook sit right after it, back to back.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_virtualgen_scan.py --tool callgrind --sizes --queries 200
+python3 benches/profile_virtualgen_scan.py --tool callgrind --rows 2500 --queries 50 \
+    --keep-log /tmp/cg.out
+python3 benches/profile_virtualgen_scan.py --tool dhat --rows 2500 --queries 50
+```
+
+### Profile
+
+Callgrind (`--rows 2500 --queries 50`, kept log
+`benches/profiles/callgrind.out.virtualgenscan-plain-base-n2500q50-2026-12-06`),
+`callgrind_annotate --inclusive=yes`:
+
+| function (inclusive) | % of program totals |
+|---|---|
+| `exec::join::build_source` | 21.87% |
+| `Option<&Table>::cloned` (the VIRTUAL-gen-col check's clone) | 11.59% |
+
+A second, structurally identical whole-`Table` clone a few dozen
+lines further down the same funnel (the RLS check) does not show up
+separately in the flat/inclusive ranking at this call site because
+`callgrind_annotate` merges both call sites' cost into the same
+`Table::clone`/`RowVersion::clone` leaf frames -- confirmed by
+grepping the two call sites directly (`src/exec/join.rs:4439` and
+`:4492`, both `find_table(...).cloned()`) and by the after-fix
+measurement below, where fixing only the first call site (commit
+"GREEN" step 1) still left `Table::clone` at 6.14%/5.89% in the
+`--inclusive=yes` ranking -- it didn't disappear until the second
+site was fixed too.
+
+### Hypothesis
+
+Both call sites deep-clone the entire `Table` -- `rows: Vec<RowVersion>`
+included -- to read a single `bool`-shaped fact (`gen_cols.iter().any(...)`
+for VIRTUAL columns; `rls_enabled` for RLS) before deciding whether to
+do any real work. `TableMeta::of` (used by the VIRTUAL-column path)
+only reads the small per-column metadata fields, never `rows`; the
+RLS path's `rls_filter_qrows` does need a real `&Table`, but only on
+the branch where RLS is actually enabled. Neither needs cloning on
+the common path (no VIRTUAL generated column, no RLS), where the
+clone's only product is a `false` the call site already had to
+produce *to decide not to use* the clone.
+
+### Change
+
+`src/exec/join.rs`, `build_source`'s base-table-scan funnel:
+
+- VIRTUAL-generated-column hook: replaced `find_table(...).cloned()`
+  followed by a `gen_cols` check and `TableMeta::of(&t)` with
+  `find_table(...).filter(|t| ...).map(TableMeta::of)` -- the borrow
+  of `q.eng.db` ends as soon as the owned `TableMeta` is produced, so
+  there is no clone of `Table`/`rows` at all, on either branch.
+- RLS hook: read `t.rls_enabled` through a borrow first; only call
+  `find_table(...).cloned()` a second time (now unconditionally
+  needed, since `rls_filter_qrows` takes `&Table`) on the branch where
+  it's actually `true`.
+
+No behavior changed: same columns recomputed, same RLS policies
+applied, same ordering. Full suite (1671 tests) passes unchanged.
+Manually verified RLS still filters correctly post-change (a
+`current_user`-keyed policy: the restricted role saw only its own
+rows; the table owner, which bypasses RLS, saw all rows).
+
+### Measurement
+
+Callgrind (`Ir`), `benches/profile_virtualgen_scan.py --tool callgrind
+--queries 200 --variant plain`:
+
+| rows | base `Ir` | after `Ir` (both fixes) | delta |
+|---|---|---|---|
+| 1000 | 2,506,425,438 | 2,061,684,576 | **-17.74%** |
+| 2500 | 6,174,844,196 | 5,044,964,741 | **-18.30%** |
+| 5000 | 12,285,811,230 | 9,986,518,874 | **-18.71%** |
+| 2500 (kept log, `--queries 50`) | 1,788,372,328 | 1,506,644,351 | -15.75% |
+
+`callgrind_annotate --inclusive=yes` on the kept `--rows 2500
+--queries 50` after-log
+(`benches/profiles/callgrind.out.virtualgenscan-plain-after-n2500q50-2026-12-06`):
+no `Table::clone` / `Option<&Table>::cloned` frame appears anywhere in
+the annotated output at all (grep for `Table as core::clone::Clone`
+and `Table>::cloned` returns nothing) -- both whole-table clones on
+this workload are gone, not merely smaller.
+
+dhat (`--rows 2500 --queries 50`,
+`benches/profiles/dhat.out.virtualgenscan-plain-{base,after}-n2500q50-2026-12-06`):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 68,649,605 | 44,513,705 | **-35.15%** |
+| total allocations (blocks) | 656,040 | 403,640 | **-38.47%** |
+
+Both the `Ir` delta and the allocation deltas clear their respective
+floors independently.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_virtualgen_scan.py --tool callgrind --sizes --queries 200
+python3 benches/profile_virtualgen_scan.py --tool callgrind --rows 2500 --queries 50 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -i clone
+python3 benches/profile_virtualgen_scan.py --tool dhat --rows 2500 --queries 50
+```

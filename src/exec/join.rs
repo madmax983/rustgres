@@ -4999,25 +4999,29 @@ pub(crate) fn build_source(
             // parent's expression and child scans the child's.
             let mut rows = rows;
             {
-                let t = q
+                // v2.56 perf: don't clone the whole `Table` (rows
+                // included) just to check `gen_cols` and build a
+                // `TableMeta` -- `TableMeta::of` only needs the small
+                // per-column metadata, not `rows`, so take only that
+                // while the table is still borrowed, then drop the
+                // borrow before touching `q.eng` mutably below.
+                let meta = q
                     .eng
                     .db
                     .find_table(name, q.snap, &q.all_xids, q.session)
-                    .cloned();
-                if let Some(t) = t {
-                    if t.gen_cols.iter().any(|g| matches!(g, Some((_, false)))) {
-                        let meta = TableMeta::of(&t);
-                        for qrow in rows.iter_mut() {
-                            let mut cells = std::mem::take(&mut qrow.cells).into_cells();
-                            if cells.len() != meta.columns.len() {
-                                qrow.cells = Row::new(cells);
-                                continue;
-                            }
-                            compute_virtual_generated_columns(
-                                q.eng, q.snap, q.own, q.session, q.role, &meta, &mut cells,
-                            )?;
+                    .filter(|t| t.gen_cols.iter().any(|g| matches!(g, Some((_, false)))))
+                    .map(TableMeta::of);
+                if let Some(meta) = meta {
+                    for qrow in rows.iter_mut() {
+                        let mut cells = std::mem::take(&mut qrow.cells).into_cells();
+                        if cells.len() != meta.columns.len() {
                             qrow.cells = Row::new(cells);
+                            continue;
                         }
+                        compute_virtual_generated_columns(
+                            q.eng, q.snap, q.own, q.session, q.role, &meta, &mut cells,
+                        )?;
+                        qrow.cells = Row::new(cells);
                     }
                 }
             }
@@ -5049,11 +5053,24 @@ pub(crate) fn build_source(
             // all funnel into `rows` here. Skipped entirely for CTE /
             // virtual-catalog names (handled by earlier returns).
             let rows = {
-                let t = q
+                // v2.56 perf: as above, check the cheap `bool` flag
+                // through a borrow first and only clone the whole
+                // `Table` (needed by `rls_filter_qrows`'s `&Table`
+                // param) on the rare path where RLS is actually
+                // enabled, instead of always cloning to check it.
+                let rls_enabled = q
                     .eng
                     .db
                     .find_table(name, q.snap, &q.all_xids, q.session)
-                    .cloned();
+                    .is_some_and(|t| t.rls_enabled);
+                let t = if rls_enabled {
+                    q.eng
+                        .db
+                        .find_table(name, q.snap, &q.all_xids, q.session)
+                        .cloned()
+                } else {
+                    None
+                };
                 match t {
                     Some(t) if t.rls_enabled => {
                         let mut cmds = vec![PolicyCmd::Select];
