@@ -602,8 +602,22 @@ pub(crate) fn eval_array_cmp(op: CmpOp, a: &ArrayVal, b: &ArrayVal) -> Result<Va
 /// arrays"); append/prepend require a one-dimensional array (2202E).
 pub(crate) fn eval_array_concat(a: &Value, b: &Value) -> Result<Value, ExecError> {
     match (a, b) {
-        // NULL array (strict, like PG).
-        (Value::Null, _) => Ok(Value::Null),
+        // v2.57: PG19 array_cat/array_append are NOT strict about a
+        // NULL array: concatenating a null array is a no-op (returns
+        // the other input), and null-array || element appends onto
+        // an empty array (fetch_array_arg_replace_nulls). A null on
+        // both sides stays NULL.
+        (Value::Null, Value::Null) => Ok(Value::Null),
+        (Value::Null, Value::Array(y)) => Ok(Value::Array(y.clone())),
+        (Value::Null, scalar) => {
+            let empty = ArrayVal {
+                elem: crate::storage::ArrayElem::of(&super::analyze::value_coltype(scalar)),
+                dims: Vec::new(),
+                lower: vec![1],
+                elems: Vec::new(),
+            };
+            array_append_elem(&empty, scalar)
+        }
         (Value::Array(x), Value::Array(y)) => array_cat_vals(x, y),
         // Untyped NULL scalar: NULL element (PG's unknown-literal
         // resolution). A typed NULL array is indistinguishable at
@@ -611,6 +625,20 @@ pub(crate) fn eval_array_concat(a: &Value, b: &Value) -> Result<Value, ExecError
         (Value::Array(x), Value::Null) => array_append_elem(x, &Value::Null),
         (Value::Array(x), scalar) => array_append_elem(x, scalar),
         (scalar, Value::Array(y)) => array_prepend_elem(y, scalar),
+        // v2.57: scalar || NULL where the operator was resolved at
+        // parse time to array_prepend (a typed NULL array argument
+        // in a function body, e.g. a polymorphic aggregate's NULL
+        // initial state): prepend onto an empty array of the
+        // scalar's type, mirroring the (NULL, scalar) arm above.
+        (scalar, Value::Null) => {
+            let empty = ArrayVal {
+                elem: crate::storage::ArrayElem::of(&super::analyze::value_coltype(scalar)),
+                dims: Vec::new(),
+                lower: vec![1],
+                elems: Vec::new(),
+            };
+            array_prepend_elem(&empty, scalar)
+        }
         _ => Err(exec_err(
             "XX000",
             "internal error: eval_array_concat without an array operand",
@@ -848,15 +876,29 @@ pub(crate) fn eval_array_func(name: &str, vals: &[Value]) -> Result<Value, ExecE
             array_cat_vals(&x, &y)
         }
         "array_append" => {
+            // v2.57: PG19 array_append/array_prepend fetch the array
+            // with fetch_array_arg_replace_nulls — a NULL array acts
+            // as an empty array of the element's type, it does not
+            // make the result NULL.
             let a = match arr(0)? {
-                None => return Ok(Value::Null),
+                None => ArrayVal {
+                    elem: crate::storage::ArrayElem::of(&super::analyze::value_coltype(&vals[1])),
+                    dims: Vec::new(),
+                    lower: vec![1],
+                    elems: Vec::new(),
+                },
                 Some(a) => a.clone(),
             };
             array_append_elem(&a, &vals[1])
         }
         "array_prepend" => {
             let a = match arr(1)? {
-                None => return Ok(Value::Null),
+                None => ArrayVal {
+                    elem: crate::storage::ArrayElem::of(&super::analyze::value_coltype(&vals[0])),
+                    dims: Vec::new(),
+                    lower: vec![1],
+                    elems: Vec::new(),
+                },
                 Some(a) => a.clone(),
             };
             array_prepend_elem(&a, &vals[0])
@@ -4013,6 +4055,442 @@ pub(crate) fn walk_select(s: &SelectStmt, f: &mut impl FnMut(&Expr)) {
 }
 
 // ============================================================================
+// v2.57: range/multirange parameter re-typing for SQL function bodies.
+// `subst_params` lowers a range/multirange argument to a bare text
+// literal (its canonical text), so inside a body the value loses its
+// type: `multirange($1)` sees text and builtin resolution fails
+// (42883), and `lower($1)` dispatches to the TEXT lower() function,
+// poisoning ARRAY[...] common-type resolution (42804). PG binds
+// parameters typed. Mirror the array-parameter treatment in
+// subst_expr: before substitution, wrap every Param whose bound value
+// is a range/multirange in a cast to that value's type, so
+// substitution yields a typed cast of the text literal. Traversal
+// coverage mirrors subst_params/subst_select/subst_from/subst_expr.
+// ============================================================================
+
+/// The cast wrapping one range/multirange parameter occurrence: a
+/// catalog (user-defined) range type name rides as a named cast;
+/// builtin range types use the typed cast.
+fn range_param_cast(n: u32, name: &Option<String>, to: ColType) -> Expr {
+    if let Some(nm) = name {
+        if crate::sql::coltype_by_name(nm).is_err() {
+            return Expr::CastNamed {
+                expr: Box::new(Expr::Param(n)),
+                name: nm.clone(),
+            };
+        }
+    }
+    Expr::Cast {
+        expr: Box::new(Expr::Param(n)),
+        to,
+        written: None,
+        ts_typmod: None,
+    }
+}
+
+/// v2.57: the cast wrap for a multirange parameter. A MultiVal's
+/// `name` is its RANGE type's name (multi_from_range propagates it),
+/// not the multirange type's — casting the substituted text to the
+/// range type would parse the multirange literal as a single range
+/// (22P02). Derive the multirange type name the way PG's
+/// MakeMultirangeTypeName does (a trailing "range" becomes
+/// "multirange"; a name already ending in "multirange" is used
+/// as-is), then take the usual builtin-vs-catalog fork on it.
+fn multirange_param_cast(n: u32, m: &crate::storage::MultiVal) -> Expr {
+    let derived = m.name.as_ref().map(|nm| {
+        let base = nm.rsplit('.').next().unwrap_or(nm);
+        if base.ends_with("multirange") {
+            nm.clone()
+        } else if let Some(stripped) = base.strip_suffix("range") {
+            format!("{}multirange", stripped)
+        } else {
+            format!("{}multirange", base)
+        }
+    });
+    range_param_cast(n, &derived, ColType::Multirange(m.elem))
+}
+
+/// Wrap range/multirange Params in one expression (children first;
+/// a Param itself is a leaf).
+pub(crate) fn wrap_range_params_expr(e: &mut Expr, params: &[Option<Value>]) {
+    if let Expr::Param(n) = e {
+        let idx = (*n as usize).saturating_sub(1);
+        if let Some(Some(v)) = params.get(idx) {
+            let wrapped = match v {
+                Value::Range(r) => Some(range_param_cast(*n, &r.name, ColType::Range(r.elem))),
+                Value::Multirange(m) => Some(multirange_param_cast(*n, m)),
+                _ => None,
+            };
+            if let Some(w) = wrapped {
+                *e = w;
+            }
+        }
+        return;
+    }
+    match e {
+        Expr::Arith { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::JsonOp { left, right, .. }
+        | Expr::Concat(left, right)
+        | Expr::Cmp { left, right, .. }
+        | Expr::IsDistinctFrom { left, right, .. } => {
+            wrap_range_params_expr(left, params);
+            wrap_range_params_expr(right, params);
+        }
+        Expr::Like { expr, pattern, .. } | Expr::Regex { expr, pattern, .. } => {
+            wrap_range_params_expr(expr, params);
+            wrap_range_params_expr(pattern, params);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            wrap_range_params_expr(expr, params);
+            wrap_range_params_expr(low, params);
+            wrap_range_params_expr(high, params);
+        }
+        Expr::Not(x)
+        | Expr::BitNot(x)
+        | Expr::Neg(x)
+        | Expr::IsNull { expr: x, .. }
+        | Expr::IsBool { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::CastNamed { expr: x, .. }
+        | Expr::FieldAccess { expr: x, .. }
+        | Expr::NamedArg { expr: x, .. }
+        | Expr::Collate { expr: x, .. }
+        | Expr::CollationFor { expr: x } => wrap_range_params_expr(x, params),
+        Expr::AtTimeZone { expr, zone } => {
+            wrap_range_params_expr(expr, params);
+            if let Some(z) = zone {
+                wrap_range_params_expr(z, params);
+            }
+        }
+        Expr::Row(elems) | Expr::ArrayCtor { elems, .. } => {
+            for el in elems {
+                wrap_range_params_expr(el, params);
+            }
+        }
+        Expr::Func { args, .. } => {
+            for a in args {
+                wrap_range_params_expr(a, params);
+            }
+        }
+        Expr::Extract { from, .. } => wrap_range_params_expr(from, params),
+        Expr::Agg { arg, arg2, .. } => {
+            if let Some(a) = arg {
+                wrap_range_params_expr(a, params);
+            }
+            if let Some(a) = arg2 {
+                wrap_range_params_expr(a, params);
+            }
+        }
+        Expr::WithinGroup {
+            direct_args,
+            within_order_by,
+            filter,
+            ..
+        } => {
+            for a in direct_args {
+                wrap_range_params_expr(a, params);
+            }
+            for o in within_order_by {
+                wrap_range_params_expr(&mut o.expr, params);
+            }
+            if let Some(f) = filter {
+                wrap_range_params_expr(f, params);
+            }
+        }
+        Expr::ScalarSub(s) | Expr::ArraySubquery(s) | Expr::Exists { sub: s, .. } => {
+            wrap_range_params_select(s, params)
+        }
+        Expr::JsonArraySubq { query, .. } => wrap_range_params_select(query, params),
+        Expr::InSub { expr, sub, .. }
+        | Expr::Quantified {
+            left: expr, sub, ..
+        } => {
+            wrap_range_params_expr(expr, params);
+            wrap_range_params_select(sub, params);
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(op) = operand {
+                wrap_range_params_expr(op, params);
+            }
+            for (k, v) in whens {
+                wrap_range_params_expr(k, params);
+                wrap_range_params_expr(v, params);
+            }
+            if let Some(el) = else_ {
+                wrap_range_params_expr(el, params);
+            }
+        }
+        Expr::Subscript { array, indices } => {
+            wrap_range_params_expr(array, params);
+            for i in indices {
+                wrap_range_params_expr(i, params);
+            }
+        }
+        Expr::Slice { array, bounds } => {
+            wrap_range_params_expr(array, params);
+            for (lo, hi) in bounds {
+                if let Some(l) = lo {
+                    wrap_range_params_expr(l, params);
+                }
+                if let Some(h) = hi {
+                    wrap_range_params_expr(h, params);
+                }
+            }
+        }
+        Expr::UserOp { left, right, .. } => {
+            wrap_range_params_expr(left, params);
+            wrap_range_params_expr(right, params);
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            order_by,
+            frame,
+            ..
+        } => {
+            for a in args.iter_mut().chain(partition_by.iter_mut()) {
+                wrap_range_params_expr(a, params);
+            }
+            for o in order_by {
+                wrap_range_params_expr(&mut o.expr, params);
+            }
+            fn wrap_bound(b: &mut FrameBound, params: &[Option<Value>]) {
+                match b {
+                    FrameBound::Preceding(e) | FrameBound::Following(e) => {
+                        wrap_range_params_expr(e, params)
+                    }
+                    _ => {}
+                }
+            }
+            match frame {
+                WindowFrame::Rows { start, end }
+                | WindowFrame::Range { start, end }
+                | WindowFrame::Groups { start, end } => {
+                    wrap_bound(start, params);
+                    wrap_bound(end, params);
+                }
+                WindowFrame::Default => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn wrap_range_params_select(s: &mut SelectStmt, params: &[Option<Value>]) {
+    wrap_range_params_ctes(&mut s.with, params);
+    if let Some(root) = s.set_op.as_mut() {
+        wrap_range_params_select(&mut root.left, params);
+        for b in &mut root.chain {
+            wrap_range_params_select(&mut b.right, params);
+        }
+        for term in &mut root.order_by {
+            wrap_range_params_expr(&mut term.expr, params);
+        }
+        return;
+    }
+    for item in &mut s.items {
+        match item {
+            SelectItem::Expr { expr, .. } => wrap_range_params_expr(expr, params),
+            SelectItem::CompositeStar(expr) => wrap_range_params_expr(expr, params),
+            _ => {}
+        }
+    }
+    for f in &mut s.from {
+        wrap_range_params_from(f, params);
+    }
+    if let Some(w) = &mut s.where_ {
+        wrap_range_params_expr(w, params);
+    }
+    for g in s.group_by.iter_mut().flatten() {
+        wrap_range_params_expr(g, params);
+    }
+    if let Some(h) = &mut s.having {
+        wrap_range_params_expr(h, params);
+    }
+    for o in &mut s.order_by {
+        wrap_range_params_expr(&mut o.expr, params);
+    }
+}
+
+fn wrap_range_params_from(f: &mut FromItem, params: &[Option<Value>]) {
+    match f {
+        FromItem::Table { .. } => {}
+        FromItem::Derived { sub, .. } => wrap_range_params_select(sub, params),
+        FromItem::Values { rows, .. } => {
+            for row in rows {
+                for e in row {
+                    wrap_range_params_expr(e, params);
+                }
+            }
+        }
+        FromItem::Function { args, .. } => {
+            for a in args {
+                wrap_range_params_expr(a, params);
+            }
+        }
+        FromItem::Join {
+            left, right, on, ..
+        } => {
+            wrap_range_params_from(left, params);
+            wrap_range_params_from(right, params);
+            if let Some(p) = on {
+                wrap_range_params_expr(p, params);
+            }
+        }
+    }
+}
+
+fn wrap_range_params_ctes(ctes: &mut [CteDef], params: &[Option<Value>]) {
+    for cte in ctes {
+        match &mut cte.body {
+            CteBody::Simple(s) => wrap_range_params_select(s, params),
+            CteBody::Union { left, right, .. } => {
+                wrap_range_params_select(left, params);
+                wrap_range_params_select(right, params);
+            }
+            CteBody::Dml(stmt) => wrap_range_params_stmt(stmt, params),
+        }
+    }
+}
+
+fn wrap_range_params_returning(returning: &mut [SelectItem], params: &[Option<Value>]) {
+    for item in returning {
+        match item {
+            SelectItem::Expr { expr, .. } => wrap_range_params_expr(expr, params),
+            SelectItem::CompositeStar(expr) => wrap_range_params_expr(expr, params),
+            _ => {}
+        }
+    }
+}
+
+fn wrap_range_params_on_conflict(on_conflict: &mut Option<OnConflict>, params: &[Option<Value>]) {
+    if let Some(OnConflict {
+        action: ConflictAction::DoUpdate { sets, where_ },
+        ..
+    }) = on_conflict
+    {
+        for (_, e) in sets {
+            wrap_range_params_expr(e, params);
+        }
+        if let Some(w) = where_ {
+            wrap_range_params_expr(w, params);
+        }
+    }
+}
+
+/// Wrap range/multirange Params throughout one statement (see the
+/// section comment above). Called by `run_func_body` immediately
+/// before `subst_params`.
+pub(crate) fn wrap_range_params_stmt(stmt: &mut Stmt, params: &[Option<Value>]) {
+    match stmt {
+        Stmt::Insert {
+            rows,
+            select,
+            with,
+            on_conflict,
+            returning,
+            ..
+        } => {
+            wrap_range_params_ctes(with, params);
+            for row in rows {
+                for v in row {
+                    if let InsertValue::Expr(e) = v {
+                        wrap_range_params_expr(e, params);
+                    }
+                }
+            }
+            if let Some(sel) = select {
+                wrap_range_params_select(sel, params);
+            }
+            wrap_range_params_on_conflict(on_conflict, params);
+            wrap_range_params_returning(returning, params);
+        }
+        Stmt::Select(sel) => wrap_range_params_select(sel, params),
+        Stmt::Explain { stmt, .. } => wrap_range_params_stmt(stmt, params),
+        Stmt::Update {
+            sets,
+            from,
+            where_,
+            with,
+            returning,
+            ..
+        } => {
+            wrap_range_params_ctes(with, params);
+            for f in from {
+                wrap_range_params_from(f, params);
+            }
+            for (_, e) in sets {
+                wrap_range_params_expr(e, params);
+            }
+            if let Some(w) = where_ {
+                wrap_range_params_expr(w, params);
+            }
+            wrap_range_params_returning(returning, params);
+        }
+        Stmt::Delete {
+            using,
+            where_,
+            with,
+            returning,
+            ..
+        } => {
+            wrap_range_params_ctes(with, params);
+            for f in using {
+                wrap_range_params_from(f, params);
+            }
+            if let Some(w) = where_ {
+                wrap_range_params_expr(w, params);
+            }
+            wrap_range_params_returning(returning, params);
+        }
+        Stmt::Merge {
+            source,
+            on,
+            whens,
+            with,
+            returning,
+            ..
+        } => {
+            wrap_range_params_ctes(with, params);
+            for f in source {
+                wrap_range_params_from(f, params);
+            }
+            wrap_range_params_expr(on, params);
+            for w in whens {
+                if let Some(c) = &mut w.condition {
+                    wrap_range_params_expr(c, params);
+                }
+                match &mut w.action {
+                    crate::sql::MergeAction::Update { sets } => {
+                        for (_, e) in sets {
+                            wrap_range_params_expr(e, params);
+                        }
+                    }
+                    crate::sql::MergeAction::Insert { values, .. } => {
+                        if let Some(vs) = values {
+                            for e in vs {
+                                wrap_range_params_expr(e, params);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            wrap_range_params_returning(returning, params);
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
 // v1.22: plan-time CASE constant folding (PG19 `eval_const_expressions`,
 // clauses.c). Postgres folds constant subexpressions while the plan is
 // built and raises errors (e.g. 22012 division by zero) then — but it never
@@ -4867,6 +5345,15 @@ pub(crate) fn resolve_function_overload(
     let mut arity_match: Option<&crate::storage::FuncDef> = None;
     let mut plain_match: Option<&crate::storage::FuncDef> = None;
     let mut variadic_match: Option<&crate::storage::FuncDef> = None;
+    // v2.57: PG19 func_select_candidate with defaults — an overload
+    // whose unsupplied trailing inputs all carry DEFAULTs is also a
+    // candidate. Exact-type fillable candidates win over inexact
+    // ones; a tie between exact fillable candidates is ambiguous
+    // (None — the caller raises 42883, which is also PG's verdict
+    // shape for "function is not unique" at this layer).
+    let mut fillable: Vec<&crate::storage::FuncDef> = Vec::new();
+    let mut fillable_exact: Vec<&crate::storage::FuncDef> = Vec::new();
+    let mut exact_arity_exact: Vec<&crate::storage::FuncDef> = Vec::new();
     for fdef in overloads {
         // v2.12: arity is measured over INPUT arguments (OUT args
         // are never supplied at call sites). A trailing VARIADIC
@@ -4878,12 +5365,47 @@ pub(crate) fn resolve_function_overload(
         let has_variadic = inputs
             .last()
             .is_some_and(|i| fdef.arg_mode(*i) == crate::sql::ArgMode::Variadic);
+        // v2.57: a VARIADIC input supplied with zero elements and
+        // no DEFAULT does not match (PG19 func_select_candidate:
+        // `dfunc()` over `dfunc(a variadic int[])` is "function
+        // does not exist" — the parameter is only omittable when
+        // it carries a default). Call sites that supplied the
+        // array explicitly (VARIADIC marker) pass a synthetic
+        // element for resolution, so they still match.
+        let zero_tail_no_default = has_variadic
+            && arg_vals.len() + 1 == inputs.len()
+            && inputs
+                .last()
+                .is_some_and(|di| fdef.default_expr(*di).is_none());
         let arity_ok = if has_variadic {
-            arg_vals.len() + 1 >= inputs.len()
+            arg_vals.len() + 1 >= inputs.len() && !zero_tail_no_default
         } else {
             inputs.len() == arg_vals.len()
         };
         if !arity_ok {
+            // v2.57: default-fillable candidate — every input past
+            // the supplied prefix declares a default.
+            if !has_variadic
+                && inputs.len() > arg_vals.len()
+                && inputs[arg_vals.len()..]
+                    .iter()
+                    .all(|di| fdef.default_expr(*di).is_some())
+            {
+                let exact = inputs.iter().zip(arg_vals.iter()).all(|(di, val)| {
+                    match value_op_type_name(val) {
+                        Some(actual) => {
+                            canon_func_type_name(&fdef.arg_types[*di])
+                                == canon_func_type_name(actual)
+                        }
+                        None => false,
+                    }
+                });
+                if exact {
+                    fillable_exact.push(fdef);
+                } else {
+                    fillable.push(fdef);
+                }
+            }
             continue;
         }
         if has_variadic {
@@ -4914,10 +5436,37 @@ pub(crate) fn resolve_function_overload(
                     None => false,
                 });
         if exact && !has_variadic {
-            return Some(fdef.clone());
+            // v2.57: do not return yet — PG19 counts candidates that
+            // match only via parameter defaults as equally exact,
+            // and two such candidates are ambiguous ("function is
+            // not unique"). Collect and decide after the loop.
+            exact_arity_exact.push(fdef);
         }
     }
-    plain_match.or(arity_match).or(variadic_match).cloned()
+    // v2.57: exact-type candidates, counting both exact-arity and
+    // default-fillable ones (PG19 func_select_candidate treats a
+    // default-expanded candidate as a full match).
+    match exact_arity_exact.len() + fillable_exact.len() {
+        1 => {
+            return Some(
+                exact_arity_exact
+                    .first()
+                    .copied()
+                    .or_else(|| fillable_exact.first().copied())
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        n if n > 1 => return None,
+        _ => {}
+    }
+    if let Some(m) = plain_match.or(arity_match).or(variadic_match) {
+        return Some(m.clone());
+    }
+    if fillable.len() == 1 {
+        return Some(fillable[0].clone());
+    }
+    None
 }
 
 /// v2.12: does a call with `argc` arguments fit this definition's
@@ -4961,6 +5510,20 @@ pub(crate) fn overload_for_argc(
     }
     for f in ovs {
         if f.arg_types.len() == argc {
+            return Some(f.clone());
+        }
+    }
+    // v2.57: default-fillable overloads (PG19: a call supplying a
+    // prefix of the inputs matches when the rest have defaults).
+    for f in ovs {
+        let inputs: Vec<usize> = (0..f.arg_types.len())
+            .filter(|i| f.arg_mode(*i).is_input())
+            .collect();
+        if inputs.len() > argc
+            && inputs[argc..]
+                .iter()
+                .all(|di| f.default_expr(*di).is_some())
+        {
             return Some(f.clone());
         }
     }

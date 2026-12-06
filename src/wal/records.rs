@@ -360,6 +360,10 @@ pub enum WalRecord {
         /// parallel to `arg_types`; trailing field, present only in
         /// RGSWAL31+ images (older images decode as all-IN).
         arg_modes: Vec<u8>,
+        /// v2.57 (RGSWAL41): parameter DEFAULT expressions as
+        /// `encode_expr` s-expr strings, parallel to `arg_types`;
+        /// trailing field, present only in RGSWAL41+ images.
+        arg_defaults: Vec<Option<String>>,
         xmin: u64,
     },
     DropFunction {

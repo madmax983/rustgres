@@ -11,7 +11,10 @@ A. `UPDATE ... FROM` — the FROM clause joins extra relations into the
    project `u78b.delta`.
 
 B. `pg_typeof(x)` — returns the PG type name of its argument as text:
-   `pg_typeof(1)` -> 'integer', `pg_typeof('foo')` -> 'text',
+   `pg_typeof(1)` -> 'integer', `pg_typeof('foo')` -> 'unknown'
+   (v2.57 correction: PG19 resolves a bare string literal as the
+   unknown type — polymorphism suite `pg_typeof('x')` — the old
+   'text' expectation encoded the pre-v2.57 runtime-value answer),
    `pg_typeof(1.5)` -> 'numeric', `pg_typeof(NULL)` -> 'unknown'.
 
 C. `json_array(...)` — builds a JSON array value:
@@ -193,8 +196,8 @@ def main():
         check("B1 typeof int",
               r["err"] is None and r["rows"] == [["integer"]])
         r = c.do_sql("SELECT pg_typeof('foo')")
-        check("B2 typeof text",
-              r["err"] is None and r["rows"] == [["text"]])
+        check("B2 typeof unknown literal",
+              r["err"] is None and r["rows"] == [["unknown"]])
         r = c.do_sql("SELECT pg_typeof(1.5)")
         check("B3 typeof numeric",
               r["err"] is None and r["rows"] == [["numeric"]])

@@ -59,7 +59,10 @@ pub(crate) const CHKPT_MAGIC: &[u8; 8] = b"RGSCHK16";
 /// v2.50: version 38 adds per-table `enum_types` to table images
 /// and per-type `enum_labels` to type images. v37 checkpoints are
 /// refused; remove the data directory to start fresh.
-pub(crate) const CHKPT_VERSION: u32 = 38;
+/// v2.57: version 39 adds per-function `arg_defaults` to function
+/// images. v38 checkpoints are refused; remove the data directory
+/// to start fresh.
+pub(crate) const CHKPT_VERSION: u32 = 39;
 /// WAL file header: magic + base_lsn (u64, big-endian). Every frame's
 /// logical sequence number is base_lsn + (physical offset - HEADER_LEN).
 /// v0.13: `RGSWAL07` — DeleteRows now carries old row values, plus new
@@ -133,7 +136,10 @@ pub(crate) const CHKPT_VERSION: u32 = 38;
 /// (trailing); `CreateTable`/`AlterTable` carry per-column
 /// `enum_types` (trailing); new ColType tag 46 (enum). Older logs
 /// (down to MIN_READABLE) still read; the fields decode as absent.
-pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL40";
+/// v2.57: `RGSWAL41` — CreateFunction records carry `arg_defaults`
+/// (trailing list of encode_expr s-expr strings). Older logs still
+/// read; the defaults decode as absent.
+pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL41";
 /// v1.80: the format version number in [`WAL_MAGIC`].
 /// v2.14: version 33 — CreateView records carry view triggers
 /// (trailing string). Older logs still read; triggers decode empty.
@@ -147,7 +153,8 @@ pub(crate) const WAL_MAGIC: &[u8; 8] = b"RGSWAL40";
 /// flag + per-key exclusion operators (trailing). Older logs still
 /// read; they decode as a plain index.
 /// v2.50: version 40 — see WAL_MAGIC above.
-pub(crate) const WAL_VERSION: u32 = 40;
+/// v2.57: version 41 — see WAL_MAGIC above.
+pub(crate) const WAL_VERSION: u32 = 41;
 /// v1.80: oldest WAL format this build can replay.
 pub(crate) const MIN_READABLE_WAL_VERSION: u32 = 20;
 pub(crate) const WAL_HEADER_LEN: u64 = 16;
@@ -982,6 +989,17 @@ impl Wal {
                 img.u32(f.arg_modes.len() as u32);
                 for m in &f.arg_modes {
                     img.u8(*m);
+                }
+                // v2.57 (checkpoint v39): parameter defaults.
+                img.u32(f.arg_defaults.len() as u32);
+                for d in &f.arg_defaults {
+                    match d {
+                        Some(s) => {
+                            img.u8(1);
+                            img.str(s);
+                        }
+                        None => img.u8(0),
+                    }
                 }
             }
         }
@@ -1987,6 +2005,16 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
             for _ in 0..n_am {
                 arg_modes.push(d.u8().map_err(|e| bad(&e))?);
             }
+            // v2.57 (checkpoint v39): parameter defaults.
+            let n_ad = d.u32().map_err(|e| bad(&e))? as usize;
+            let mut arg_defaults = Vec::with_capacity(n_ad);
+            for _ in 0..n_ad {
+                arg_defaults.push(if d.u8().map_err(|e| bad(&e))? != 0 {
+                    Some(d.str().map_err(|e| bad(&e))?)
+                } else {
+                    None
+                });
+            }
             let (parsed, plpgsql) = crate::exec::rebuild_function_bodies(
                 lang,
                 &name,
@@ -2015,6 +2043,7 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
                 table_cols,
                 arg_modes,
                 comment: None,
+                arg_defaults,
             });
         }
         eng.db.functions.insert(name, overloads);

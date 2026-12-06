@@ -6158,6 +6158,33 @@ impl Parser {
         // AS 'body', so the default is unconditional here.
         let lang_name = lang_name.unwrap_or_else(|| "sql".to_string());
         let body = body.ok_or_else(|| err("syntax error: expected AS 'body'".to_string()))?;
+        // v2.57: PG19 functioncmds.c parameter-default rules
+        // (ERRCODE_INVALID_FUNCTION_DEFINITION, 42P13): defaults only
+        // on input parameters (IN/INOUT/VARIADIC), and once an input
+        // parameter has a default every later input parameter must
+        // have one too (OUT parameters in between are exempt for
+        // functions). Checked here because the parser owns the
+        // FuncArg list for every CREATE FUNCTION path.
+        {
+            let mut have_defaults = false;
+            for a in &args {
+                let is_input = a.mode.is_input();
+                if a.default.is_some() {
+                    if !is_input {
+                        return Err(SqlError {
+                            message: "only input parameters can have default values".to_string(),
+                            code: "42P13",
+                        });
+                    }
+                    have_defaults = true;
+                } else if is_input && have_defaults {
+                    return Err(SqlError {
+                        message: "input parameters after one with a default value must also have defaults".to_string(),
+                        code: "42P13",
+                    });
+                }
+            }
+        }
         Ok(Stmt::CreateFunction {
             name,
             args,
@@ -6302,12 +6329,18 @@ impl Parser {
         // the type word, so this is a bare type, not a named arg.
         // v2.45: a dotted or %-suffixed first token is likewise a
         // bare type (`partitioned_table.a%type` has no arg name).
+        // v2.57: a first word followed by `=` or DEFAULT is likewise a
+        // bare type carrying a default (`int = 2`, `int DEFAULT '-1'`
+        // — PG19 gram.y func_arg's bare func_type production with
+        // func_arg_with_default).
         let bare_array = *self.peek() == Token::LBracket;
         let bare_type = matches!(self.peek(), Token::Comma | Token::RParen)
             || (w1 == "double" && matches!(self.peek(), Token::Ident(s) if s == "precision"))
             || bare_array
             || *self.peek() == Token::Dot
-            || *self.peek() == Token::Percent;
+            || *self.peek() == Token::Percent
+            || *self.peek() == Token::Eq
+            || matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("default"));
         let mut arg = if bare_type {
             let mut type_name =
                 if w1 == "double" && matches!(self.peek(), Token::Ident(s) if s == "precision") {
@@ -6333,6 +6366,29 @@ impl Parser {
                 mode,
             }
         } else {
+            // v2.57: PG19 gram.y func_arg's `param_name arg_class
+            // func_type` production: the mode keyword may also follow
+            // the name (`a variadic int[]`, `a out int`).
+            if let Token::Ident(w) = self.peek() {
+                match w.to_ascii_lowercase().as_str() {
+                    "variadic" => {
+                        self.next();
+                        mode = crate::sql::ArgMode::Variadic;
+                    }
+                    "out" => {
+                        self.next();
+                        mode = crate::sql::ArgMode::Out;
+                    }
+                    "inout" => {
+                        self.next();
+                        mode = crate::sql::ArgMode::Inout;
+                    }
+                    "in" => {
+                        self.next();
+                    }
+                    _ => {}
+                }
+            }
             let type_name = self.parse_func_type_name()?;
             FuncArg {
                 name: Some(w1),
@@ -14998,11 +15054,19 @@ impl Parser {
                     // v0.95: `name => expr` named-argument syntax (PG19).
                     // Stored as `Expr::NamedArg`; the executor resolves
                     // it against the function signature.
+                    // v2.57: the `name := expr` form is the same named
+                    // notation (PG19 gram.y func_arg / named notation);
+                    // `:` arrives as separate Colon + Eq tokens.
                     if matches!(self.peek(), Token::Ident(_))
-                        && matches!(self.peek2(), Token::FatArrow)
+                        && (matches!(self.peek2(), Token::FatArrow)
+                            || (matches!(self.peek2(), Token::Colon)
+                                && matches!(self.peek3(), Token::Eq)))
                     {
                         let arg_name = self.expect_ident()?;
-                        self.next(); // consume '=>'
+                        self.next(); // consume '=>' or ':'
+                        if matches!(self.peek(), Token::Eq) {
+                            self.next(); // consume '=' of ':='
+                        }
                         let val = self.parse_or()?;
                         args.push(Expr::NamedArg {
                             name: arg_name,
@@ -15013,11 +15077,38 @@ impl Parser {
                     // marker func; exec.rs expands it in function-call
                     // evaluation.
                     } else if self.eat_keyword("variadic") {
-                        let inner = self.parse_or()?;
-                        args.push(Expr::Func {
-                            name: "__variadic".to_string(),
-                            args: vec![inner],
-                        });
+                        // v2.57: `VARIADIC name => expr` / `VARIADIC
+                        // name := expr` — named notation for a variadic
+                        // parameter; the value is the array itself,
+                        // carried as a NamedArg around the __variadic
+                        // marker so resolution can check the keyword
+                        // was used (PG19 rejects `name => array` for a
+                        // variadic parameter without VARIADIC).
+                        if matches!(self.peek(), Token::Ident(_))
+                            && (matches!(self.peek2(), Token::FatArrow)
+                                || (matches!(self.peek2(), Token::Colon)
+                                    && matches!(self.peek3(), Token::Eq)))
+                        {
+                            let arg_name = self.expect_ident()?;
+                            self.next(); // consume '=>' or ':'
+                            if matches!(self.peek(), Token::Eq) {
+                                self.next(); // consume '=' of ':='
+                            }
+                            let val = self.parse_or()?;
+                            args.push(Expr::NamedArg {
+                                name: arg_name,
+                                expr: Box::new(Expr::Func {
+                                    name: "__variadic".to_string(),
+                                    args: vec![val],
+                                }),
+                            });
+                        } else {
+                            let inner = self.parse_or()?;
+                            args.push(Expr::Func {
+                                name: "__variadic".to_string(),
+                                args: vec![inner],
+                            });
+                        }
                     } else {
                         args.push(self.parse_or()?);
                     }
@@ -19922,21 +20013,7 @@ impl Parser {
                 let mut args = Vec::new();
                 if *self.peek() != Token::RParen {
                     loop {
-                        // v1.85: named-argument syntax in FROM-clause
-                        // function items, like generic calls.
-                        if matches!(self.peek(), Token::Ident(_))
-                            && matches!(self.peek2(), Token::FatArrow)
-                        {
-                            let arg_name = self.expect_ident()?;
-                            self.next(); // consume '=>'
-                            let val = self.parse_or()?;
-                            args.push(Expr::NamedArg {
-                                name: arg_name,
-                                expr: Box::new(val),
-                            });
-                        } else {
-                            args.push(self.parse_or()?);
-                        }
+                        args.push(self.parse_one_call_arg()?);
                         if *self.peek() == Token::Comma {
                             self.next();
                         } else {
@@ -20019,18 +20096,7 @@ impl Parser {
         let mut args = Vec::new();
         if *self.peek() != Token::RParen {
             loop {
-                if matches!(self.peek(), Token::Ident(_)) && matches!(self.peek2(), Token::FatArrow)
-                {
-                    let arg_name = self.expect_ident()?;
-                    self.next(); // consume '=>'
-                    let val = self.parse_or()?;
-                    args.push(Expr::NamedArg {
-                        name: arg_name,
-                        expr: Box::new(val),
-                    });
-                } else {
-                    args.push(self.parse_or()?);
-                }
+                args.push(self.parse_one_call_arg()?);
                 if *self.peek() == Token::Comma {
                     self.next();
                 } else {
@@ -20040,6 +20106,56 @@ impl Parser {
         }
         self.expect(Token::RParen, "')'")?;
         Ok(args)
+    }
+
+    /// v2.57: one function-call argument in any call context:
+    /// positional, `name => expr` / `name := expr` named notation,
+    /// `VARIADIC expr`, or `VARIADIC name => expr` (PG19 gram.y
+    /// func_arg / func_arg_with_default shapes). Mirrors the generic
+    /// expression-call loop's representations (Expr::NamedArg and the
+    /// `__variadic` marker function).
+    pub(crate) fn parse_one_call_arg(&mut self) -> Result<Expr, SqlError> {
+        let named_ahead = matches!(self.peek(), Token::Ident(_))
+            && (matches!(self.peek2(), Token::FatArrow)
+                || (matches!(self.peek2(), Token::Colon) && matches!(self.peek3(), Token::Eq)));
+        if named_ahead {
+            let arg_name = self.expect_ident()?;
+            self.next(); // consume '=>' or ':'
+            if matches!(self.peek(), Token::Eq) {
+                self.next(); // consume '=' of ':='
+            }
+            let val = self.parse_or()?;
+            return Ok(Expr::NamedArg {
+                name: arg_name,
+                expr: Box::new(val),
+            });
+        }
+        if self.eat_keyword("variadic") {
+            let named_ahead = matches!(self.peek(), Token::Ident(_))
+                && (matches!(self.peek2(), Token::FatArrow)
+                    || (matches!(self.peek2(), Token::Colon) && matches!(self.peek3(), Token::Eq)));
+            if named_ahead {
+                let arg_name = self.expect_ident()?;
+                self.next(); // consume '=>' or ':'
+                if matches!(self.peek(), Token::Eq) {
+                    self.next(); // consume '=' of ':='
+                }
+                let val = self.parse_or()?;
+                return Ok(Expr::NamedArg {
+                    name: arg_name,
+                    expr: Box::new(Expr::Func {
+                        name: "__variadic".to_string(),
+                        args: vec![val],
+                    }),
+                });
+            }
+            let inner = self.parse_or()?;
+            return Ok(Expr::Func {
+                name: "__variadic".to_string(),
+                args: vec![inner],
+            });
+        }
+        self.parse_or()
     }
 
     /// v2.13: `ROWS FROM (f(...) [AS (coldefs)], ...)` — PG19 gram.y

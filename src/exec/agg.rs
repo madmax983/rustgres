@@ -4680,16 +4680,121 @@ pub(crate) fn eval_user_agg(
         .or_else(|| q.eng.db.functions.get(sfunc_base))
         .map(|fs| fs.iter().any(|f| f.strict))
         .unwrap_or(false);
+    // v2.57: the INITCOND array element type. coltype_by_name has
+    // no `[]` handling, so the old code fell back to Text for EVERY
+    // array stype — an `int[]` state started life as a text[] empty
+    // array and the transition lookup then failed with
+    // `function tfp(text[], integer) does not exist`. Resolve the
+    // element from the base type name; for a polymorphic stype
+    // (anyarray & family) bind the element from the sfunc's
+    // polymorphic parameters against the call arguments' static
+    // types (PG19 resolves the transtype at parse time from the
+    // aggregate's argument types).
+    let state_array_elem: Option<crate::storage::ArrayElem> = {
+        if def.stype.ends_with("[]") {
+            let base = def.stype.trim_end_matches("[]").trim();
+            crate::sql::coltype_by_name(base)
+                .ok()
+                .map(|ct| crate::storage::ArrayElem::of(&ct))
+        } else if matches!(def.stype.as_str(), "anyarray" | "anycompatiblearray") {
+            let base = def.sfunc.rsplit('.').next().unwrap_or(&def.sfunc);
+            let defs = q
+                .eng
+                .db
+                .functions
+                .get(&def.sfunc)
+                .or_else(|| q.eng.db.functions.get(base));
+            let real_args: Vec<&Expr> = args
+                .iter()
+                .filter(|a| {
+                    !matches!(a, Expr::Func { name: mn, args: margs } if mn == "__agg_star" && margs.is_empty())
+                })
+                .collect();
+            let mut found: Option<crate::storage::ArrayElem> = None;
+            if let Some(defs) = defs {
+                if let Some(fdef) = defs
+                    .iter()
+                    .find(|f| !f.is_procedure && f.arg_types.len() == real_args.len() + 1)
+                {
+                    let mut schemas: Vec<&[QCol]> = outer.iter().map(|s| s.schema).collect();
+                    schemas.push(schema);
+                    for (i, praw) in fdef.arg_types.iter().enumerate().skip(1) {
+                        if found.is_some() {
+                            break;
+                        }
+                        let p = praw
+                            .trim()
+                            .trim_start_matches("variadic ")
+                            .to_ascii_lowercase();
+                        if !p.starts_with("any") {
+                            continue;
+                        }
+                        if let Ok(ct) = expr_type(
+                            q.eng,
+                            q.snap,
+                            q.own,
+                            q.session,
+                            &schemas,
+                            &[],
+                            &[],
+                            real_args[i - 1],
+                        ) {
+                            found = Some(match ct {
+                                crate::sql::ColType::Array(e)
+                                    if p == "anyelement"
+                                        || p == "anycompatible"
+                                        || p == "anynonarray"
+                                        || p == "anycompatiblenonarray" =>
+                                {
+                                    // An array-typed argument bound to
+                                    // an element pseudo: the state is
+                                    // an array OF that array type —
+                                    // PG flattens, so keep its element.
+                                    e
+                                }
+                                crate::sql::ColType::Array(e) => e,
+                                other => crate::storage::ArrayElem::of(&other),
+                            });
+                        }
+                    }
+                }
+            }
+            // v2.57: a BUILTIN sfunc (array_larger & family) has no
+            // FuncDef to bind from; the state element is the
+            // aggregate argument's own element type (PG19 resolves
+            // the transtype from the call's argument types).
+            if found.is_none() {
+                let mut schemas: Vec<&[QCol]> = outer.iter().map(|s| s.schema).collect();
+                schemas.push(schema);
+                if let Some(a0) = real_args.first() {
+                    if let Ok(ct) =
+                        expr_type(q.eng, q.snap, q.own, q.session, &schemas, &[], &[], a0)
+                    {
+                        found = Some(match ct {
+                            crate::sql::ColType::Array(e) => e,
+                            other => crate::storage::ArrayElem::of(&other),
+                        });
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        }
+    };
+    let stype_is_array = def.stype.ends_with("[]")
+        || matches!(def.stype.as_str(), "anyarray" | "anycompatiblearray");
     let mut state: Value = match &def.initcond {
         Some(ic) => {
             // v2.41: an array-typed INITCOND is the array's text
             // input form ('{}'), not an expression (aggfns'
             // `initcond = '{}'` died in the expression parser).
-            if def.stype.ends_with("[]") && ic.trim_start().starts_with('{') {
-                let elem = match crate::sql::coltype_by_name(&def.stype) {
-                    Ok(crate::sql::ColType::Array(e)) => e,
-                    _ => crate::storage::ArrayElem::Text,
-                };
+            // v2.57: a polymorphic array stype takes the same path —
+            // its INITCOND text is parsed with the element type
+            // resolved above instead of dying in the expression
+            // parser on '{' (myaggp20a/b's 42601).
+            if stype_is_array && ic.trim_start().starts_with('{') {
+                let elem = state_array_elem.unwrap_or(crate::storage::ArrayElem::Text);
                 let av = parse_array_literal(ic, elem)?;
                 let v = Value::Array(Box::new(av));
                 coerce_to_type_name(q, &v, &def.stype).unwrap_or(v)
@@ -4829,7 +4934,12 @@ pub(crate) fn agg_transition(
     // shortcut made every such aggregate fold to NULL).
     let is_user_sfunc =
         q.eng.db.functions.contains_key(sfunc) || q.eng.db.functions.contains_key(base);
-    if !is_user_sfunc && (state == Value::Null || v == Value::Null) {
+    // v2.57: array_append/array_prepend/array_cat are non-strict in
+    // PG19 (a NULL array acts as an empty array), so the strict
+    // shortcut must not swallow their transitions — a NULL initial
+    // state is exactly how an append-accumulating aggregate starts.
+    let null_array_ok = matches!(base, "array_append" | "array_prepend" | "array_cat");
+    if !is_user_sfunc && !null_array_ok && (state == Value::Null || v == Value::Null) {
         return Ok(Value::Null);
     }
     match base {
@@ -4887,8 +4997,11 @@ pub(crate) fn agg_transition(
             elems: vec![Value::BigInt(count + 1), Value::BigInt(sum + vi)],
         })));
     }
+    // v2.57: as in agg_transition_multi, a pseudo-typed stype is
+    // not a CastNamed target (42704).
+    let pseudo_stype = stype.trim().to_ascii_lowercase().starts_with("any");
     let state_expr = match &state {
-        Value::Array(av) if av.elems.is_empty() => Expr::CastNamed {
+        Value::Array(av) if av.elems.is_empty() && !pseudo_stype => Expr::CastNamed {
             expr: Box::new(value_literal_expr(&state)),
             name: stype.to_string(),
         },
@@ -4939,7 +5052,44 @@ pub(crate) fn agg_transition_multi(
                 raw.push(state);
                 raw.extend(vals.iter().cloned());
                 let colls: Vec<Option<String>> = vec![None; raw.len()];
-                return call_user_function(q, scopes, &fdef, &raw, &colls, &[]);
+                // v2.57: PG19 resolves a polymorphic sfunc's types
+                // at parse time from the aggregate's declared stype
+                // and argument types, so a NULL initial state still
+                // has a known type. The value-only binding gate in
+                // call_user_function cannot see that; supply statics
+                // for the NULL positions (state from def.stype —
+                // a polymorphic array stype takes its element from
+                // the first input value — inputs from their values).
+                let statics: Vec<Option<ColType>> = raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if *v != Value::Null {
+                            // v2.57: a concrete row value is a
+                            // TYPED datum (its own type), never an
+                            // unknown literal — mark it so the
+                            // binding gate's unknown-literal rule
+                            // does not misread text inputs.
+                            return Some(v.col_type());
+                        }
+                        if i == 0 {
+                            let st = def.stype.trim();
+                            if let Some(base) = st.strip_suffix("[]") {
+                                return crate::sql::coltype_by_name(base.trim())
+                                    .ok()
+                                    .map(|ct| ColType::Array(crate::storage::ArrayElem::of(&ct)));
+                            }
+                            if matches!(st, "anyarray" | "anycompatiblearray") {
+                                return vals.first().map(|v0| {
+                                    ColType::Array(crate::storage::ArrayElem::of(&v0.col_type()))
+                                });
+                            }
+                            return crate::sql::coltype_by_name(st).ok();
+                        }
+                        None
+                    })
+                    .collect();
+                return call_user_function(q, scopes, &fdef, &raw, &colls, &statics);
             }
         }
     }
@@ -4948,8 +5098,13 @@ pub(crate) fn agg_transition_multi(
     }
     // v2.41: an empty-array state needs its declared type attached
     // (a bare ARRAY[] literal has no inferable element type, 42P08).
+    // v2.57: a pseudo-typed stype (anyarray & family) is not a cast
+    // target — naming it in a CastNamed raises 42704. The literal
+    // already carries the state's element type via
+    // value_literal_expr's empty-array cast.
+    let pseudo_stype = def.stype.trim().to_ascii_lowercase().starts_with("any");
     let state_expr = match &state {
-        Value::Array(av) if av.elems.is_empty() => Expr::CastNamed {
+        Value::Array(av) if av.elems.is_empty() && !pseudo_stype => Expr::CastNamed {
             expr: Box::new(value_literal_expr(&state)),
             name: def.stype.clone(),
         },
@@ -4992,6 +5147,23 @@ pub(crate) fn value_literal_expr(v: &Value) -> Expr {
     // user-aggregate transition whose state or input was not a
     // scalar — aggfns' aggtype[] state was the visible case).
     match v {
+        // v2.57: an EMPTY array literalized as a bare ARRAY[] ctor
+        // loses its element type and dies 42P08 "cannot determine
+        // type of empty array" wherever it lands (a polymorphic
+        // aggregate's initial state fed to its sfunc/finalfunc was
+        // the visible case: myaggn06a/08a/09a). Carry the type with
+        // a cast, which cast_empty_array_ctor resolves statically.
+        Value::Array(av) if av.elems.is_empty() => {
+            return Expr::Cast {
+                expr: Box::new(Expr::ArrayCtor {
+                    elems: Vec::new(),
+                    nested: false,
+                }),
+                to: ColType::Array(av.elem),
+                written: None,
+                ts_typmod: None,
+            };
+        }
         Value::Array(av) if av.dims.len() <= 1 => {
             return Expr::ArrayCtor {
                 elems: av.elems.iter().map(value_literal_expr).collect(),

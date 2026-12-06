@@ -1617,6 +1617,40 @@ pub(crate) fn exec_create_function(
             }
         }
     }
+    // v2.57: PG19 procedure-only parameter rules (functioncmds.c
+    // interpret_function_parameter_list): an OUT parameter may not
+    // follow a VARIADIC parameter or a defaulted parameter in a
+    // PROCEDURE (CALL-statement ambiguity); ordinary functions are
+    // exempt from both. These CREATEs used to fail incidentally in
+    // the parser before the v2.57 arg-grammar productions landed;
+    // the checks now live here, where PG puts them.
+    if procedure {
+        let mut seen_variadic = false;
+        let mut seen_default = false;
+        for a in args.iter() {
+            if a.mode == crate::sql::ArgMode::Out {
+                if seen_variadic {
+                    return Err(exec_err(
+                        "42P13",
+                        "VARIADIC parameter must be the last parameter".to_string(),
+                    ));
+                }
+                if seen_default {
+                    return Err(exec_err(
+                        "42P13",
+                        "procedure OUT parameters cannot appear after one with a default value"
+                            .to_string(),
+                    ));
+                }
+            }
+            if a.mode == crate::sql::ArgMode::Variadic {
+                seen_variadic = true;
+            }
+            if a.default.is_some() {
+                seen_default = true;
+            }
+        }
+    }
     // v2.40: PG19 `check_generic_type_consistency` on the declared
     // signature (functioncmds.c CreateFunction): a polymorphic
     // result or OUT type must be determinable from the input types,
@@ -2128,6 +2162,30 @@ pub(crate) fn exec_create_function(
                 ),
             ));
         }
+        // v2.57: PG19 functioncmds.c — OR REPLACE cannot remove a
+        // parameter default that the existing definition carries
+        // (adding or changing defaults is allowed).
+        if or_replace {
+            let old_in_defaults: Vec<bool> = (0..p.arg_types.len())
+                .filter(|i| p.arg_mode(*i).is_input())
+                .map(|i| p.arg_defaults.get(i).is_some_and(|d| d.is_some()))
+                .collect();
+            let new_in_defaults: Vec<bool> = args
+                .iter()
+                .filter(|a| a.mode.is_input())
+                .map(|a| a.default.is_some())
+                .collect();
+            if old_in_defaults
+                .iter()
+                .zip(new_in_defaults.iter())
+                .any(|(o, n)| *o && !*n)
+            {
+                return Err(exec_err(
+                    "42P13",
+                    "cannot remove parameter defaults from existing function".to_string(),
+                ));
+            }
+        }
         // v2.13: PG19 pg_proc.c ProcedureCreate — OR REPLACE cannot
         // rename an input parameter, nor drop its name (adding a
         // name where none existed is allowed).
@@ -2174,6 +2232,13 @@ pub(crate) fn exec_create_function(
         // to arg_types.
         arg_modes: args.iter().map(|a| a.mode.code()).collect(),
         comment: None,
+        // v2.57: parameter defaults as encode_expr s-exprs, parallel
+        // to arg_types (the coercion to the parameter type happens
+        // at call time, mirroring PG's DEFAULT coercion).
+        arg_defaults: args
+            .iter()
+            .map(|a| a.default.as_ref().map(crate::sql::encode_expr))
+            .collect(),
     };
     // v1.96: record the function owner (DROP FUNCTION / GRANT checks).
     {
@@ -5874,9 +5939,49 @@ pub(crate) fn exec_create_aggregate(
         let is_compat = |p: &str| p.starts_with("anycompatible");
         let is_array_pseudo = |p: &str| p == "anyarray" || p == "anycompatiblearray";
         if let Some(defs) = defs_of(sfunc) {
-            let want_raw: Vec<String> = std::iter::once(stype.to_string())
-                .chain(arg_types.iter().cloned())
+            // v2.57: PG19 AggregateCreate — an old-style `(*)` /
+            // BASETYPE=ANY aggregate has numArgs == 0, so its
+            // transition function takes the state alone (lookup with
+            // fnArgs = [transtype]); the stored "*" marker is not an
+            // input type and must not appear in the lookup signature
+            // (it produced `stfp(integer[], *)` 42883s and arity
+            // mismatches that surfaced as bogus 42P13 coercion errors
+            // for concrete sfuncs like stfnp(int[])).
+            let eff_arg_types: Vec<String> = arg_types
+                .iter()
+                .filter(|a| a.as_str() != "*")
+                .cloned()
                 .collect();
+            let want_raw: Vec<String> = std::iter::once(stype.to_string())
+                .chain(eff_arg_types.iter().cloned())
+                .collect();
+            // v2.57: full concrete type-name normalization for the
+            // array case (coltype_by_name has no `[]` handling, so
+            // canon() degrades every array type to Composite and
+            // int[] vs text[] compared equal).
+            let norm_full = |s: &str| -> String {
+                let l = s
+                    .trim()
+                    .trim_start_matches("variadic ")
+                    .to_ascii_lowercase();
+                let mut base = l.as_str();
+                let mut suffix = String::new();
+                while let Some(b) = base.strip_suffix("[]") {
+                    suffix.push_str("[]");
+                    base = b;
+                }
+                let b = match base {
+                    "int" | "integer" | "int4" => "int4",
+                    "bigint" | "int8" => "int8",
+                    "smallint" | "int2" => "int2",
+                    "double precision" | "float8" | "float" => "float8",
+                    "real" | "float4" => "float4",
+                    "boolean" | "bool" => "bool",
+                    "character varying" | "varchar" => "varchar",
+                    other => other,
+                };
+                format!("{b}{suffix}")
+            };
             let want: Vec<ColType> = want_raw.iter().map(|s| canon(s)).collect();
             let st = canon(stype);
             let agg_pseudo = want_raw.iter().any(|w| pseudo_of(w).is_some());
@@ -5903,7 +6008,20 @@ pub(crate) fn exec_create_aggregate(
                     let wcanon = canon_ty(wraw);
                     match pseudo_of(praw) {
                         None => {
-                            if pseudo_of(wraw).is_some() || canon(praw) != canon(wraw) {
+                            // v2.57: array-typed concrete params
+                            // compare by normalized name (canon()
+                            // cannot tell int[] from text[]); other
+                            // concrete params keep canon() equality.
+                            let concrete_ok = if pseudo_of(wraw).is_some() {
+                                false
+                            } else if praw.trim_end().ends_with("[]")
+                                || wraw.trim_end().ends_with("[]")
+                            {
+                                norm_full(praw) == norm_full(wraw)
+                            } else {
+                                canon(praw) == canon(wraw)
+                            };
+                            if !concrete_ok {
                                 ok = false;
                                 break;
                             }
@@ -6105,11 +6223,74 @@ pub(crate) fn exec_create_aggregate(
                 ));
             }
         } else if let Some(defs) = eng.db.functions.get(&bare) {
+            // v2.57: PG19 lookup_agg_function resolves the final
+            // function against the (declared) transition type with
+            // polymorphic matching (pg_aggregate.c /
+            // enforce_generic_type_consistency): ffp(anyarray) DOES
+            // exist for an int[] state — the old check compared the
+            // literal pseudo name against the concrete stype and
+            // raised a bogus 42883. A concrete final function facing
+            // a polymorphic stype (ffnp(int[]) over anyarray) still
+            // does not exist. The "*" marker of a `(*)` aggregate is
+            // not an input type (numArgs == 0 in PG).
+            let eff_n = arg_types.iter().filter(|a| a.as_str() != "*").count();
+            // Array-typed names compare by normalized base name
+            // (int[] vs int4[] are the same type; canon_ty keeps
+            // the spellings distinct).
+            let norm_arr = |s: &str| -> String {
+                let l = s.trim().to_ascii_lowercase();
+                let mut base = l.as_str();
+                let mut suffix = String::new();
+                while let Some(b) = base.strip_suffix("[]") {
+                    suffix.push_str("[]");
+                    base = b;
+                }
+                let b = match base {
+                    "int" | "integer" | "int4" => "int4",
+                    "bigint" | "int8" => "int8",
+                    "smallint" | "int2" => "int2",
+                    "double precision" | "float8" | "float" => "float8",
+                    "real" | "float4" => "float4",
+                    "boolean" | "bool" => "bool",
+                    "character varying" | "varchar" => "varchar",
+                    other => other,
+                };
+                format!("{b}{suffix}")
+            };
+            let param_matches = |praw: &str, wraw: &str| -> bool {
+                let p = praw
+                    .trim()
+                    .trim_start_matches("variadic ")
+                    .to_ascii_lowercase();
+                let w = canon_ty(wraw);
+                if p.starts_with("any") {
+                    if w.starts_with("any") {
+                        // Pseudo vs pseudo: array-ness must agree.
+                        return (p == "anyarray" || p == "anycompatiblearray")
+                            == (w == "anyarray" || w == "anycompatiblearray")
+                            || p == w;
+                    }
+                    if p == "anyarray" || p == "anycompatiblearray" {
+                        return w.ends_with("[]");
+                    }
+                    if p == "anynonarray" || p == "anycompatiblenonarray" {
+                        return !w.ends_with("[]");
+                    }
+                    // anyelement / anycompatible / anyrange & family
+                    // bind to any concrete type.
+                    return true;
+                }
+                if w.starts_with("any") {
+                    return false;
+                }
+                canon_ty(&p) == w
+                    || ((p.ends_with("[]") || w.ends_with("[]")) && norm_arr(&p) == norm_arr(&w))
+            };
             let ok = defs.iter().filter(|d| !d.is_procedure).any(|d| {
-                (d.arg_types.len() == 1 || d.arg_types.len() == arg_types.len() + 1)
+                (d.arg_types.len() == 1 || d.arg_types.len() == eff_n + 1)
                     && d.arg_types
                         .first()
-                        .map(|p| canon_ty(p) == canon_ty(stype))
+                        .map(|p| param_matches(p, stype))
                         .unwrap_or(false)
             });
             if !ok {
@@ -6275,6 +6456,15 @@ pub(crate) fn exec_create_aggregate(
             // state; evaluated by the within-group machinery).
             | "ordered_set_transition"
             | "ordered_set_transition_multi"
+            // v2.57: array transition functions (pg_proc entries;
+            // evaluated as ordinary builtins by the aggregate
+            // machinery — array_larger landed with the polymorphism
+            // milestone, array_append/array_prepend/array_cat are
+            // long-standing scalar builtins).
+            | "array_append"
+            | "array_prepend"
+            | "array_cat"
+            | "array_larger"
     );
     if !eng.db.functions.contains_key(&sfunc_key)
         && !eng.db.functions.contains_key(&bare)

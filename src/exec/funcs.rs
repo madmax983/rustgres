@@ -50,6 +50,18 @@ pub(crate) fn float8_array_value(vals: &[f64]) -> Value {
 
 /// v0.90: `__variadic` marker check — returns true if `e` is the
 /// `__variadic(inner)` marker produced by the parser for `VARIADIC inner`.
+/// v2.57: static type of a `::name` cast for call-site binding: a
+/// builtin type name, or an enum type name (enum values ride as
+/// text, so without this an enum cast looks like an unknown
+/// literal to the polymorphic binding gate).
+pub(crate) fn cast_named_static(eng: &Engine, name: &str) -> Option<ColType> {
+    crate::sql::coltype_by_name(name).ok().or_else(|| {
+        eng.db
+            .find_type(name)
+            .and_then(|st| st.enum_labels.as_ref().map(|_| ColType::Enum))
+    })
+}
+
 pub(crate) fn is_variadic_marker(e: &Expr) -> Option<&Expr> {
     if let Expr::Func { name, args } = e {
         if name == "__variadic" && args.len() == 1 {
@@ -117,6 +129,26 @@ pub(crate) fn eval_concat(a: &Value, b: &Value) -> Result<Value, ExecError> {
     // v0.79: array concatenation takes precedence over the NULL
     // short-circuit below (so `ARRAY[1] || NULL` appends a NULL).
     if matches!(a, Value::Array(_)) || matches!(b, Value::Array(_)) {
+        return eval_array_concat(a, b);
+    }
+    // v2.57: a NULL beside a numeric scalar is the parse-resolved
+    // array_append/array_prepend shape (a polymorphic aggregate's
+    // NULL initial state fed to a user sfunc whose body is
+    // `$1 || $2`): PG19's array functions replace a NULL array with
+    // an empty one. Text-family operands keep text-concat NULL
+    // semantics below.
+    let numeric_scalar = |v: &Value| {
+        matches!(
+            v,
+            Value::Int(_)
+                | Value::SmallInt(_)
+                | Value::BigInt(_)
+                | Value::Float(_)
+                | Value::Float4(_)
+                | Value::Numeric(_)
+        )
+    };
+    if (a == &Value::Null && numeric_scalar(b)) || (b == &Value::Null && numeric_scalar(a)) {
         return eval_array_concat(a, b);
     }
     if a == &Value::Null || b == &Value::Null {
@@ -860,7 +892,19 @@ pub(crate) fn run_func_body(
     // `parsed == None` is a corrupt catalog entry.
     // v1.32: SQL bodies are statement lists (PG19 fmgr_sql runs each
     // command in order); CREATE validated every statement is a SELECT.
-    let params: Vec<Option<Value>> = coerced.into_iter().map(Some).collect();
+    // v2.57: in a SQL-language body, $n numbers the INPUT parameters
+    // in declaration order (PG19 fmgr_sql builds the parameter list
+    // from proargtypes — OUT parameters are not referencable and do
+    // not consume a number). The polymorphism suite's
+    // `dfunc(a, out _a, c, out _c) ... select $1, $2` returning
+    // (a, c) pins this. plpgsql bodies above keep the full vector
+    // (their variables include the outputs).
+    let params: Vec<Option<Value>> = coerced
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| fdef.arg_mode(*i).is_input())
+        .map(|(_, v)| Some(v))
+        .collect();
     // Run the body one query level deeper (fresh CTE scope, like a
     // subquery); the caller's scopes stay visible for outer refs.
     let mut call_q = Q {
@@ -911,6 +955,10 @@ pub(crate) fn run_func_body(
     let mut last_out: Option<SelectOut> = None;
     for s in body.iter() {
         let mut stmt = s.clone();
+        // v2.57: re-type range/multirange parameters before
+        // substitution lowers them to bare text literals (see
+        // eval::wrap_range_params_stmt).
+        super::eval::wrap_range_params_stmt(&mut stmt, &params);
         subst_params(&mut stmt, &params)?;
         match stmt {
             Stmt::Select(bound) => {
@@ -4941,16 +4989,74 @@ pub(crate) fn check_polymorphic_args(
             _ => None,
         }
     }
-    // Common supertype for the anycompatible family: equality, or
-    // the wider of two numeric-family types.
-    fn unify(a: ColType, b: ColType) -> Option<ColType> {
+    // Common supertype for the anycompatible family: PG19
+    // parse_coerce.c `select_common_type` over the pool of every
+    // anycompatible* contribution (range/multirange arguments
+    // contribute their subtype). Within the numeric category
+    // float8 is the preferred type; otherwise a type wins when the
+    // other implicitly casts to it. In the string category text is
+    // preferred and bpchar/varchar cast to it implicitly.
+    fn implicit_cast(a: &ColType, b: &ColType) -> bool {
+        use ColType as C;
+        matches!(
+            (a, b),
+            (C::SmallInt, C::Int)
+                | (C::SmallInt, C::BigInt)
+                | (C::SmallInt, C::Float4)
+                | (C::SmallInt, C::Float)
+                | (C::SmallInt, C::Numeric(_))
+                | (C::Int, C::BigInt)
+                | (C::Int, C::Float4)
+                | (C::Int, C::Float)
+                | (C::Int, C::Numeric(_))
+                | (C::BigInt, C::Float4)
+                | (C::BigInt, C::Float)
+                | (C::BigInt, C::Numeric(_))
+                | (C::Float4, C::Float)
+                | (C::Numeric(_), C::Float)
+                | (C::Char(_), C::Text)
+                | (C::Varchar(_), C::Text)
+        )
+    }
+    fn common_step(a: ColType, b: ColType) -> Option<ColType> {
         if a == b {
             return Some(a);
         }
-        match (numeric_rank(&a), numeric_rank(&b)) {
-            (Some(x), Some(y)) => Some(if x >= y { a } else { b }),
-            _ => None,
+        // Preferred types: float8 (numeric category), text (string).
+        let preferred = |t: &ColType| matches!(t, ColType::Float | ColType::Text);
+        if preferred(&a) {
+            // The challenger must share the category: text only
+            // absorbs the string family, float8 only numerics.
+            let same_cat = if a == ColType::Text {
+                matches!(b, ColType::Char(_) | ColType::Varchar(_))
+            } else {
+                numeric_rank(&b).is_some()
+            };
+            return if same_cat { Some(a) } else { None };
         }
+        if preferred(&b) {
+            let same_cat = if b == ColType::Text {
+                matches!(a, ColType::Char(_) | ColType::Varchar(_))
+            } else {
+                numeric_rank(&a).is_some()
+            };
+            return if same_cat { Some(b) } else { None };
+        }
+        if implicit_cast(&a, &b) {
+            return Some(b);
+        }
+        if implicit_cast(&b, &a) {
+            return Some(a);
+        }
+        None
+    }
+    fn common_of(pool: &[ColType]) -> Option<ColType> {
+        let mut it = pool.iter();
+        let mut cand = *it.next()?;
+        for t in it {
+            cand = common_step(cand, *t)?;
+        }
+        Some(cand)
     }
 
     let inputs: Vec<usize> = (0..fdef.arg_types.len())
@@ -5000,12 +5106,15 @@ pub(crate) fn check_polymorphic_args(
     };
 
     // Strict-family bindings: `se` = shared element type, `sr` =
-    // range subtype. Compatible-family mirrors: `ce`, `cr`.
+    // range subtype. Compatible family: `compat_pool` collects every
+    // contribution in declaration order (range subtypes included);
+    // `cr` is the shared range subtype, when any range argument is
+    // present.
     let mut se: Option<ColType> = None;
     let mut sr: Option<ColType> = None;
     let mut se_undet = false;
     let mut sr_undet = false;
-    let mut ce: Option<ColType> = None;
+    let mut compat_pool: Vec<ColType> = Vec::new();
     let mut cr: Option<ColType> = None;
     let mut ce_undet = false;
     let mut cr_undet = false;
@@ -5133,13 +5242,7 @@ pub(crate) fn check_polymorphic_args(
                     Value::Array(_) if decl == "anycompatiblenonarray" => {
                         return Err(no_match(args));
                     }
-                    v => {
-                        let ct = norm(v.col_type());
-                        ce = Some(match ce {
-                            None => ct,
-                            Some(prev) => unify(prev, ct).ok_or_else(|| no_match(args))?,
-                        });
-                    }
+                    v => compat_pool.push(norm(v.col_type())),
                 }
             }
             "anycompatiblearray" => {
@@ -5150,13 +5253,11 @@ pub(crate) fn check_polymorphic_args(
                     for v in vals {
                         match v {
                             Value::Null => ce_undet = true,
-                            v => {
-                                let ct = norm(v.col_type());
-                                ce = Some(match ce {
-                                    None => ct,
-                                    Some(prev) => unify(prev, ct).ok_or_else(|| no_match(args))?,
-                                });
-                            }
+                            // v2.57: an unknown literal adopts the
+                            // type the other arguments determine
+                            // (PG19), in the variadic arm too.
+                            Value::Text(_) | Value::BpChar(_) => ce_undet = true,
+                            v => compat_pool.push(norm(v.col_type())),
                         }
                     }
                 } else if vals.is_empty() {
@@ -5166,11 +5267,7 @@ pub(crate) fn check_polymorphic_args(
                         Value::Null => ce_undet = true,
                         Value::Text(_) | Value::BpChar(_) => ce_undet = true,
                         Value::Array(a) => {
-                            let ct = norm(super::eval::elem_scalar_type(a.elem));
-                            ce = Some(match ce {
-                                None => ct,
-                                Some(prev) => unify(prev, ct).ok_or_else(|| no_match(args))?,
-                            });
+                            compat_pool.push(norm(super::eval::elem_scalar_type(a.elem)));
                         }
                         _ => return Err(no_match(args)),
                     }
@@ -5184,20 +5281,22 @@ pub(crate) fn check_polymorphic_args(
                 match &vals[0] {
                     Value::Null => cr_undet = true,
                     Value::Range(r) if decl == "anycompatiblerange" => {
+                        // v2.57: the range subtype binds EXACTLY
+                        // across every anycompatiblerange /
+                        // anycompatiblemultirange argument (PG19:
+                        // int4range + numrange cannot be matched),
+                        // and it joins the compatible pool at its
+                        // declaration position — the pool's common
+                        // type must come out equal to it (checked
+                        // after the loop).
                         let sub = super::ranges::elem_coltype(r.elem);
-                        cr = Some(sub);
-                        ce = Some(match ce {
-                            None => sub,
-                            Some(prev) => unify(prev, sub).ok_or_else(|| no_match(args))?,
-                        });
+                        bind_exact(&mut cr, sub, args, fdef)?;
+                        compat_pool.push(sub);
                     }
                     Value::Multirange(m) if decl == "anycompatiblemultirange" => {
                         let sub = super::ranges::elem_coltype(m.elem);
-                        cr = Some(sub);
-                        ce = Some(match ce {
-                            None => sub,
-                            Some(prev) => unify(prev, sub).ok_or_else(|| no_match(args))?,
-                        });
+                        bind_exact(&mut cr, sub, args, fdef)?;
+                        compat_pool.push(sub);
                     }
                     _ => return Err(no_match(args)),
                 }
@@ -5210,8 +5309,22 @@ pub(crate) fn check_polymorphic_args(
     if (se_undet && se.is_none() && sr.is_none()) || (sr_undet && sr.is_none()) {
         return Err(undetermined());
     }
-    if (ce_undet && ce.is_none() && cr.is_none()) || (cr_undet && cr.is_none()) {
+    if (ce_undet && compat_pool.is_empty()) || (cr_undet && cr.is_none()) {
         return Err(undetermined());
+    }
+    // v2.57: the compatible pool must have a common supertype
+    // (PG19 select_common_type), and when a range/multirange
+    // argument is present the common type must BE its subtype:
+    // int4 + numrange binds as numeric (the subtype), numeric +
+    // int4range cannot be matched, float8range + (numeric, real)
+    // binds as float8 (the preferred type, which is the subtype).
+    if !compat_pool.is_empty() {
+        let common = common_of(&compat_pool).ok_or_else(|| no_match(args))?;
+        if let Some(sub) = cr {
+            if common != sub {
+                return Err(no_match(args));
+            }
+        }
     }
     Ok(())
 }
@@ -5219,6 +5332,39 @@ pub(crate) fn check_polymorphic_args(
 /// v0.86: scalar call of a user function. SQL bodies run via
 /// `run_func_body` (exactly one row, one column expected);
 /// internal bodies dispatch to `eval_internal_function`.
+/// v2.57: pad a call's supplied input values with the function's
+/// declared DEFAULTs for the unsupplied trailing inputs (PG19
+/// expands defaults at call time, evaluating them in the caller's
+/// context; parameter defaults cannot reference columns, so an
+/// empty scope suffices). A trailing VARIADIC input is left alone:
+/// the packing layer already supplies the empty array, which is
+/// also what every suite-exercised variadic default evaluates to.
+pub(crate) fn pad_default_values(
+    q: &mut Q,
+    fdef: &crate::storage::FuncDef,
+    args: &[Value],
+) -> Result<Vec<Value>, ExecError> {
+    let inputs: Vec<usize> = (0..fdef.arg_types.len())
+        .filter(|i| fdef.arg_mode(*i).is_input())
+        .collect();
+    if args.len() >= inputs.len() {
+        return Ok(args.to_vec());
+    }
+    let mut out = args.to_vec();
+    for (pos, di) in inputs.iter().enumerate().skip(args.len()) {
+        let _ = pos;
+        if fdef.arg_mode(*di) == crate::sql::ArgMode::Variadic {
+            break;
+        }
+        let Some(expr) = fdef.default_expr(*di) else {
+            break;
+        };
+        let v = eval_expr(q, &[], &expr)?;
+        out.push(coerce_to_type_name(q, &v, &fdef.arg_types[*di])?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn call_user_function(
     q: &mut Q,
     scopes: &[Scope],
@@ -5252,6 +5398,19 @@ pub(crate) fn call_user_function(
             record_function_call(q.eng, q.session, q.own, &fdef.name, oid);
         }
     }
+    // v2.57: expand declared parameter defaults for unsupplied
+    // trailing inputs before binding/coercion (PG19 call semantics).
+    let padded;
+    let args = if args.len()
+        < (0..fdef.arg_types.len())
+            .filter(|i| fdef.arg_mode(*i).is_input())
+            .count()
+    {
+        padded = pad_default_values(q, fdef, args)?;
+        &padded[..]
+    } else {
+        args
+    };
     if fdef.lang == crate::sql::FuncLang::Internal {
         return eval_internal_function(&fdef.body, args);
     }
@@ -5262,15 +5421,63 @@ pub(crate) fn call_user_function(
     // still determines anyelement instead of raising 42P13. For the
     // binding gate only, such a NULL stands in as a dummy value of
     // its static type; the real call below keeps the actual NULL.
-    if statics.iter().any(|s| s.is_some()) {
-        let gate_args: Vec<Value> = args
+    if !statics.is_empty() {
+        let inputs: Vec<usize> = (0..fdef.arg_types.len())
+            .filter(|i| fdef.arg_mode(*i).is_input())
+            .collect();
+        let mut gate_args: Vec<Value> = args
             .iter()
             .enumerate()
             .map(|(i, a)| match (a, statics.get(i)) {
                 (Value::Null, Some(Some(ct))) => super::ddl_func::dummy_value_of(ct),
+                // v2.57: a text value with NO static type at a
+                // strict-family scalar position is an unknown
+                // literal: PG19's enforce_generic_type_consistency
+                // lets it adopt a type determined elsewhere but
+                // never determine one itself (rangefuncs'
+                // `dup('xyz')` is 42P13, while `dup('xyz'::text)`
+                // binds text — the cast carries a static type).
+                // Stand NULL in for it at the gate only.
+                (Value::Text(_) | Value::BpChar(_), s) if s.is_none() || s == Some(&None) => {
+                    let strict_scalar = inputs.get(i).is_some_and(|di| {
+                        matches!(
+                            fdef.arg_types[*di]
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&fdef.arg_types[*di])
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "anyelement" | "anynonarray" | "anyenum"
+                        )
+                    });
+                    if strict_scalar {
+                        Value::Null
+                    } else {
+                        a.clone()
+                    }
+                }
                 _ => a.clone(),
             })
             .collect();
+        // v2.57: one extra trailing static past the supplied values
+        // is the call site's record of a VARIADIC parameter whose
+        // explicitly-supplied array expanded to zero elements
+        // (`myleast(variadic array[]::int[])`): stand a dummy
+        // element in for the gate so the polymorphic element type
+        // is determined, exactly as PG19 determines it statically.
+        // The real call below keeps the zero-element packing.
+        if statics.len() > gate_args.len() {
+            if inputs.len() == gate_args.len() + 1 {
+                if let Some(di) = inputs.last() {
+                    if fdef.arg_mode(*di) == crate::sql::ArgMode::Variadic {
+                        if let Some(Some(ct)) = statics.get(gate_args.len()) {
+                            gate_args.push(super::ddl_func::dummy_value_of(ct));
+                        }
+                    }
+                }
+            }
+        }
         check_polymorphic_args(fdef, &gate_args)?;
     } else {
         check_polymorphic_args(fdef, args)?;
@@ -5891,6 +6098,129 @@ pub(crate) fn builtin_arg_default(name: &str, param: &str) -> Option<Expr> {
 /// named ones (42601); unknown or duplicate names are 42883. rustgres
 /// has no defaulted parameters except `parse_ident.strict`, which is
 /// filled with `true` when omitted.
+/// v2.57: named-notation resolution against user-function
+/// overloads. `positional`/`named` are the split call arguments.
+/// An overload is a candidate when every named argument names one
+/// of its input parameters (with the VARIADIC keyword used exactly
+/// for the variadic parameter), no named argument overlaps a
+/// positional slot or repeats, and every unsupplied input carries
+/// a declared default (filled in here). Among candidates, the one
+/// needing the fewest defaults wins (PG19's candidate scoring is
+/// finer; this covers the suite shapes without disturbing the
+/// value-level overload choice that runs afterwards).
+fn resolve_named_args_user(
+    overloads: &[crate::storage::FuncDef],
+    name: &str,
+    positional: &[&Expr],
+    named: &[(&str, &Expr)],
+) -> Result<Vec<Expr>, ExecError> {
+    // Duplicate named arguments are an error under every candidate.
+    for i in 0..named.len() {
+        for j in i + 1..named.len() {
+            if named[i].0 == named[j].0 {
+                return Err(exec_err(
+                    "42601",
+                    format!("argument name \"{}\" used more than once", named[i].0),
+                ));
+            }
+        }
+    }
+    let mut best: Option<(usize, Vec<Expr>)> = None;
+    for fdef in overloads {
+        let inputs: Vec<usize> = (0..fdef.arg_types.len())
+            .filter(|i| fdef.arg_mode(*i).is_input())
+            .collect();
+        let n = inputs.len();
+        let has_variadic = inputs
+            .last()
+            .is_some_and(|i| fdef.arg_mode(*i) == crate::sql::ArgMode::Variadic);
+        if positional.len() > n && !has_variadic {
+            continue;
+        }
+        if positional.len() < n && !has_variadic && positional.len() + named.len() > n {
+            continue;
+        }
+        let mut out: Vec<Option<Expr>> = vec![None; n];
+        for (i, e) in positional.iter().enumerate() {
+            if i < n {
+                out[i] = Some((*e).clone());
+            }
+        }
+        let mut valid = true;
+        for (nm, e) in named {
+            let idx = inputs
+                .iter()
+                .position(|di| fdef.arg_names.get(*di).and_then(|s| s.as_deref()) == Some(nm));
+            let Some(idx) = idx else {
+                valid = false;
+                break;
+            };
+            let di = inputs[idx];
+            let is_variadic_param = fdef.arg_mode(di) == crate::sql::ArgMode::Variadic;
+            let wrapped = matches!(e, Expr::Func { name: f, .. } if f == "__variadic");
+            // PG19: the VARIADIC keyword is required for a variadic
+            // parameter in named notation and forbidden otherwise.
+            if wrapped != is_variadic_param {
+                valid = false;
+                break;
+            }
+            if out[idx].is_some() {
+                valid = false;
+                break;
+            }
+            out[idx] = Some((*e).clone());
+        }
+        if !valid {
+            continue;
+        }
+        // Fill unsupplied inputs from defaults; count them for
+        // candidate scoring. An unsupplied variadic input with a
+        // default takes the default as its (whole) array value,
+        // carried through the __variadic marker.
+        let mut defaults_used = 0usize;
+        for (idx, di) in inputs.iter().enumerate() {
+            if out[idx].is_none() {
+                match fdef.default_expr(*di) {
+                    Some(d) => {
+                        defaults_used += 1;
+                        out[idx] = Some(if fdef.arg_mode(*di) == crate::sql::ArgMode::Variadic {
+                            Expr::Func {
+                                name: "__variadic".to_string(),
+                                args: vec![d],
+                            }
+                        } else {
+                            d
+                        });
+                    }
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let mut result: Vec<Expr> = out.into_iter().map(|s| s.unwrap()).collect();
+        // Positional overflow into a variadic parameter rides after
+        // the packed-prefix slots (downstream re-packs the tail).
+        if positional.len() > n {
+            result.extend(positional[n..].iter().map(|e| (*e).clone()));
+        }
+        if best.as_ref().is_none_or(|(b, _)| defaults_used < *b) {
+            best = Some((defaults_used, result));
+        }
+    }
+    match best {
+        Some((_, r)) => Ok(r),
+        None => Err(exec_err(
+            "42883",
+            format!("function {}() does not exist", name),
+        )),
+    }
+}
+
 pub(crate) fn resolve_named_args(
     eng: &Engine,
     name: &str,
@@ -5920,6 +6250,20 @@ pub(crate) fn resolve_named_args(
                 positional.push(a);
             }
         }
+    }
+    // v2.57: user-defined functions resolve named notation against
+    // the overload whose input parameter names fit (PG19
+    // reorder_function_arguments over all candidates), filling
+    // unsupplied inputs from the declared defaults. The builtin
+    // table path below is unchanged.
+    if builtin_param_names(name).is_none() {
+        if let Some(overloads) = crate::exec::lookup_functions(eng, name) {
+            return resolve_named_args_user(overloads, name, &positional, &named);
+        }
+        return Err(exec_err(
+            "42883",
+            format!("function {}() does not exist", name),
+        ));
     }
     // Parameter names: builtin table, else the user-function definition.
     let params: Vec<Option<String>> = if let Some(ns) = builtin_param_names(name) {
@@ -7641,8 +7985,76 @@ pub(crate) fn eval_func(
                 }
             }
         }
+        // v2.57: statically-known shapes whose runtime value loses
+        // the type PG resolves at analysis: a bare string literal is
+        // unknown (not text), a nested pg_typeof call returns
+        // regtype, and a cast to regtype is regtype-typed. The
+        // argument is still evaluated (errors and side effects
+        // happen), like the domain path above.
+        let static_name: Option<&str> = match &args[0] {
+            Expr::Literal(Literal::Text(_)) => Some("unknown"),
+            Expr::Func { name: inner, .. } if inner == "pg_typeof" => Some("regtype"),
+            Expr::CastNamed { name: cn, .. }
+                if cn.rsplit('.').next().unwrap_or(cn) == "regtype" =>
+            {
+                Some("regtype")
+            }
+            _ => None,
+        };
+        if let Some(n) = static_name {
+            eval_expr(q, scopes, &args[0])?;
+            return Ok(Value::text(n));
+        }
+        // v2.57: a call to a user function whose declared return is
+        // polymorphic reports the call-site-bound type (PG19
+        // resolves it at parse analysis); the runtime value may
+        // ride as text (myleast's min() result) and lose it. The
+        // argument is still evaluated (errors and side effects
+        // happen), like the paths above.
+        if let Expr::Func {
+            name: fname,
+            args: fargs,
+        } = &args[0]
+        {
+            let bare = fname.rsplit('.').next().unwrap_or(fname);
+            if let Some(fdef) = crate::exec::overload_for_argc(q.eng, bare, fargs.len()) {
+                if super::join::is_poly_type_name(&fdef.ret_type) {
+                    let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+                    let bind = super::join::polymorphic_bindings(
+                        q.eng, q.snap, q.own, q.session, &fdef, fargs, &schemas,
+                    );
+                    if let Some(ct) = super::join::resolve_poly_type(&bind, &fdef.ret_type) {
+                        eval_expr(q, scopes, &args[0])?;
+                        return Ok(Value::text(ct.sql_name().to_string()));
+                    }
+                }
+            }
+        }
         let v = eval_expr(q, scopes, &args[0])?;
         return Ok(Value::text(v.type_name()));
+    }
+    // v2.57: anyrange_in(cstring, oid, int4) can never accept a
+    // value in PG19 (rangetypes.c) — the call itself is the 42804
+    // error, raised here at the expression level because the
+    // generic path evaluates the OID argument first, and a regtype
+    // cast naming a range/multirange type currently fails 42704 in
+    // eval_cast_named (type_oid_for_name cannot resolve those
+    // names: coltype_by_name has no range spellings). Arguments are
+    // still evaluated so their own errors surface; only that one
+    // known cast gap is stepped over.
+    if name == "anyrange_in" && args.len() == 3 {
+        for a in args {
+            if let Err(e) = eval_expr(q, scopes, a) {
+                let stepped_over = e.code == "42704" && is_regtype_range_cast(a, &q.eng.db);
+                if !stepped_over {
+                    return Err(e);
+                }
+            }
+        }
+        return Err(exec_err(
+            "42804",
+            "cannot accept a value of type anyrange".to_string(),
+        ));
     }
     // v1.87: pg_input_is_valid needs the live catalog for user-defined
     // types (domains, composites, aclitem, the reg* family), so it is
@@ -8070,8 +8482,50 @@ pub(crate) fn eval_func(
             return Ok(v);
         }
         let mut raw_vals = Vec::with_capacity(args.len());
+        // v2.57: declared types parallel to `raw_vals` (the
+        // post-expansion values), for polymorphic binding in
+        // call_user_function. A VARIADIC marker contributes its
+        // array's element type per expanded element; an EMPTY
+        // expansion contributes one extra trailing entry (the gate
+        // in call_user_function stands a dummy element in from it —
+        // the element type of `array[]::int[]` is otherwise lost,
+        // and PG19 determines it statically).
+        let mut raw_statics: Vec<Option<ColType>> = Vec::with_capacity(args.len());
+        // v2.57: set when a VARIADIC marker supplied an array that
+        // expanded to zero elements: resolution must still see the
+        // parameter as supplied (one synthetic element), or the
+        // zero-tail-no-default rule in resolve_function_overload
+        // would reject an explicitly-supplied empty array.
+        let mut marker_empty_elem: Option<ColType> = None;
         for a in args {
             if let Some(inner) = is_variadic_marker(a) {
+                let inner_static: Option<ColType> = match inner {
+                    Expr::Cast { to, .. } => Some(*to),
+                    Expr::CastNamed { name: cn, .. } => cast_named_static(q.eng, cn),
+                    Expr::Column { table, name: cn } => {
+                        super::catalog::resolve_col(scopes, table.as_deref(), cn)
+                            .ok()
+                            .map(|(si, ci)| scopes[si].schema[ci].ty)
+                    }
+                    _ => {
+                        let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+                        expr_type(
+                            &mut *q.eng,
+                            q.snap,
+                            q.own,
+                            q.session,
+                            &schemas,
+                            &[],
+                            &[],
+                            inner,
+                        )
+                        .ok()
+                    }
+                };
+                let elem_static: Option<ColType> = match inner_static {
+                    Some(ColType::Array(e)) => Some(super::eval::elem_scalar_type(e)),
+                    _ => None,
+                };
                 let v = eval_expr(q, scopes, inner)?;
                 match expand_variadic_value(v)? {
                     // v1.24: PG19 text_format() treats VARIADIC NULL as a
@@ -8079,9 +8533,39 @@ pub(crate) fn eval_func(
                     // makes the whole call NULL.
                     None if variadic_null_expands_empty(name) => {}
                     None => return Ok(Value::Null),
-                    Some(expanded) => raw_vals.extend(expanded),
+                    Some(expanded) => {
+                        if expanded.is_empty() {
+                            marker_empty_elem = elem_static;
+                            raw_statics.push(elem_static);
+                        } else {
+                            for _ in &expanded {
+                                raw_statics.push(elem_static);
+                            }
+                        }
+                        raw_vals.extend(expanded);
+                    }
                 }
             } else {
+                raw_statics.push(match a {
+                    Expr::Column { table, name } => {
+                        super::catalog::resolve_col(scopes, table.as_deref(), name)
+                            .ok()
+                            .map(|(si, ci)| scopes[si].schema[ci].ty)
+                    }
+                    Expr::Cast { to, .. } => Some(*to),
+                    Expr::CastNamed { name, .. } => cast_named_static(q.eng, name),
+                    // v2.57: a bare literal has no static type (it
+                    // is PG's unknown until something determines
+                    // it); any other expression shape resolves
+                    // through expr_type so a computed text value is
+                    // not misread as an unknown literal by the
+                    // binding gate.
+                    Expr::Literal(_) => None,
+                    _ => {
+                        let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+                        expr_type(&mut *q.eng, q.snap, q.own, q.session, &schemas, &[], &[], a).ok()
+                    }
+                });
                 raw_vals.push(eval_expr(q, scopes, a)?);
             }
         }
@@ -8089,8 +8573,23 @@ pub(crate) fn eval_func(
         // anyenum, static argument types decide (a concrete enum
         // parameter beats anyenum, which value-based resolution
         // cannot see — enum values ride as text).
+        // v2.57: an explicitly-supplied empty VARIADIC array still
+        // counts as supplied for resolution: resolve against a copy
+        // carrying one dummy element (the real call below keeps the
+        // true zero-element value list).
+        let resolution_vals;
+        let resolve_vals: &[Value] = if let Some(elem) = marker_empty_elem {
+            resolution_vals = {
+                let mut v = raw_vals.clone();
+                v.push(super::ddl_func::dummy_value_of(&elem));
+                v
+            };
+            &resolution_vals
+        } else {
+            &raw_vals
+        };
         let fdef = resolve_enum_aware_overload(q, name, args, scopes)
-            .or_else(|| resolve_function_overload(q.eng, name, &raw_vals));
+            .or_else(|| resolve_function_overload(q.eng, name, resolve_vals));
         if let Some(fdef) = fdef {
             // v2.40: pg_statistic.stavaluesN is declared `anyarray`
             // in PG19's catalog, so passing it to an anyarray
@@ -8217,20 +8716,12 @@ pub(crate) fn eval_func(
             // expressions for polymorphic binding (PG19 resolves
             // statically): column references resolve through the
             // scopes, casts through their target type; anything else
-            // stays unknown.
-            let arg_statics: Vec<Option<ColType>> = args
-                .iter()
-                .map(|a| match a {
-                    Expr::Column { table, name } => {
-                        super::catalog::resolve_col(scopes, table.as_deref(), name)
-                            .ok()
-                            .map(|(si, ci)| scopes[si].schema[ci].ty)
-                    }
-                    Expr::Cast { to, .. } => Some(*to),
-                    Expr::CastNamed { name, .. } => crate::sql::coltype_by_name(name).ok(),
-                    _ => None,
-                })
-                .collect();
+            // stays unknown. v2.57: `raw_statics`, built during the
+            // expansion loop above, is that list aligned to the
+            // expanded values (VARIADIC markers contribute their
+            // element type per element, plus one trailing entry
+            // for an empty expansion).
+            let arg_statics: &[Option<ColType>] = &raw_statics;
             if immutable_fold_eligible(&q.eng.db, scopes, args, &fdef, &q.ctes) {
                 let key = ImmutableFnKey {
                     name: fdef.name.clone(),
@@ -8244,7 +8735,7 @@ pub(crate) fn eval_func(
                     .iter()
                     .map(|a| arg_expr_collation(&q.eng.db, a))
                     .collect();
-                let v = call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, &arg_statics)?;
+                let v = call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, arg_statics)?;
                 q.immutable_fn_cache.borrow_mut().insert(key, v.clone());
                 q.plan_fold_memo.borrow_mut().insert(node, v.clone());
                 return Ok(v);
@@ -8253,7 +8744,7 @@ pub(crate) fn eval_func(
                 .iter()
                 .map(|a| arg_expr_collation(&q.eng.db, a))
                 .collect();
-            return call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, &arg_statics);
+            return call_user_function(q, scopes, &fdef, &raw_vals, &arg_colls, arg_statics);
         }
         let mut vals = Vec::with_capacity(raw_vals.len());
         for v in raw_vals {
@@ -9172,6 +9663,12 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
             n == 2
         }
         "array_replace" => n == 3,
+        // v2.57: the IO-function builtins (PG19 arrayfuncs.c /
+        // rangetypes.c): array_in(cstring, oid, int4),
+        // anyrange_in(cstring, oid, int4), array_larger(anyarray,
+        // anyarray).
+        "array_in" | "anyrange_in" => n == 3,
+        "array_larger" => n == 2,
         "array_reverse" | "array_shuffle" => n == 1,
         "array_sample" | "trim_array" => n == 2,
         "array_to_string" => (2..=3).contains(&n),
@@ -9761,6 +10258,91 @@ fn eval_xml_func_vals(name: &str, vals: &[Value]) -> Result<Option<Value>, ExecE
     }
 }
 
+/// v2.57: is `e` a regtype cast of a text literal naming a range or
+/// multirange type (builtin spelling or a catalog range type)? Used
+/// by the anyrange_in intercept: PG resolves such casts fine, so
+/// their current 42704 (see type_oid_for_name) must not mask
+/// anyrange_in's own 42804.
+fn is_regtype_range_cast(e: &Expr, db: &crate::storage::Database) -> bool {
+    let Expr::CastNamed { expr, name } = e else {
+        return false;
+    };
+    if name.rsplit('.').next().unwrap_or(name) != "regtype" {
+        return false;
+    }
+    let Expr::Literal(Literal::Text(t)) = &**expr else {
+        return false;
+    };
+    let base = t
+        .trim()
+        .trim_end_matches("[]")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "int4range"
+            | "int8range"
+            | "numrange"
+            | "daterange"
+            | "tsrange"
+            | "tstzrange"
+            | "int4multirange"
+            | "int8multirange"
+            | "nummultirange"
+            | "datemultirange"
+            | "tsmultirange"
+            | "tstzmultirange"
+    ) || db.find_type(&base).is_some_and(|st| st.range.is_some())
+}
+
+/// v2.57: inverse of `ColType::oid()` for the scalar builtin types
+/// (used by `array_in`, whose element type arrives as a bare OID —
+/// usually a regtype value). Array-type OIDs and catalog types are
+/// not resolved here (None).
+pub(crate) fn coltype_for_oid(oid: i64) -> Option<ColType> {
+    const CANDIDATES: &[ColType] = &[
+        ColType::Bool,
+        ColType::SmallInt,
+        ColType::Int,
+        ColType::BigInt,
+        ColType::Float4,
+        ColType::Float,
+        ColType::Numeric(None),
+        ColType::Text,
+        ColType::Char(None),
+        ColType::Varchar(None),
+        ColType::Bytea,
+        ColType::Bit,
+        ColType::Date,
+        ColType::Timestamp,
+        ColType::Timestamptz,
+        ColType::Time,
+        ColType::TimeTz,
+        ColType::Interval,
+        ColType::Uuid,
+        ColType::Json,
+        ColType::Jsonb,
+        ColType::Xml,
+        ColType::Inet,
+        ColType::Cidr,
+        ColType::Name,
+        ColType::Oid,
+        ColType::PgLsn,
+        ColType::Tid,
+        ColType::SingleChar,
+        ColType::TsVector,
+        ColType::TsQuery,
+        ColType::Jsonpath,
+        ColType::Point,
+        ColType::BoxGeo,
+        ColType::Circle,
+        ColType::Polygon,
+    ];
+    CANDIDATES.iter().find(|c| c.oid() as i64 == oid).cloned()
+}
+
 pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
     // v2.42: plain SQL/XML functions on evaluated values.
     if let Some(r) = eval_xml_func_vals(name, vals)? {
@@ -9993,6 +10575,70 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         // v0.76: pg_typeof(any) -> regtype (reported as text here). Uses
         // the value's PG type name; NULL reports "unknown" like PG19.
         "pg_typeof" => Ok(Value::text(vals[0].type_name())),
+        // v2.57: array_in(cstring, oid, int4) -> anyarray (PG19
+        // arrayfuncs.c array_in): parse the array literal text
+        // through the element type named by the OID argument (the
+        // typmod argument is not modeled). Any NULL argument yields
+        // NULL.
+        "array_in" => {
+            if vals.iter().any(|v| *v == Value::Null) {
+                return Ok(Value::Null);
+            }
+            let text = match str_arg(name, &vals[0])? {
+                None => return Ok(Value::Null),
+                Some(s) => s.to_string(),
+            };
+            let oid = match &vals[1] {
+                Value::Int(i) | Value::BigInt(i) => *i,
+                Value::SmallInt(i) => *i as i64,
+                Value::Text(s) | Value::BpChar(s) => s.trim().parse::<i64>().unwrap_or(-1),
+                other => return Err(func_arg_err(name, other)),
+            };
+            let ct = coltype_for_oid(oid).ok_or_else(|| {
+                exec_err(
+                    "42704",
+                    format!("type with OID {} does not exist", oid),
+                )
+            })?;
+            let av = parse_array_literal(&text, crate::storage::ArrayElem::of(&ct))?;
+            Ok(Value::Array(Box::new(av)))
+        }
+        // v2.57: anyrange_in(cstring, oid, int4) — PG19 rangetypes.c:
+        // the generic anyrange input function can never accept a
+        // value (each concrete range type has its own input
+        // function); the call itself is the error (42804).
+        "anyrange_in" => Err(exec_err(
+            "42804",
+            "cannot accept a value of type anyrange".to_string(),
+        )),
+        // v2.57: array_larger(anyarray, anyarray) -> anyarray (PG19
+        // arrayfuncs.c): the larger of the two arrays under
+        // array_cmp semantics; STRICT. A text operand parses as an
+        // array literal of the other operand's element type
+        // (unknown-literal coercion — an anyarray aggregate's '{}'
+        // INITCOND state arrives as text).
+        "array_larger" => {
+            if vals.iter().any(|v| *v == Value::Null) {
+                return Ok(Value::Null);
+            }
+            let as_array = |v: &Value, other: &Value| -> Result<crate::storage::ArrayVal, ExecError> {
+                match v {
+                    Value::Array(a) => Ok((**a).clone()),
+                    Value::Text(s) | Value::BpChar(s) => {
+                        let elem = match other {
+                            Value::Array(oa) => oa.elem,
+                            _ => crate::storage::ArrayElem::Text,
+                        };
+                        parse_array_literal(s, elem)
+                    }
+                    other => Err(func_arg_err(name, other)),
+                }
+            };
+            let a = as_array(&vals[0], &vals[1])?;
+            let b = as_array(&vals[1], &vals[0])?;
+            let ord = crate::exec::eval::array_ordering(&a, &b)?;
+            Ok(Value::Array(Box::new(if ord == Ordering::Less { b } else { a })))
+        }
         // v0.76: json_array(...) -> json (SQL/JSON constructor, PG19).
         // Elements render per json.c: numbers bare, strings quoted,
         // NULL as null. Carried as text typed `ColType::Json`.
@@ -12170,6 +12816,21 @@ pub(crate) fn eval_table_function(
         return Ok((names, rows));
     }
     match name {
+        // v2.57: PG19 rejects the polymorphic IO functions in FROM
+        // (parse analysis: the pseudo-type return cannot be a
+        // relation's row type) — 0A000 with PG's exact message.
+        "array_in" => {
+            return Err(exec_err(
+                "0A000",
+                "function \"array_in\" in FROM has unsupported return type anyarray".to_string(),
+            ));
+        }
+        "anyrange_in" => {
+            return Err(exec_err(
+                "0A000",
+                "function \"anyrange_in\" in FROM has unsupported return type anyrange".to_string(),
+            ));
+        }
         // v2.38: a scalar function in FROM is a one-row table (PG19);
         // repeat() is the jsonb suite's case.
         "repeat" => {
@@ -18855,6 +19516,28 @@ pub(crate) fn func_result_type(
             Ok(ColType::Int)
         }
         "array_dims" => Ok(ColType::Text),
+        // v2.57: array_in returns the array type of the element type
+        // its OID argument names — statically visible only when the
+        // argument is a regtype cast of a type-name literal (the
+        // suite's shape); anything else degrades to text[] (the
+        // runtime value is authoritative). array_larger returns its
+        // first argument's type. anyrange_in's pseudo-type result
+        // has no ColType; Text is the placeholder (evaluation
+        // always raises PG's 42804).
+        "array_in" => {
+            if let Some(Expr::CastNamed { expr, name: cn }) = args.get(1) {
+                if cn.rsplit('.').next().unwrap_or(cn) == "regtype" {
+                    if let Expr::Literal(Literal::Text(t)) = &**expr {
+                        if let Ok(ct) = crate::sql::coltype_by_name(t.trim()) {
+                            return Ok(ColType::Array(crate::storage::ArrayElem::of(&ct)));
+                        }
+                    }
+                }
+            }
+            Ok(ColType::Array(crate::storage::ArrayElem::Text))
+        }
+        "array_larger" => arg0(),
+        "anyrange_in" => Ok(ColType::Text),
         // v2.40: array function remainder result types.
         "array_sort" | "array_remove" | "array_replace" | "array_reverse" | "array_shuffle"
         | "array_sample" | "trim_array" | "array_cat" => arg0(),

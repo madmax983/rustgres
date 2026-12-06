@@ -1311,6 +1311,29 @@ pub(crate) fn composite_star_fields(
                             }
                             return Some(out);
                         }
+                        // v2.57: OUT/INOUT parameters are the
+                        // expansion fields for a record-returning
+                        // function (PG19: `(f()).*` over a function
+                        // with OUT params yields the output tuple).
+                        if def.has_outputs() {
+                            let out: Vec<(String, ColType)> = crate::exec::fdef_output_defs(def)
+                                .iter()
+                                .map(|o| {
+                                    let ct = super::ddl_func::resolve_func_type_name(
+                                        eng,
+                                        snap,
+                                        own,
+                                        session,
+                                        &o.type_name,
+                                    )
+                                    .unwrap_or(ColType::Text);
+                                    (o.name.clone(), ct)
+                                })
+                                .collect();
+                            if !out.is_empty() {
+                                return Some(out);
+                            }
+                        }
                         return composite_fields_of_type_name(
                             eng,
                             snap,

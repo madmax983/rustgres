@@ -294,6 +294,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
             is_procedure,
             table_cols,
             arg_modes,
+            arg_defaults,
             xmin,
         } => {
             if *xmin >= eng.txns.next_xid {
@@ -347,6 +348,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                     table_cols: table_cols.clone(),
                     arg_modes: arg_modes.clone(),
                     comment: None,
+                    arg_defaults: arg_defaults.clone(),
                 };
                 let overloads = eng.db.functions.entry(name.clone()).or_default();
                 if let Some(slot) = overloads.iter_mut().find(|f| f.arg_types == def.arg_types) {
@@ -2052,6 +2054,7 @@ pub fn records_for_commit(
                         is_procedure: f.is_procedure,
                         table_cols: f.table_cols.clone(),
                         arg_modes: f.arg_modes.clone(),
+                        arg_defaults: f.arg_defaults.clone(),
                         xmin: own,
                     });
                 }

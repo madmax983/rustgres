@@ -1427,6 +1427,7 @@ impl Enc {
                 is_procedure,
                 table_cols,
                 arg_modes,
+                arg_defaults,
                 xmin,
             } => {
                 self.u8(24);
@@ -1465,6 +1466,17 @@ impl Enc {
                 self.u32(arg_modes.len() as u32);
                 for m in arg_modes {
                     self.u8(*m);
+                }
+                // v2.57 (RGSWAL41): parameter defaults, trailing.
+                self.u32(arg_defaults.len() as u32);
+                for d in arg_defaults {
+                    match d {
+                        Some(s) => {
+                            self.u8(1);
+                            self.str(s);
+                        }
+                        None => self.u8(0),
+                    }
                 }
             }
             WalRecord::DropFunction {
@@ -2958,6 +2970,21 @@ impl<'a> Dec<'a> {
                 } else {
                     Vec::new()
                 };
+                // v2.57: parameter defaults ride RGSWAL41+ only.
+                let arg_defaults = if self.wal_version >= 41 {
+                    let n = self.u32()? as usize;
+                    let mut v = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        v.push(if self.u8()? != 0 {
+                            Some(self.str()?)
+                        } else {
+                            None
+                        });
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
                 Ok(WalRecord::CreateFunction {
                     name,
                     arg_names,
@@ -2972,6 +2999,7 @@ impl<'a> Dec<'a> {
                     is_procedure,
                     table_cols,
                     arg_modes,
+                    arg_defaults,
                     xmin,
                 })
             }

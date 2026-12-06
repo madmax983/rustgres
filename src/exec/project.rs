@@ -124,6 +124,31 @@ pub(crate) fn project_item_values(
                     "column notation .star applied to a non-composite type".to_string(),
                 )
             })?;
+            // v2.57: `(f(...)).*` over a function with OUT params or
+            // RETURNS TABLE evaluates through the table-function
+            // path (PG19 expands the output tuple); the scalar path
+            // rejects those shapes as SRF-in-scalar-context. The
+            // suite's shapes return exactly one row; a multi-row
+            // setof result contributes its first row here (full
+            // ProjectSet fan-out for `(f()).*` is not modeled).
+            if let Expr::Func { name, args } = expr {
+                let resolved = resolve_named_args_if_any(q.eng, name, args)?;
+                let mut vals = Vec::with_capacity(resolved.len());
+                for a in resolved.iter() {
+                    vals.push(eval_expr(q, scopes, a)?);
+                }
+                if let Some(fdef) = resolve_function_overload(q.eng, name, &vals) {
+                    if fdef.has_outputs() || !fdef.table_cols.is_empty() {
+                        let vals = super::funcs::pad_default_values(q, &fdef, &vals)?;
+                        let (_, _, rows) =
+                            super::funcs::call_table_function(q, scopes, &fdef, &vals, &[])?;
+                        return Ok(match rows.into_iter().next() {
+                            Some(r) => r.to_vec(),
+                            None => vec![Value::Null; fields.len()],
+                        });
+                    }
+                }
+            }
             let v = eval_expr(q, scopes, expr)?;
             match v {
                 Value::Record(cells) => Ok(cells.into_iter().map(|(_, v)| v).collect()),

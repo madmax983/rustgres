@@ -1246,9 +1246,43 @@ pub(crate) fn eval_srf_call(
     } else {
         args
     };
+    // v2.57: expand VARIADIC markers like the scalar call path
+    // (previously a FROM-clause `f(variadic array[...])` evaluated
+    // the marker as an opaque call and overload resolution failed
+    // 42883 for variadic user functions). `bind_args` keeps the
+    // marker's inner array expression in place of the marker for
+    // static polymorphic binding; `marker_empty_elem` records the
+    // element type when an explicitly-supplied array expands to
+    // zero elements, so resolution/binding can still see it.
+    let mut bind_args: Vec<Expr> = Vec::with_capacity(args.len());
     let mut arg_vals = Vec::with_capacity(args.len());
+    let mut marker_empty_elem: Option<ColType> = None;
     for a in args {
-        arg_vals.push(eval_expr(q, scopes, a)?);
+        if let Some(inner) = super::funcs::is_variadic_marker(a) {
+            bind_args.push(inner.clone());
+            let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+            let elem_static = expr_type(q.eng, q.snap, q.own, q.session, &schemas, &[], &[], inner)
+                .ok()
+                .and_then(|ct| match ct {
+                    ColType::Array(e) => Some(elem_scalar_type(e)),
+                    _ => None,
+                });
+            let v = eval_expr(q, scopes, inner)?;
+            match super::funcs::expand_variadic_value(v)? {
+                Some(expanded) => {
+                    if expanded.is_empty() {
+                        marker_empty_elem = elem_static;
+                    }
+                    arg_vals.extend(expanded);
+                }
+                None => {
+                    marker_empty_elem = elem_static;
+                }
+            }
+        } else {
+            bind_args.push(a.clone());
+            arg_vals.push(eval_expr(q, scopes, a)?);
+        }
     }
     // v2.18: updatability introspection in FROM is a one-row
     // scalar result (evaluated through the funcs.rs machinery).
@@ -1450,13 +1484,191 @@ pub(crate) fn eval_srf_call(
     // v0.86: user-defined functions in FROM (scalar composite-returning
     // functions expand to their fields; SETOF returns rows).
     // v0.87: resolve the best overload by (name, arg count, arg types).
-    if let Some(fdef) = resolve_function_overload(q.eng, name, &arg_vals) {
+    // v2.57: an explicitly-supplied empty VARIADIC array counts as
+    // supplied for resolution (one synthetic element), as in the
+    // scalar path.
+    let resolution_vals;
+    let resolve_vals: &[Value] = if let Some(elem) = marker_empty_elem {
+        resolution_vals = {
+            let mut v = arg_vals.clone();
+            v.push(super::ddl_func::dummy_value_of(&elem));
+            v
+        };
+        &resolution_vals
+    } else {
+        &arg_vals
+    };
+    if let Some(fdef) = resolve_function_overload(q.eng, name, resolve_vals) {
+        // v2.57: expand declared parameter defaults for unsupplied
+        // trailing inputs (PG19 call semantics), as in scalar calls.
+        let arg_vals = super::funcs::pad_default_values(q, &fdef, &arg_vals)?;
+        let mut arg_vals = arg_vals;
+        // v2.57: polymorphic bindings from the argument expressions
+        // (markers unwrapped in `bind_args`), computed once and
+        // reused for the output-type resolution below.
+        let bind = {
+            let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+            polymorphic_bindings(q.eng, q.snap, q.own, q.session, &fdef, &bind_args, &schemas)
+        };
+        // v2.57: a bare text literal bound to an anyarray /
+        // anycompatiblearray parameter parses as an array literal
+        // of the bound element type (PG19 coerces the unknown
+        // literal against the determined array type at parse
+        // time). Without this the body receives the raw text and
+        // `$1 || '{1,2}'` dies 22P02 / concatenates as text.
+        {
+            let inputs: Vec<usize> = (0..fdef.arg_types.len())
+                .filter(|i| fdef.arg_mode(*i).is_input())
+                .collect();
+            for (pos, di) in inputs.iter().enumerate() {
+                if fdef.arg_mode(*di) == crate::sql::ArgMode::Variadic {
+                    break;
+                }
+                let bare = fdef.arg_types[*di]
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&fdef.arg_types[*di])
+                    .trim()
+                    .to_ascii_lowercase();
+                let elem = match bare.as_str() {
+                    "anyarray" => bind.se,
+                    "anycompatiblearray" => bind.ce,
+                    _ => None,
+                };
+                if let Some(elem) = elem {
+                    if let Some(v) = arg_vals.get(pos) {
+                        if matches!(v, Value::Text(_) | Value::BpChar(_)) {
+                            if let Ok(cv) =
+                                eval_cast(v, ColType::Array(crate::storage::ArrayElem::of(&elem)))
+                            {
+                                arg_vals[pos] = cv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // v2.40: PG19 polymorphic binding rules (see
-        // check_polymorphic_args in funcs.rs).
-        super::funcs::check_polymorphic_args(&fdef, &arg_vals)?;
+        // check_polymorphic_args in funcs.rs). v2.57: the gate copy
+        // also stands NULL in for a bare text literal at a
+        // strict-family scalar position (an unknown literal never
+        // determines the element type — PG19
+        // enforce_generic_type_consistency), and an empty
+        // explicitly-supplied VARIADIC array contributes one dummy
+        // element, as in call_user_function.
+        let gate_vals;
+        let check_vals: &[Value] = {
+            let inputs: Vec<usize> = (0..fdef.arg_types.len())
+                .filter(|i| fdef.arg_mode(*i).is_input())
+                .collect();
+            let has_unknown_strict = arg_vals.iter().enumerate().any(|(pos, v)| {
+                matches!(v, Value::Text(_) | Value::BpChar(_))
+                    && matches!(
+                        bind_args.get(pos),
+                        Some(Expr::Literal(crate::sql::Literal::Text(_)))
+                    )
+                    && inputs.get(pos).is_some_and(|di| {
+                        matches!(
+                            fdef.arg_types[*di]
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&fdef.arg_types[*di])
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "anyelement" | "anynonarray" | "anyenum"
+                        )
+                    })
+            });
+            if marker_empty_elem.is_some() || has_unknown_strict {
+                gate_vals = {
+                    let mut g: Vec<Value> = arg_vals
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, v)| {
+                            let unknown_strict = matches!(v, Value::Text(_) | Value::BpChar(_))
+                                && matches!(
+                                    bind_args.get(pos),
+                                    Some(Expr::Literal(crate::sql::Literal::Text(_)))
+                                )
+                                && inputs.get(pos).is_some_and(|di| {
+                                    matches!(
+                                        fdef.arg_types[*di]
+                                            .rsplit('.')
+                                            .next()
+                                            .unwrap_or(&fdef.arg_types[*di])
+                                            .trim()
+                                            .to_ascii_lowercase()
+                                            .as_str(),
+                                        "anyelement" | "anynonarray" | "anyenum"
+                                    )
+                                });
+                            if unknown_strict {
+                                Value::Null
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect();
+                    if let Some(elem) = marker_empty_elem {
+                        g.push(super::ddl_func::dummy_value_of(&elem));
+                    }
+                    g
+                };
+                &gate_vals
+            } else {
+                &arg_vals
+            }
+        };
+        super::funcs::check_polymorphic_args(&fdef, check_vals)?;
+        let arg_vals = &arg_vals[..];
         validate_coldef_for_fdef(q.eng, q.snap, q.own, q.session, &fdef, col_defs)?;
-        let (mut col_names, mut col_types, rows) =
+        let (mut col_names, mut col_types, mut rows) =
             call_table_function(q, scopes, &fdef, &arg_vals, col_defs)?;
+        // v2.57: polymorphic output types (OUT / RETURNS TABLE /
+        // return) resolve from the call-site argument *expression*
+        // types — the evaluated values cannot always carry them (a
+        // point argument rides as text, so a body-built
+        // anycompatiblearray of points would otherwise surface as
+        // text[]). Resolved types replace the declaration fallbacks
+        // and the produced cells are coerced to them, mirroring
+        // PG19's caller-supplied result tupdesc.
+        {
+            let schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+            let bind =
+                polymorphic_bindings(q.eng, q.snap, q.own, q.session, &fdef, &bind_args, &schemas);
+            let declared: Vec<String> = if fdef.has_outputs() {
+                crate::exec::fdef_output_defs(&fdef)
+                    .iter()
+                    .map(|o| o.type_name.clone())
+                    .collect()
+            } else if !fdef.table_cols.is_empty() {
+                fdef.table_cols.iter().map(|(_, t)| t.clone()).collect()
+            } else {
+                vec![fdef.ret_type.clone()]
+            };
+            if declared.iter().any(|t| is_poly_type_name(t)) && col_names.len() == declared.len() {
+                let resolved: Vec<ColType> = declared
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        resolve_poly_type(&bind, t)
+                            .unwrap_or_else(|| col_types.get(i).copied().unwrap_or(ColType::Text))
+                    })
+                    .collect();
+                if resolved != col_types {
+                    let mut coerced_rows = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        let cells: Vec<Value> = r.iter().cloned().collect();
+                        coerced_rows.push(Row::new(super::funcs::coerce_from_cells(
+                            cells, &resolved, &col_names,
+                        )?));
+                    }
+                    rows = coerced_rows;
+                    col_types = resolved;
+                }
+            }
+        }
         // v2.13: a plain scalar result is named for the function and
         // typed by the declaration (PG's chooseScalarFunctionAlias
         // input), whatever the body's SELECT aliases say.
@@ -3011,6 +3223,329 @@ pub(crate) fn unnest_static_cols(
     Ok((vec!["unnest".to_string()], vec![ty]))
 }
 
+/// v2.57: polymorphic type bindings for one call site, computed
+/// from the argument expressions' static types (PG19 parse_func.c
+/// `resolve_polymorphic_argtypes` / funcapi.c). Mirrors the
+/// value-level rules of `check_polymorphic_args` (funcs.rs): the
+/// strict family (anyelement/anyarray/anyrange/...) shares one
+/// element type `se` and one range subtype `sr`; the anycompatible
+/// family unifies to a common supertype `ce`, with
+/// anycompatiblerange / anycompatiblemultirange contributing their
+/// subtype as `cr` (a plain anycompatible type that widens
+/// numerically to `cr` still binds; anything else is a mismatch the
+/// executor's check rejects, so binding here never errors — it
+/// just leaves the slot undetermined).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PolyBindings {
+    pub(crate) se: Option<ColType>,
+    pub(crate) sr: Option<ColType>,
+    pub(crate) ce: Option<ColType>,
+    pub(crate) cr: Option<ColType>,
+}
+
+fn poly_norm(ct: ColType) -> ColType {
+    match ct {
+        ColType::Numeric(_) => ColType::Numeric(None),
+        ColType::Char(_) => ColType::Char(None),
+        ColType::Varchar(_) => ColType::Varchar(None),
+        other => other,
+    }
+}
+
+fn poly_numeric_rank(ct: &ColType) -> Option<u8> {
+    match ct {
+        ColType::SmallInt => Some(0),
+        ColType::Int => Some(1),
+        ColType::BigInt => Some(2),
+        ColType::Float4 => Some(3),
+        ColType::Float => Some(4),
+        ColType::Numeric(_) => Some(5),
+        _ => None,
+    }
+}
+
+/// v2.57: one step of PG19 `select_common_type` (mirrors the
+/// value-level `common_step` in funcs.rs `check_polymorphic_args`).
+fn poly_common_step(a: ColType, b: ColType) -> Option<ColType> {
+    if a == b {
+        return Some(a);
+    }
+    fn implicit_cast(a: &ColType, b: &ColType) -> bool {
+        use ColType as C;
+        matches!(
+            (a, b),
+            (C::SmallInt, C::Int)
+                | (C::SmallInt, C::BigInt)
+                | (C::SmallInt, C::Float4)
+                | (C::SmallInt, C::Float)
+                | (C::SmallInt, C::Numeric(_))
+                | (C::Int, C::BigInt)
+                | (C::Int, C::Float4)
+                | (C::Int, C::Float)
+                | (C::Int, C::Numeric(_))
+                | (C::BigInt, C::Float4)
+                | (C::BigInt, C::Float)
+                | (C::BigInt, C::Numeric(_))
+                | (C::Float4, C::Float)
+                | (C::Numeric(_), C::Float)
+                | (C::Char(_), C::Text)
+                | (C::Varchar(_), C::Text)
+        )
+    }
+    let preferred = |t: &ColType| matches!(t, ColType::Float | ColType::Text);
+    if preferred(&a) {
+        let same_cat = if a == ColType::Text {
+            matches!(b, ColType::Char(_) | ColType::Varchar(_))
+        } else {
+            poly_numeric_rank(&b).is_some()
+        };
+        return if same_cat { Some(a) } else { None };
+    }
+    if preferred(&b) {
+        let same_cat = if b == ColType::Text {
+            matches!(a, ColType::Char(_) | ColType::Varchar(_))
+        } else {
+            poly_numeric_rank(&a).is_some()
+        };
+        return if same_cat { Some(b) } else { None };
+    }
+    if implicit_cast(&a, &b) {
+        return Some(b);
+    }
+    if implicit_cast(&b, &a) {
+        return Some(a);
+    }
+    None
+}
+
+fn range_elem_of(ct: ColType) -> Option<crate::storage::RangeElem> {
+    use crate::storage::RangeElem as R;
+    Some(match ct {
+        ColType::Int => R::Int4,
+        ColType::BigInt => R::Int8,
+        ColType::SmallInt => R::Int2,
+        ColType::Numeric(_) => R::Num,
+        ColType::Date => R::Date,
+        ColType::Timestamp => R::Ts,
+        ColType::Timestamptz => R::Tstz,
+        ColType::Text => R::Text,
+        ColType::Float => R::Float8,
+        _ => return None,
+    })
+}
+
+/// v2.57: is `name` one of the polymorphic pseudo-type names whose
+/// concrete type comes from the call-site bindings?
+pub(crate) fn is_poly_type_name(name: &str) -> bool {
+    matches!(
+        name.rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "anyelement"
+            | "anyarray"
+            | "anynonarray"
+            | "anyenum"
+            | "anyrange"
+            | "anymultirange"
+            | "anycompatible"
+            | "anycompatiblearray"
+            | "anycompatiblenonarray"
+            | "anycompatiblerange"
+            | "anycompatiblemultirange"
+    )
+}
+
+/// v2.57: compute the polymorphic bindings of a call to `fdef`
+/// from the static types of the argument expressions. Arguments
+/// whose type cannot be determined statically contribute nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn polymorphic_bindings(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    fdef: &crate::storage::FuncDef,
+    args: &[Expr],
+    schemas: &[&[QCol]],
+) -> PolyBindings {
+    let mut b = PolyBindings::default();
+    // Every anycompatible* contribution in declaration order (range
+    // subtypes included), folded with select_common_type at the end.
+    let mut compat_pool: Vec<ColType> = Vec::new();
+    let bind_exact = |slot: &mut Option<ColType>, ct: ColType| {
+        if slot.is_none() {
+            *slot = Some(ct);
+        }
+    };
+    let inputs: Vec<usize> = (0..fdef.arg_types.len())
+        .filter(|i| fdef.arg_mode(*i).is_input())
+        .collect();
+    let mut ai = 0usize;
+    for di in &inputs {
+        let decl = fdef.arg_types[*di]
+            .rsplit('.')
+            .next()
+            .unwrap_or(&fdef.arg_types[*di])
+            .trim()
+            .to_ascii_lowercase();
+        let variadic = fdef.arg_mode(*di) == crate::sql::ArgMode::Variadic;
+        // Static types feeding this parameter (a VARIADIC parameter
+        // takes every remaining argument). `lits` marks bare text
+        // literals (PG's unknown type) parallel to `tys`.
+        let mut tys: Vec<Option<ColType>> = Vec::new();
+        let mut lits: Vec<bool> = Vec::new();
+        if variadic {
+            while ai < args.len() {
+                tys.push(
+                    expr_type(eng, snap, own, session, schemas, &[], &[], &args[ai])
+                        .ok()
+                        .map(poly_norm),
+                );
+                lits.push(matches!(
+                    &args[ai],
+                    Expr::Literal(crate::sql::Literal::Text(_))
+                ));
+                ai += 1;
+            }
+        } else if ai < args.len() {
+            tys.push(
+                expr_type(eng, snap, own, session, schemas, &[], &[], &args[ai])
+                    .ok()
+                    .map(poly_norm),
+            );
+            lits.push(matches!(
+                &args[ai],
+                Expr::Literal(crate::sql::Literal::Text(_))
+            ));
+            ai += 1;
+        }
+        match decl.as_str() {
+            "anyelement" | "anynonarray" | "anyenum" => {
+                if let Some(Some(ct)) = tys.first() {
+                    if !(decl == "anynonarray" && matches!(ct, ColType::Array(_))) {
+                        bind_exact(&mut b.se, *ct);
+                    }
+                }
+            }
+            "anyarray" => {
+                for t in &tys {
+                    match t {
+                        Some(ColType::Array(e)) => {
+                            bind_exact(&mut b.se, poly_norm(elem_scalar_type(*e)))
+                        }
+                        // A VARIADIC anyarray's elements bind directly.
+                        Some(ct) if variadic => bind_exact(&mut b.se, *ct),
+                        _ => {}
+                    }
+                }
+            }
+            "anyrange" | "anymultirange" => {
+                if let Some(Some(ct)) = tys.first() {
+                    let sub = match ct {
+                        ColType::Range(e) if decl == "anyrange" => {
+                            Some(super::ranges::elem_coltype(*e))
+                        }
+                        ColType::Multirange(e) if decl == "anymultirange" => {
+                            Some(super::ranges::elem_coltype(*e))
+                        }
+                        _ => None,
+                    };
+                    if let Some(sub) = sub {
+                        bind_exact(&mut b.sr, sub);
+                        bind_exact(&mut b.se, sub);
+                    }
+                }
+            }
+            "anycompatible" | "anycompatiblenonarray" => {
+                if let Some(Some(ct)) = tys.first() {
+                    if !(decl == "anycompatiblenonarray" && matches!(ct, ColType::Array(_))) {
+                        compat_pool.push(*ct);
+                    }
+                }
+            }
+            "anycompatiblearray" => {
+                for (j, t) in tys.iter().enumerate() {
+                    match t {
+                        Some(ColType::Array(e)) => {
+                            compat_pool.push(poly_norm(elem_scalar_type(*e)))
+                        }
+                        // A VARIADIC element binds directly — except
+                        // a bare text literal, which is unknown and
+                        // adopts the determined type (PG19).
+                        Some(ct)
+                            if variadic
+                                && !(*ct == ColType::Text
+                                    && lits.get(j).copied().unwrap_or(false)) =>
+                        {
+                            compat_pool.push(*ct)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "anycompatiblerange" | "anycompatiblemultirange" => {
+                if let Some(Some(ct)) = tys.first() {
+                    let sub = match ct {
+                        ColType::Range(e) if decl == "anycompatiblerange" => {
+                            Some(super::ranges::elem_coltype(*e))
+                        }
+                        ColType::Multirange(e) if decl == "anycompatiblemultirange" => {
+                            Some(super::ranges::elem_coltype(*e))
+                        }
+                        _ => None,
+                    };
+                    if let Some(sub) = sub {
+                        bind_exact(&mut b.cr, sub);
+                        compat_pool.push(sub);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // The compatible type is the pool's common supertype. A failed
+    // step keeps the running candidate (static typing never errors
+    // here; the executor's check raises the real 42883).
+    b.ce = compat_pool.iter().fold(None, |acc: Option<ColType>, ct| {
+        Some(match acc {
+            None => *ct,
+            Some(prev) => poly_common_step(prev, *ct).unwrap_or(prev),
+        })
+    });
+    b
+}
+
+/// v2.57: resolve a declared polymorphic type name (a return type,
+/// an OUT/RETURNS TABLE type) to its concrete call-site type under
+/// `bind`. None when the name is not polymorphic or the binding is
+/// undetermined.
+pub(crate) fn resolve_poly_type(bind: &PolyBindings, declared: &str) -> Option<ColType> {
+    let bare = declared
+        .rsplit('.')
+        .next()
+        .unwrap_or(declared)
+        .trim()
+        .to_ascii_lowercase();
+    match bare.as_str() {
+        "anyelement" | "anynonarray" | "anyenum" => bind.se,
+        "anyarray" => bind
+            .se
+            .map(|e| ColType::Array(crate::storage::ArrayElem::of(&e))),
+        "anyrange" => bind.sr.and_then(range_elem_of).map(ColType::Range),
+        "anymultirange" => bind.sr.and_then(range_elem_of).map(ColType::Multirange),
+        "anycompatible" | "anycompatiblenonarray" => bind.ce,
+        "anycompatiblearray" => bind
+            .ce
+            .map(|e| ColType::Array(crate::storage::ArrayElem::of(&e))),
+        "anycompatiblerange" => bind.cr.and_then(range_elem_of).map(ColType::Range),
+        "anycompatiblemultirange" => bind.cr.and_then(range_elem_of).map(ColType::Multirange),
+        _ => None,
+    }
+}
+
 /// v2.13: the static schema of ONE SRF call (the Describe-side
 /// counterpart of eval_srf_call): (names, types, authoritative).
 /// Column definition list validation is shared with the executor
@@ -3072,6 +3607,26 @@ pub(crate) fn srf_static_schema(
     // v0.87: resolve overload by arity for the describe path.
     if let Some(fdef) = crate::exec::overload_for_argc(eng, name, args.len()) {
         validate_coldef_for_fdef(eng, snap, own, session, &fdef, col_defs)?;
+        // v2.57: call-site polymorphic bindings (anycompatible*
+        // included) — a polymorphic OUT / return type resolves to
+        // its concrete type here, exactly as the scalar resolver
+        // binds it (PG19 resolve_polymorphic_argtypes). Before
+        // this, an anycompatible* return fell through to the
+        // builtin tables and every FROM call raised 42883, and a
+        // polymorphic OUT type degraded to text.
+        // v2.57: VARIADIC markers unwrap to their inner array
+        // expression for binding (the marker itself has no static
+        // type, so a variadic anycompatiblearray return could not
+        // resolve and the call fell through to the builtin tables'
+        // 42883).
+        let bind_args: Vec<Expr> = args
+            .iter()
+            .map(|a| match super::funcs::is_variadic_marker(a) {
+                Some(inner) => inner.clone(),
+                None => a.clone(),
+            })
+            .collect();
+        let bind = polymorphic_bindings(eng, snap, own, session, &fdef, &bind_args, &[left]);
         // v2.12: output parameters (OUT/INOUT args, RETURNS TABLE
         // columns) name and type the FROM result columns.
         if fdef.has_outputs() {
@@ -3079,7 +3634,11 @@ pub(crate) fn srf_static_schema(
             let names: Vec<String> = defs.iter().map(|o| o.name.clone()).collect();
             let tys: Vec<ColType> = defs
                 .iter()
-                .map(|o| crate::sql::coltype_by_name(&o.type_name).unwrap_or(ColType::Text))
+                .map(|o| {
+                    resolve_poly_type(&bind, &o.type_name)
+                        .or_else(|| crate::sql::coltype_by_name(&o.type_name).ok())
+                        .unwrap_or(ColType::Text)
+                })
                 .collect();
             return Ok((names, tys, true));
         }
@@ -3103,6 +3662,14 @@ pub(crate) fn srf_static_schema(
         // column after the function), typed by the declaration.
         if let Ok(ct) = crate::sql::coltype_by_name(&fdef.ret_type) {
             return Ok((vec![name.to_string()], vec![ct], false));
+        }
+        // v2.57: a polymorphic return type (anyelement, anyarray,
+        // anyrange, and the whole anycompatible* family) resolves
+        // from the call-site bindings.
+        if is_poly_type_name(&fdef.ret_type) {
+            if let Some(ct) = resolve_poly_type(&bind, &fdef.ret_type) {
+                return Ok((vec![name.to_string()], vec![ct], false));
+            }
         }
         // v2.40: a polymorphic return (anyelement / anycompatible)
         // binds to the element type of the anyarray argument at

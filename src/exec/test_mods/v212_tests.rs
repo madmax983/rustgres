@@ -305,7 +305,15 @@ fn v212_variadic_packing() {
          END $$ LANGUAGE plpgsql",
     );
     assert_eq!(rows(&mut eng, "SELECT fv212(1, 2, 3)"), vec![vec!["6"]]);
-    assert_eq!(rows(&mut eng, "SELECT fv212()"), vec![vec!["0"]]);
+    // v2.57 correction: PG19 FuncnameGetCandidates only expands a
+    // variadic parameter when pronargs <= nargs; with zero supplied
+    // arguments and no default on the variadic parameter there is
+    // no candidate (polymorphism suite: `dfunc()` over
+    // `dfunc(a variadic int[])` is "function does not exist").
+    // The v2.12 expectation of an empty packing here contradicted
+    // PG19; the packed-empty result remains available via an
+    // explicit VARIADIC array or a parameter default.
+    assert_eq!(err_code(&mut eng, "SELECT fv212()"), "42883");
     assert_eq!(
         rows(&mut eng, "SELECT fv212(VARIADIC ARRAY[4,5])"),
         vec![vec!["9"]]

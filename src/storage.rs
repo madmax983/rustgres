@@ -6411,6 +6411,11 @@ pub struct FuncDef {
     /// db_comment: COMMENT statements are not WAL-logged in this
     /// engine, so a comment does not survive a checkpoint.
     pub comment: Option<String>,
+    /// v2.57: parameter DEFAULT expressions, parallel to
+    /// `arg_types`, each stored as an `encode_expr` s-expr string
+    /// (None = no default). Only input positions can carry one
+    /// (validated at CREATE). Decoded on demand at call sites.
+    pub arg_defaults: Vec<Option<String>>,
 }
 
 impl FuncDef {
@@ -6428,6 +6433,13 @@ impl FuncDef {
             .map(|(_, t)| t.clone())
             .collect()
     }
+    /// v2.57: the decoded DEFAULT expression for argument `i`, if
+    /// the parameter declares one.
+    pub fn default_expr(&self, i: usize) -> Option<crate::sql::Expr> {
+        let s = self.arg_defaults.get(i)?.as_ref()?;
+        crate::sql::decode_expr(s).ok()
+    }
+
     /// v2.12: does the function declare any output parameters
     /// (OUT/INOUT args, or RETURNS TABLE columns)?
     pub fn has_outputs(&self) -> bool {
