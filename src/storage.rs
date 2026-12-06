@@ -9265,7 +9265,32 @@ pub struct Engine {
     /// the marks.
     pub pgstat_dropped_rel: std::collections::HashSet<(u64, u64, String)>,
     pub pgstat_dropped_func: std::collections::HashSet<(u64, u64, String)>,
+    /// Bolt: parsed-AST cache for *view bodies*, mirroring the
+    /// session-level `parse_cache` in server.rs (same key: exact query
+    /// text; same invalidation: `catalog_epoch`). A statement that
+    /// reads through a view typically parses `view.query` more than
+    /// once — once to describe its output schema, once to build the
+    /// executable plan, more again per self-join or EXPLAIN branch —
+    /// always producing the identical AST from the identical text.
+    /// Content-addressed by `view.query` rather than by view identity,
+    /// so there is no separate invalidation story: a `CREATE OR
+    /// REPLACE VIEW` that changes the text is simply a different key,
+    /// and the epoch bump on any catalog change still forces a fresh
+    /// parse (conservative, matching the session cache). `&Engine` is
+    /// shared across the describe pass and the execute pass of one
+    /// statement without threading a cache handle through either's
+    /// signature, so this lives on `Engine` (interior-mutable, like
+    /// `deferred_fk`) rather than on `Q`.
+    pub(crate) view_parse_cache: std::cell::RefCell<HashMap<String, (u64, crate::sql::Stmt)>>,
+    pub(crate) view_parse_cache_order: std::cell::RefCell<std::collections::VecDeque<String>>,
 }
+
+/// Bolt: cap on `Engine::view_parse_cache`, mirroring `PARSE_CACHE_CAP`
+/// in server.rs. View bodies are a small, catalog-bounded set of
+/// distinct texts in practice; this is hygiene against unbounded growth
+/// in a long-lived session that churns through many distinct view
+/// definitions, not a cache expected to evict in normal use.
+const VIEW_PARSE_CACHE_CAP: usize = 256;
 
 impl Engine {
     pub fn new() -> Self {
@@ -9295,7 +9320,45 @@ impl Engine {
             pgstat_snapshot: HashMap::default(),
             pgstat_dropped_rel: std::collections::HashSet::new(),
             pgstat_dropped_func: std::collections::HashSet::new(),
+            view_parse_cache: std::cell::RefCell::new(HashMap::new()),
+            view_parse_cache_order: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// Bolt: parse a view's stored SQL text, or clone the cached `Stmt`
+    /// from an earlier parse of the identical text in this engine
+    /// (any statement, any session — the mapping from text to AST is
+    /// pure, so sharing across statements is sound; `catalog_epoch`
+    /// still forces a fresh parse after any DDL). Same shape as
+    /// `Session::cached_parse` in server.rs, scoped to `Engine` so the
+    /// describe pass and the execute pass of one statement — both of
+    /// which call this on the same view text — share a hit without
+    /// either one's call signature changing.
+    pub(crate) fn cached_view_parse(
+        &self,
+        query: &str,
+    ) -> Result<crate::sql::Stmt, crate::sql::SqlError> {
+        let epoch = self.catalog_epoch;
+        if let Some((cached_epoch, stmt)) = self.view_parse_cache.borrow().get(query)
+            && *cached_epoch == epoch
+        {
+            return Ok(stmt.clone());
+        }
+        let stmt = crate::sql::parse_statement(query)?;
+        {
+            let mut cache = self.view_parse_cache.borrow_mut();
+            if !cache.contains_key(query) {
+                let mut order = self.view_parse_cache_order.borrow_mut();
+                if cache.len() >= VIEW_PARSE_CACHE_CAP
+                    && let Some(old) = order.pop_front()
+                {
+                    cache.remove(&old);
+                }
+                order.push_back(query.to_string());
+            }
+            cache.insert(query.to_string(), (epoch, stmt.clone()));
+        }
+        Ok(stmt)
     }
 
     pub fn alloc_xid(&mut self) -> u64 {
