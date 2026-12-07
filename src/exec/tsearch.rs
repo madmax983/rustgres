@@ -3972,6 +3972,15 @@ fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
             Ok(Value::text(tsquery_to_text(&q)))
         }
         "tsquery_phrase" | "__tsquery_phrase" => {
+            // v2.58: `<->` between geometric values is the geo
+            // distance operator, not tsquery phrase.
+            if vals.len() == 2 {
+                if let Some(r) =
+                    crate::exec::geometry::eval_geo_user_op("<->", None, None, &vals[0], &vals[1])
+                {
+                    return r;
+                }
+            }
             let a = ts_query_arg(&vals[0])?.ok_or_else(|| no_ts_func(name, vals))?;
             let b = ts_query_arg(&vals[1])?.ok_or_else(|| no_ts_func(name, vals))?;
             let dist = match vals.len() {

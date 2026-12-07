@@ -763,7 +763,13 @@ pub(crate) fn parse_param_value(bytes: &[u8], t: &ColType, n: usize) -> Result<V
         }
         // v2.44: geometric parameters validate + canonicalize at
         // bind time (PG input function over the text form).
-        ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon => {
+        ColType::Point
+        | ColType::BoxGeo
+        | ColType::Circle
+        | ColType::Polygon
+        | ColType::Lseg
+        | ColType::PathGeo
+        | ColType::Line => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| exec_err("22021", "invalid byte sequence for encoding \"UTF8\""))?;
             super::geometry::geo_input(*t, s).map(Value::text)
@@ -1597,6 +1603,9 @@ pub(crate) fn dummy_value(t: &ColType) -> Value {
         ColType::Polygon => Value::text("((0,0))"),    // v2.49
         ColType::BoxGeo => Value::text("(0,0),(0,0)"), // v2.44
         ColType::Circle => Value::text("<(0,0),0>"),   // v2.44
+        ColType::Lseg => Value::text("[(0,0),(0,0)]"), // v2.58
+        ColType::PathGeo => Value::text("[(0,0)]"),    // v2.58
+        ColType::Line => Value::text("{0,-1,0}"),      // v2.58
         ColType::Char(_) => Value::bpchar(""),         // v0.35
         ColType::Varchar(_) => Value::text(""),        // v0.35
         ColType::SingleChar => Value::SingleChar(0),   // v0.36

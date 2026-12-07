@@ -2259,6 +2259,12 @@ pub(crate) fn pg_input_validate_geometry(input: &str, ty: &str) -> Result<(), Pg
             g.path(0, false, npts, false)?;
         }
         "circle" => {
+            // v2.58: the strict scanner below rejects some forms
+            // PG's circle_in accepts (bare spaced ` 1 , 3 , 5 `);
+            // the geometry parser is the ground truth for those.
+            if super::geometry::parse_circle(input).is_some() {
+                return Ok(());
+            }
             let mut i = g.skip_ws(0);
             let mut depth = 0usize;
             if g.at(i) == Some(b'<') {
@@ -3336,6 +3342,9 @@ pub(crate) fn coltype_typ_string(ct: &ColType) -> String {
         ColType::Polygon => "polygon".into(), // v2.49
         ColType::BoxGeo => "box".into(),      // v2.44
         ColType::Circle => "circle".into(),   // v2.44
+        ColType::Lseg => "lseg".into(),       // v2.58
+        ColType::PathGeo => "path".into(),    // v2.58
+        ColType::Line => "line".into(),       // v2.58
         ColType::Char(Some(n)) => format!("character({n})"),
         ColType::Char(None) => "character".into(),
         ColType::Varchar(Some(n)) => format!("character varying({n})"),

@@ -2073,6 +2073,38 @@ pub(crate) fn expr_type(
         Expr::UserOp { op, left, right } => {
             let lt = expr_type(eng, snap, own, session, schemas, outer, ctes, left)?;
             let rt = expr_type(eng, snap, own, session, schemas, outer, ctes, right)?;
+            // v2.58: geometry operators have fixed result types.
+            if matches!(
+                op.as_str(),
+                "<->"
+                    | "##"
+                    | "?#"
+                    | "?||"
+                    | "?-|"
+                    | "?-"
+                    | "~="
+                    | "<<|"
+                    | "&<|"
+                    | "|>>"
+                    | "|&>"
+                    | "<^"
+                    | ">^"
+            ) && matches!(
+                lt,
+                ColType::Point
+                    | ColType::BoxGeo
+                    | ColType::Circle
+                    | ColType::Polygon
+                    | ColType::Lseg
+                    | ColType::PathGeo
+                    | ColType::Line
+            ) {
+                return Ok(match op.as_str() {
+                    "<->" => ColType::Float,
+                    "##" => ColType::Point,
+                    _ => ColType::Bool,
+                });
+            }
             let (_, fdef) =
                 resolve_user_operator(eng, op, &coltype_op_name(&lt), &coltype_op_name(&rt))
                     .ok_or_else(|| exec_err("42883", format!("operator does not exist: {}", op)))?;
@@ -2570,6 +2602,42 @@ pub(crate) fn combine_arith_types(
             let is_int_kind =
                 |t: &ColType| matches!(t, ColType::SmallInt | ColType::Int | ColType::BigInt);
             match (&x, &y) {
+                // v2.58: geometry arithmetic (geo_ops.c): point +-*/
+                // point -> point; box +- point -> box (translation),
+                // box */ point -> box; << / >> on geo pairs -> bool.
+                (ColType::Point, ColType::Point)
+                    if matches!(
+                        op,
+                        ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div
+                    ) =>
+                {
+                    Ok(ColType::Point)
+                }
+                (ColType::BoxGeo, ColType::Point)
+                    if matches!(
+                        op,
+                        ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div
+                    ) =>
+                {
+                    Ok(ColType::BoxGeo)
+                }
+                (x, y)
+                    if matches!(op, ArithOp::Shl | ArithOp::Shr)
+                        && matches!(
+                            x,
+                            ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon
+                        )
+                        && matches!(
+                            y,
+                            ColType::Point
+                                | ColType::BoxGeo
+                                | ColType::Circle
+                                | ColType::Polygon
+                                | ColType::Text
+                        ) =>
+                {
+                    Ok(ColType::Bool)
+                }
                 // v1.93: PG19 varbit.c — bit & | # bit -> bit, and
                 // bit << / >> int -> bit.
                 (ColType::Bit, ColType::Bit)

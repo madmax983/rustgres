@@ -156,6 +156,46 @@ pub(crate) fn subscript_assign_expr(col: &str, chain: Vec<TargetBound>, value: E
     }
 }
 
+/// v2.58: is this expression *syntactically* a geometric value (a
+/// cast / typed literal / constructor for point, box, circle,
+/// polygon, line, lseg or path, or a `@@` center, which yields a
+/// point)? Used only to route the overloaded `<->` token: PG
+/// resolves it by operand type, but the parser is catalog-free, so
+/// syntactically geometric operands become `Expr::UserOp("<->")`
+/// (geometric distance) while everything else keeps the tsquery
+/// phrase reading. Column operands (e.g. `p.f1 <-> l.s`) carry no
+/// syntactic type and stay on the tsquery node — the evaluator's
+/// `__tsquery_phrase` dispatch must check the operands' static
+/// geometric types first (see the v2.58 task report).
+pub(crate) fn expr_is_geo_syntactic(e: &Expr) -> bool {
+    match e {
+        Expr::Cast { to, .. } => matches!(
+            to,
+            ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon
+        ),
+        Expr::CastNamed { name, .. } => matches!(
+            name.as_str(),
+            "point" | "box" | "circle" | "polygon" | "line" | "lseg" | "path"
+        ),
+        Expr::Func { name, args } => {
+            matches!(
+                name.as_str(),
+                "point"
+                    | "box"
+                    | "circle"
+                    | "polygon"
+                    | "line"
+                    | "lseg"
+                    | "path"
+                    | "center"
+                    | "circle_center"
+            ) || (name == "__geo_prefix"
+                && matches!(args.first(), Some(Expr::Literal(Literal::Text(op))) if op.as_ref() == "@@"))
+        }
+        _ => false,
+    }
+}
+
 impl Parser {
     pub(crate) fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::EOF)
@@ -1656,6 +1696,9 @@ impl Parser {
             "polygon" => Ok(ColType::Polygon), // v2.49
             "box" => Ok(ColType::BoxGeo), // v2.44
             "circle" => Ok(ColType::Circle), // v2.44
+            "lseg" => Ok(ColType::Lseg), // v2.58
+            "path" => Ok(ColType::PathGeo), // v2.58
+            "line" => Ok(ColType::Line), // v2.58
             // v2.13: PG's internal array type names (`_int4` is the
             // int4[] type, pg_type typarray naming) — they appear in
             // column definition lists (`AS x(ia _int4)`) and casts.
@@ -1817,6 +1860,9 @@ impl Parser {
                 | "box" // v2.44
                 | "circle" // v2.44
                 | "polygon" // v2.49
+                | "lseg" // v2.58
+                | "path" // v2.58
+                | "line" // v2.58
                 | "int4range" // v1.88
                 | "int8range"
                 | "numrange"
@@ -13686,6 +13732,42 @@ impl Parser {
     pub(crate) fn parse_concat(&mut self) -> Result<Expr, SqlError> {
         let mut left = self.parse_add()?;
         loop {
+            // v2.58: geometric binary operators that lex as generic
+            // `Token::Op` (PG19 gram.y `Op`, same precedence as `||`):
+            // `##` closest point, `?#` intersect, `?||` parallel,
+            // `?-|` perpendicular, `?-` horizontally aligned,
+            // `~=` same-as. They ride `Expr::UserOp` like the
+            // user-defined operators from CREATE OPERATOR; evaluation
+            // must dispatch on the operands' geometric types BEFORE
+            // the user-operator catalog lookup (see task report).
+            // (`?|` binary is Token::QuestionPipe and stays on the
+            // JsonOp::ExistsAny arm below; `<<`/`>>`/`&<`/`&>`/`&&`/
+            // `<@`/`@>` keep their existing Arith/JsonOp nodes.)
+            if let Token::Op(name) = self.peek().clone() {
+                if matches!(
+                    name.as_str(),
+                    "##" | "?#"
+                        | "?||"
+                        | "?-|"
+                        | "?-"
+                        | "~="
+                        | "<<|"
+                        | "&<|"
+                        | "|>>"
+                        | "|&>"
+                        | "<^"
+                        | ">^"
+                ) {
+                    self.next();
+                    let right = self.parse_add()?;
+                    left = Expr::UserOp {
+                        op: name,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    };
+                    continue;
+                }
+            }
             // v1.82: JSON extraction operators at Op precedence with `||`.
             if let Some(jop) = match self.peek() {
                 Token::Arrow => Some(JsonOp::Arrow),
@@ -13761,6 +13843,21 @@ impl Parser {
             if let Token::PhraseOp(dist) = *self.peek() {
                 self.next();
                 let right = self.parse_add()?;
+                // v2.58: `<->` is also the geometric distance operator
+                // (point/lseg/box/circle/polygon/line/path pairs).
+                // The lexer still emits the single PhraseOp token for
+                // the contiguous `<->` (tsquery adjacency lexing is
+                // unchanged, and `<N>` with N != 1 is always tsquery);
+                // syntactically geometric operands route to
+                // `Expr::UserOp("<->")` instead of the tsquery node.
+                if dist == 1 && (expr_is_geo_syntactic(&left) || expr_is_geo_syntactic(&right)) {
+                    left = Expr::UserOp {
+                        op: "<->".to_string(),
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    };
+                    continue;
+                }
                 let mut args = vec![left, right];
                 if dist != 1 {
                     args.push(Expr::Literal(Literal::Int(dist)));
@@ -14048,6 +14145,34 @@ impl Parser {
     /// desugar like Postgres' parser does: `~x` -> bitwise NOT,
     /// `@x` -> `abs(x)`, `|/x` -> `sqrt(x)`, `||/x` -> `cbrt(x)`.
     pub(crate) fn parse_unary(&mut self) -> Result<Expr, SqlError> {
+        // v2.58: PG19 geometric PREFIX operators (gram.y `qual_Op
+        // a_expr`): `@@` center (box/circle/polygon), `#` number of
+        // points (polygon/path), `@-@` length (lseg/path),
+        // `?-` is-horizontal and `?|` is-vertical (line/lseg).
+        // Position disambiguates them from their binary namesakes
+        // (`@@` jsonpath/tsquery match, `#` bitwise XOR, `?|`
+        // jsonb exists-any): this arm only fires where an operand is
+        // expected. Like the other prefix operators below, the
+        // operand is a full comparison-level expression. Desugars to
+        // the hidden `__geo_prefix(op, operand)` call, mirroring the
+        // `!!` -> `__tsquery_not` desugar below; evaluation dispatches
+        // on the operator text + the operand's geometric type.
+        let geo_prefix: Option<&'static str> = match self.peek() {
+            Token::AtAt => Some("@@"),
+            Token::Hash => Some("#"),
+            Token::QuestionPipe => Some("?|"),
+            Token::Op(s) if s == "@-@" => Some("@-@"),
+            Token::Op(s) if s == "?-" => Some("?-"),
+            _ => None,
+        };
+        if let Some(op) = geo_prefix {
+            self.next();
+            let inner = self.parse_cmp()?;
+            return Ok(Expr::Func {
+                name: "__geo_prefix".to_string(),
+                args: vec![Expr::Literal(Literal::Text(op.into())), inner],
+            });
+        }
         // v1.94: PG19's tsquery NOT prefix operator is the glued
         // `!!` token; desugar to the `tsquery_not` function over a
         // unary operand (so `!!'x'::tsquery` is NOT('x'::tsquery)).
@@ -24995,6 +25120,9 @@ pub(crate) fn coltype_by_name(name: &str) -> Result<ColType, String> {
         "polygon" => ColType::Polygon, // v2.49
         "box" => ColType::BoxGeo,      // v2.44
         "circle" => ColType::Circle,   // v2.44
+        "lseg" => ColType::Lseg,       // v2.58
+        "path" => ColType::PathGeo,    // v2.58
+        "line" => ColType::Line,       // v2.58
         o => return Err(format!("bad column type {}", o)),
     })
 }
@@ -26548,4 +26676,147 @@ pub fn decode_domain_default(s: &str) -> Result<Option<DefaultExpr>, String> {
     };
     p.close()?;
     Ok(Some(d))
+}
+
+/// v2.58: parser tests for the PG geometric operators (prefix
+/// `@@` / `#` / `@-@` / `?-` / `?|`, binary `<->` / `##` / `?#` /
+/// `?||` / `?-|` / `?-` / `?|` / `~=`). Parse-only: evaluation of
+/// the `__geo_prefix` / `UserOp` forms is the integrator's job.
+#[cfg(test)]
+mod v258_geo_op_tests {
+    use super::*;
+
+    fn parse_stmt(sql: &str) -> Stmt {
+        let toks = tokenize(sql).unwrap_or_else(|e| panic!("{sql}: lex: {}", e.message));
+        let mut p = Parser {
+            tokens: toks,
+            pos: 0,
+            unnamed_seq: 0,
+            allow_similar_to: true,
+            last_bit_typmod: None,
+            last_numeric_typmod: None,
+            last_char_typmod: None,
+            last_ts_typmod: None,
+            select_into: None,
+        };
+        p.parse_top()
+            .unwrap_or_else(|e| panic!("{sql}: parse: {}", e.message))
+    }
+
+    fn assert_select_parses(sql: &str) {
+        match parse_stmt(sql) {
+            Stmt::Select(_) => {}
+            other => panic!("{sql}: expected SELECT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v258_required_examples_parse() {
+        assert_select_parses("SELECT @@ box '(1,1),(0,0)';");
+        assert_select_parses("SELECT # polygon '((0,0),(1,1),(2,0))';");
+        assert_select_parses("SELECT @-@ lseg '[(0,0),(1,1)]';");
+        assert_select_parses("SELECT point '(0,0)' <-> point '(1,1)';");
+        assert_select_parses("SELECT point '(0,0)' ## box '(2,2),(0,0)';");
+    }
+
+    #[test]
+    fn v258_more_geo_forms_parse() {
+        assert_select_parses("SELECT ?- lseg '[(0,0),(1,0)]';");
+        assert_select_parses("SELECT ?| line '{1,0,0}';");
+        assert_select_parses("SELECT @@ circle '<(0,0),1>';");
+        assert_select_parses("SELECT # path '[(0,0),(1,1),(2,0)]';");
+        assert_select_parses("SELECT @-@ path '[(0,0),(3,4)]';");
+        assert_select_parses("SELECT point '(0,0)' ?- point '(1,0)';");
+        assert_select_parses("SELECT point '(0,0)' ?| point '(0,1)';");
+        assert_select_parses("SELECT lseg '[(0,0),(1,1)]' ?# lseg '[(0,1),(1,0)]';");
+        assert_select_parses("SELECT lseg '[(0,0),(1,0)]' ?|| lseg '[(0,1),(1,1)]';");
+        assert_select_parses("SELECT lseg '[(0,0),(1,0)]' ?-| lseg '[(0,0),(0,1)]';");
+        assert_select_parses("SELECT box '(1,1),(0,0)' ~= box '(1,1),(0,0)';");
+        assert_select_parses("SELECT box '(1,1),(0,0)' << box '(3,3),(2,2)';");
+        assert_select_parses("SELECT box '(1,1),(0,0)' >> box '(3,3),(2,2)';");
+        assert_select_parses("SELECT box '(2,2),(0,0)' &< box '(3,3),(1,1)';");
+        assert_select_parses("SELECT box '(2,2),(0,0)' &> box '(3,3),(1,1)';");
+        assert_select_parses("SELECT box '(2,2),(0,0)' && box '(3,3),(1,1)';");
+        assert_select_parses("SELECT point '(1,1)' <@ box '(2,2),(0,0)';");
+        assert_select_parses("SELECT box '(2,2),(0,0)' @> point '(1,1)';");
+        // Column-operand distance (the `p.f1 <-> l.s` shape) parses too.
+        assert_select_parses("SELECT p.f1 <-> l.s FROM p, l;");
+    }
+
+    #[test]
+    fn v258_prefix_ops_desugar_to_geo_prefix() {
+        for (sql, op) in [
+            ("@@ box '(1,1),(0,0)'", "@@"),
+            ("# polygon '((0,0),(1,1),(2,0))'", "#"),
+            ("@-@ lseg '[(0,0),(1,1)]'", "@-@"),
+            ("?- lseg '[(0,0),(1,0)]'", "?-"),
+            ("?| line '{1,0,0}'", "?|"),
+        ] {
+            match parse_expr_str(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message)) {
+                Expr::Func { name, args } => {
+                    assert_eq!(name, "__geo_prefix", "{sql}");
+                    assert!(
+                        matches!(&args[0], Expr::Literal(Literal::Text(t)) if t.as_ref() == op),
+                        "{sql}: bad op arg {:?}",
+                        args[0]
+                    );
+                }
+                other => panic!("{sql}: expected __geo_prefix Func, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn v258_binary_ops_map_to_userop() {
+        for (sql, op) in [
+            ("point '(0,0)' <-> point '(1,1)'", "<->"),
+            ("point '(0,0)' ## box '(2,2),(0,0)'", "##"),
+            ("lseg '[(0,0),(1,1)]' ?# lseg '[(0,1),(1,0)]'", "?#"),
+            ("lseg '[(0,0),(1,0)]' ?|| lseg '[(0,1),(1,1)]'", "?||"),
+            ("lseg '[(0,0),(1,0)]' ?-| lseg '[(0,0),(0,1)]'", "?-|"),
+            ("point '(0,0)' ?- point '(1,0)'", "?-"),
+            ("box '(1,1),(0,0)' ~= box '(1,1),(0,0)'", "~="),
+        ] {
+            match parse_expr_str(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message)) {
+                Expr::UserOp { op: got, .. } => assert_eq!(got, op, "{sql}"),
+                other => panic!("{sql}: expected UserOp({op}), got {other:?}"),
+            }
+        }
+        // Binary `?|` keeps the existing JsonOp node (ExistsAny).
+        match parse_expr_str("point '(0,0)' ?| point '(0,1)'").unwrap() {
+            Expr::JsonOp {
+                op: JsonOp::ExistsAny,
+                ..
+            } => {}
+            other => panic!("?| binary: expected JsonOp ExistsAny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v258_tsquery_phrase_not_broken() {
+        // Contiguous `<->` / `<2>` over tsquery operands still map to
+        // the tsquery phrase function, and binary `@@` still maps to
+        // the jsonpath/tsquery match JsonOp.
+        match parse_expr_str("'a'::tsquery <-> 'b'::tsquery").unwrap() {
+            Expr::Func { name, .. } => assert_eq!(name, "__tsquery_phrase"),
+            other => panic!("tsquery <->: got {other:?}"),
+        }
+        match parse_expr_str("'a'::tsquery <2> 'b'::tsquery").unwrap() {
+            Expr::Func { name, args } => {
+                assert_eq!(name, "__tsquery_phrase");
+                assert_eq!(args.len(), 3);
+            }
+            other => panic!("tsquery <2>: got {other:?}"),
+        }
+        match parse_expr_str("'a'::tsvector @@ 'b'::tsquery").unwrap() {
+            Expr::JsonOp {
+                op: JsonOp::PathMatch,
+                ..
+            } => {}
+            other => panic!("binary @@: got {other:?}"),
+        }
+        // Bitwise `#` between operands still parses (prefix # did not
+        // swallow the binary form).
+        assert!(parse_expr_str("1 # 2").is_ok());
+    }
 }

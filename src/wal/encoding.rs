@@ -673,6 +673,19 @@ impl Enc {
                 self.u8(47);
                 return;
             }
+            // v2.58: lseg / path / line; tags append after cidr's.
+            ColType::Lseg => {
+                self.u8(48);
+                return;
+            }
+            ColType::PathGeo => {
+                self.u8(49);
+                return;
+            }
+            ColType::Line => {
+                self.u8(50);
+                return;
+            }
             // v1.94: tsvector / tsquery; tags append after v1.88's.
             ColType::TsVector => {
                 self.u8(34);
@@ -2091,6 +2104,10 @@ impl<'a> Dec<'a> {
             46 => Ok(ColType::Enum),
             // v2.54: cidr.
             47 => Ok(ColType::Cidr),
+            // v2.58: lseg / path / line.
+            48 => Ok(ColType::Lseg),
+            49 => Ok(ColType::PathGeo),
+            50 => Ok(ColType::Line),
             // v0.78: array, then the PG array OID identifying the
             // element type.
             22 => {

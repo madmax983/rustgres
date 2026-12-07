@@ -133,6 +133,9 @@ pub(crate) fn apply_order(
                 ColType::Polygon => Some("polygon"),
                 ColType::BoxGeo => Some("box"),
                 ColType::Circle => Some("circle"),
+                ColType::Lseg => Some("lseg"),
+                ColType::PathGeo => Some("path"),
+                ColType::Line => Some("line"),
                 _ => None,
             };
             if let Some(g) = geo_name {

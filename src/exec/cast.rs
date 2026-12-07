@@ -2015,6 +2015,19 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
                 return Ok(Value::text(canon));
             }
         }
+        // v2.58: lseg / path / line canonicalize through geo_input
+        // (their ColType forms do the same in the typed cast path).
+        let named_geo = match name {
+            "lseg" => Some(ColType::Lseg),
+            "path" => Some(ColType::PathGeo),
+            "line" => Some(ColType::Line),
+            _ => None,
+        };
+        if let Some(gt) = named_geo {
+            if let Ok(canon) = super::geometry::geo_input(gt, &text) {
+                return Ok(Value::text(canon));
+            }
+        }
         return Ok(Value::text(text.trim().to_string()));
     }
     // v2.50: cast to an enum type — validate the label(s) through
@@ -2412,7 +2425,13 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
     match to {
         // v2.44: casts to the geometric types validate + canonicalize
         // the source's text form (PG *_in over the cast input).
-        ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon => match v {
+        ColType::Point
+        | ColType::BoxGeo
+        | ColType::Circle
+        | ColType::Polygon
+        | ColType::Lseg
+        | ColType::PathGeo
+        | ColType::Line => match v {
             Value::Null => Ok(Value::Null),
             _ => {
                 let t = text_value_of(&[v]);
@@ -2443,6 +2462,80 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
                                 return Ok(Value::text(super::geometry::circle_to_text(
                                     &super::geometry::GeoCircle { cx, cy, r },
                                 )));
+                            }
+                        }
+                        // v2.58: PG cross-geo casts: lseg -> point
+                        // (first endpoint, lseg_point), point -> box
+                        // (degenerate box), circle -> box (bounding
+                        // box), circle -> point (center), polygon ->
+                        // path (closed), path -> polygon (closed only).
+                        if to == ColType::Point {
+                            if let Some((a, _)) = super::geometry::parse_lseg(&s) {
+                                return Ok(Value::text(super::geometry::point_to_text(a.0, a.1)));
+                            }
+                            if let Some(c) = super::geometry::parse_circle(&s) {
+                                if s.trim_start().starts_with('<') || s.matches(',').count() >= 2 {
+                                    return Ok(Value::text(super::geometry::point_to_text(
+                                        c.cx, c.cy,
+                                    )));
+                                }
+                            }
+                        }
+                        if to == ColType::BoxGeo {
+                            if false {
+                                // v2.58: point -> box degenerate cast
+                                // handled at eval level (typed source
+                                // only); a bare literal must go through
+                                // box_in, which rejects a single point.
+                            }
+                            if let Some(c) = super::geometry::parse_circle(&s) {
+                                if s.trim_start().starts_with('<') {
+                                    return Ok(Value::text(super::geometry::box_to_text(
+                                        &super::geometry::GeoBox {
+                                            hx: c.cx + c.r,
+                                            hy: c.cy + c.r,
+                                            lx: c.cx - c.r,
+                                            ly: c.cy - c.r,
+                                        },
+                                    )));
+                                }
+                            }
+                        }
+                        if to == ColType::PathGeo {
+                            if let Some(pts) = super::geometry::parse_polygon(&s) {
+                                if s.trim_start().starts_with("((") {
+                                    return Ok(Value::text(super::geometry::path_to_text(
+                                        &pts, true,
+                                    )));
+                                }
+                            }
+                        }
+                        if to == ColType::Polygon {
+                            // v2.58: polygon(circle) cast — PG
+                            // circle_to_poly 12-gon.
+                            if s.trim_start().starts_with('<') {
+                                if let Some(c) = super::geometry::parse_circle(&s) {
+                                    if c.r == 0.0 {
+                                        return Err(exec_err(
+                                            "0A000",
+                                            "cannot convert circle with radius zero to polygon",
+                                        ));
+                                    }
+                                    let pts: Vec<(f64, f64)> = (0..12)
+                                        .map(|i| {
+                                            let a = 2.0 * std::f64::consts::PI * (i as f64) / 12.0;
+                                            (c.cx - c.r * a.cos(), c.cy + c.r * a.sin())
+                                        })
+                                        .collect();
+                                    return Ok(Value::text(super::geometry::polygon_to_text(&pts)));
+                                }
+                            }
+                            if let Some(pa) = super::geometry::parse_path(&s) {
+                                if pa.closed {
+                                    return Ok(Value::text(super::geometry::polygon_to_text(
+                                        &pa.pts,
+                                    )));
+                                }
                             }
                         }
                         super::geometry::geo_input(to, &s).map(Value::text)

@@ -3086,6 +3086,21 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
         Expr::Arith { op, left, right } => {
             let va = eval_expr(q, scopes, left)?;
             let vb = eval_expr(q, scopes, right)?;
+            // v2.58: geometry <<, >> (strictly left/right) and point
+            // arithmetic (+ - * / on points, complex semantics).
+            {
+                let geo_name = |t: &Option<StaticTy>| match t {
+                    Some(StaticTy::Geo(n)) => Some(*n),
+                    _ => None,
+                };
+                let lt = geo_name(&static_ty(q, scopes, left));
+                let rt = geo_name(&static_ty(q, scopes, right));
+                if lt.is_some() || rt.is_some() {
+                    if let Some(r) = super::geometry::eval_geo_arith(op, lt, rt, &va, &vb) {
+                        return r;
+                    }
+                }
+            }
             eval_arith(*op, &va, &vb)
         }
         Expr::Cast {
@@ -3106,6 +3121,24 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
                 return eval_typed_array_ctor(q, scopes, elems, *elem);
             }
             let v = eval_expr(q, scopes, expr)?;
+            // v2.58: point -> box cast (box_point) for a point-TYPED
+            // source only; an untyped literal goes through box_in.
+            if *to == ColType::BoxGeo
+                && matches!(static_ty(q, scopes, expr), Some(StaticTy::Geo("point")))
+            {
+                if let Value::Text(s) | Value::BpChar(s) = &v {
+                    if let Some(p) = super::geometry::parse_point(s) {
+                        return Ok(Value::text(super::geometry::box_to_text(
+                            &super::geometry::GeoBox {
+                                hx: p.0,
+                                hy: p.1,
+                                lx: p.0,
+                                ly: p.1,
+                            },
+                        )));
+                    }
+                }
+            }
             // v0.37: regclass cast needs catalog lookup (OID -> name).
             if *to == ColType::Regclass {
                 return eval_regclass_cast(q, &v);
@@ -3263,6 +3296,8 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
                 crate::sql::JsonOp::Contains
                     | crate::sql::JsonOp::ContainedBy
                     | crate::sql::JsonOp::Overlaps
+                    | crate::sql::JsonOp::OverLeft
+                    | crate::sql::JsonOp::OverRight
             ) {
                 let geo_name = |t: &Option<StaticTy>| match t {
                     Some(StaticTy::Geo(n)) => Some(*n),
@@ -3276,11 +3311,48 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
                     }
                 }
             }
+            // v2.58: point ?| point (is-vertical) arrives as ExistsAny
+            if matches!(op, crate::sql::JsonOp::ExistsAny) {
+                let geo_name = |t: &Option<StaticTy>| match t {
+                    Some(StaticTy::Geo(n)) => Some(*n),
+                    _ => None,
+                };
+                let lt = geo_name(&static_ty(q, scopes, left));
+                let rt = geo_name(&static_ty(q, scopes, right));
+                if lt == Some("point") && rt == Some("point") {
+                    if let Some(r) = super::geometry::eval_geo_user_op("?|", lt, rt, &va, &vb) {
+                        return r;
+                    }
+                }
+            }
             eval_json_op(*op, &va, &vb)
         }
         // v0.79: real array expressions.
         Expr::ArrayCtor { elems, nested } => eval_array_ctor(q, scopes, elems, *nested),
         Expr::Subscript { array, indices } => {
+            // v2.58: point subscript read (point[0]=x, point[1]=y)
+            if matches!(static_ty(q, scopes, array), Some(StaticTy::Geo("point"))) {
+                let va = eval_expr(q, scopes, array)?;
+                if matches!(va, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let idx = eval_expr(q, scopes, &indices[0])?;
+                let i = match idx {
+                    Value::Int(i) | Value::BigInt(i) => i,
+                    Value::SmallInt(i) => i as i64,
+                    _ => return Err(exec_err("42804", "array subscript must have type integer")),
+                };
+                if let Value::Text(s) | Value::BpChar(s) = &va {
+                    if let Some(p) = super::geometry::parse_point(s) {
+                        return Ok(match i {
+                            0 => Value::Float(p.0),
+                            1 => Value::Float(p.1),
+                            _ => Value::Null,
+                        });
+                    }
+                }
+                return Ok(va);
+            }
             let va = eval_expr(q, scopes, array)?;
             let idx_vals = indices
                 .iter()
@@ -3343,6 +3415,53 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             eval_is_bool(&v, *neg, *val)
         }
         Expr::Func { name, args } => {
+            // v2.58: geometry prefix operators (@@, #, @-@, ?-, ?|)
+            if name == "__geo_prefix" {
+                let op = match &args[0] {
+                    Expr::Literal(crate::sql::Literal::Text(t)) => t.clone(),
+                    _ => return Err(exec_err("XX000", "bad __geo_prefix")),
+                };
+                let v = eval_expr(q, scopes, &args[1])?;
+                let ty = match static_ty(q, scopes, &args[1]) {
+                    Some(StaticTy::Geo(n)) => Some(n),
+                    _ => None,
+                };
+                if let Some(r) = super::geometry::eval_geo_prefix(&op, ty, &v) {
+                    return r;
+                }
+                return Err(exec_err(
+                    "42883",
+                    format!(
+                        "operator does not exist: {} {}",
+                        op,
+                        ty.unwrap_or("unknown")
+                    ),
+                ));
+            }
+            // v2.58: <-> routed as __tsquery_phrase by the parser for
+            // non-syntactic operands; if either side is geometric it is
+            // the geometry distance operator.
+            if name == "__tsquery_phrase" && args.len() == 2 {
+                let lt = match static_ty(q, scopes, &args[0]) {
+                    Some(StaticTy::Geo(n)) => Some(n),
+                    _ => None,
+                };
+                let rt = match static_ty(q, scopes, &args[1]) {
+                    Some(StaticTy::Geo(n)) => Some(n),
+                    _ => None,
+                };
+                {
+                    let va = eval_expr(q, scopes, &args[0])?;
+                    let vb = eval_expr(q, scopes, &args[1])?;
+                    if !matches!(va, Value::TsQuery(_)) && !matches!(vb, Value::TsQuery(_)) {
+                        if let Some(r) = super::geometry::eval_geo_user_op("<->", lt, rt, &va, &vb)
+                        {
+                            return r;
+                        }
+                    }
+                }
+            }
+
             // v2.41: DISTINCT / FILTER markers that reach plain
             // (non-grouped) evaluation wrap a call that is not a
             // user-defined aggregate in this context: PG19
@@ -3458,6 +3577,30 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             // v2.50: enum comparisons order by label position.
             if let Some(res) = eval_cmp_enum(q, scopes, *op, left, right, &va, &vb)? {
                 return Ok(res);
+            }
+            // v2.58: geometric comparisons (area/length-keyed ordering,
+            // exact equality) when both sides share a geo static type.
+            {
+                let geo_name = |t: &Option<StaticTy>| match t {
+                    Some(StaticTy::Geo(n)) => Some(*n),
+                    _ => None,
+                };
+                let lt = geo_name(&static_ty(q, scopes, left));
+                let rt = geo_name(&static_ty(q, scopes, right));
+                // One geo side + one untyped side: PG resolves the
+                // unknown literal to the geo type.
+                let single = lt.or(rt);
+                if let (Some(l), Some(r)) = (lt, rt) {
+                    if l == r {
+                        if let Some(res) = super::geometry::eval_geo_cmp(l, *op, &va, &vb) {
+                            return res;
+                        }
+                    }
+                } else if let Some(n) = single {
+                    if let Some(res) = super::geometry::eval_geo_cmp(n, *op, &va, &vb) {
+                        return res;
+                    }
+                }
             }
             // v0.38: regclass/oid binary coercion (below).
             let (va, vb) = coerce_regclass_cmp(q, scopes, left, right, va, vb)?;
@@ -5836,6 +5979,33 @@ pub(crate) fn eval_user_op(
 ) -> Result<Value, ExecError> {
     let lv = eval_expr(q, scopes, left)?;
     let rv = eval_expr(q, scopes, right)?;
+    // v2.58: geometry operators (<->, ##, ?#, ?||, ?-|, ?-, ~=)
+    if matches!(
+        name,
+        "<->"
+            | "##"
+            | "?#"
+            | "?||"
+            | "?-|"
+            | "?-"
+            | "~="
+            | "<<|"
+            | "&<|"
+            | "|>>"
+            | "|&>"
+            | "<^"
+            | ">^"
+    ) {
+        let geo_name = |t: &Option<StaticTy>| match t {
+            Some(StaticTy::Geo(n)) => Some(*n),
+            _ => None,
+        };
+        let lt = geo_name(&static_ty(q, scopes, left));
+        let rt = geo_name(&static_ty(q, scopes, right));
+        if let Some(r) = super::geometry::eval_geo_user_op(name, lt, rt, &lv, &rv) {
+            return r;
+        }
+    }
     let lty = value_op_type_name(&lv).unwrap_or("");
     let rty = value_op_type_name(&rv).unwrap_or("");
     let (_odef, fdef) = resolve_user_operator(q.eng, name, lty, rty)
@@ -6906,6 +7076,9 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
             ColType::Polygon => Some(StaticTy::Geo("polygon")),
             ColType::BoxGeo => Some(StaticTy::Geo("box")),
             ColType::Circle => Some(StaticTy::Geo("circle")),
+            ColType::Lseg => Some(StaticTy::Geo("lseg")),
+            ColType::PathGeo => Some(StaticTy::Geo("path")),
+            ColType::Line => Some(StaticTy::Geo("line")),
             ColType::Composite => None,
             _ => None,
         },
@@ -6914,6 +7087,9 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
             "polygon" => Some(StaticTy::Geo("polygon")),
             "box" => Some(StaticTy::Geo("box")),
             "circle" => Some(StaticTy::Geo("circle")),
+            "lseg" => Some(StaticTy::Geo("lseg")),
+            "path" => Some(StaticTy::Geo("path")),
+            "line" => Some(StaticTy::Geo("line")),
             _ => {
                 if q.eng
                     .db
@@ -6935,9 +7111,28 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
             "polygon" => Some(StaticTy::Geo("polygon")),
             "box" => Some(StaticTy::Geo("box")),
             "circle" => Some(StaticTy::Geo("circle")),
+            "lseg" => Some(StaticTy::Geo("lseg")),
+            "path" => Some(StaticTy::Geo("path")),
+            "line" => Some(StaticTy::Geo("line")),
             "circle_center" | "center" => Some(StaticTy::Geo("point")),
             _ => None,
         },
+        Expr::ResolvedCol { frame, idx } => {
+            // v2.58: join/filter predicates are pre-resolved to
+            // positional columns; the geo type lives in the scope
+            // schema at the same coordinates eval uses for the row.
+            let qc = scopes.get(*frame)?.schema.get(*idx)?;
+            match &qc.ty {
+                ColType::Point => Some(StaticTy::Geo("point")),
+                ColType::Polygon => Some(StaticTy::Geo("polygon")),
+                ColType::BoxGeo => Some(StaticTy::Geo("box")),
+                ColType::Circle => Some(StaticTy::Geo("circle")),
+                ColType::Lseg => Some(StaticTy::Geo("lseg")),
+                ColType::PathGeo => Some(StaticTy::Geo("path")),
+                ColType::Line => Some(StaticTy::Geo("line")),
+                _ => None,
+            }
+        }
         Expr::Column { table: qual, name } => {
             // Lightweight schema scan (this runs per comparison —
             // resolve_col's ambiguity machinery is far too heavy
@@ -6952,6 +7147,9 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
                 ColType::Polygon => Some(StaticTy::Geo("polygon")),
                 ColType::BoxGeo => Some(StaticTy::Geo("box")),
                 ColType::Circle => Some(StaticTy::Geo("circle")),
+                ColType::Lseg => Some(StaticTy::Geo("lseg")),
+                ColType::PathGeo => Some(StaticTy::Geo("path")),
+                ColType::Line => Some(StaticTy::Geo("line")),
                 ColType::Composite => {
                     let t = q
                         .eng
@@ -7247,14 +7445,16 @@ pub(crate) fn check_cmp_static(
             // operators, no opclass); circle has no comparison
             // operators at all; box has = and <> only; any mixed
             // pairing is 42883.
-            let blocked = (ln == "point" && rn == "point" && !eq)
-                || ((ln == "point") != (rn == "point"))
-                || ln == "circle"
-                || rn == "circle"
-                || (ln == "box" && rn == "box" && !eq)
-                || ((ln == "box") != (rn == "box"))
-                || (ln == "polygon" && rn == "polygon" && !eq)
-                || ((ln == "polygon") != (rn == "polygon"));
+            // v2.58 correction (geo_ops.c): box and circle DO have
+            // ordering operators (area-keyed), lseg too (length-keyed);
+            // point/polygon/line/path are equality-only; mixed geo
+            // pairings are 42883.
+            let same = ln == rn;
+            let blocked = !same
+                || (ln == "point" && !eq)
+                || (ln == "polygon" && !eq)
+                || (ln == "line" && !eq)
+                || (ln == "path" && !eq);
             if blocked {
                 return Err(exec_err(
                     "42883",

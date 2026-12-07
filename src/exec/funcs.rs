@@ -9084,6 +9084,9 @@ pub(crate) fn pg_typlen_align(ty: &ColType) -> (i32, usize) {
         ColType::BoxGeo => (32, 8),      // box: 32/'d' (v2.44)
         ColType::Circle => (24, 8),      // circle: 24/'d' (v2.44)
         ColType::Polygon => (-1, 4),     // polygon: varlena/'i' (v2.49)
+        ColType::Lseg => (32, 8),        // lseg: 32/'d' (v2.58)
+        ColType::PathGeo => (-1, 8),     // path: varlena/'d' (v2.58)
+        ColType::Line => (24, 8),        // line: 24/'d' (v2.58)
         ColType::Jsonpath => (-1, 4),    // jsonpath: -1/'i' (v1.85)
         ColType::Array(_) => (-1, 4),    // array types: 'i'
         ColType::Date => (4, 4),         // date: 4/'i'
@@ -10339,6 +10342,9 @@ pub(crate) fn coltype_for_oid(oid: i64) -> Option<ColType> {
         ColType::BoxGeo,
         ColType::Circle,
         ColType::Polygon,
+        ColType::Lseg,
+        ColType::PathGeo,
+        ColType::Line,
     ];
     CANDIDATES.iter().find(|c| c.oid() as i64 == oid).cloned()
 }
@@ -10512,7 +10518,12 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         // eval_func_vals measurably slowed every function call
         // (~+60% on a function-heavy join query — codegen cliff in
         // this dispatcher), while a match arm is free.
-        "circle_center" | "center" | "point" | "box" | "circle" | "polygon" => {
+        "circle_center" | "center" | "point" | "box" | "circle" | "polygon"
+        // v2.58: scalar geometry builtins (geometry.rs, geo_ops.c).
+        | "area" | "radius" | "diameter" | "height" | "width" | "ishorizontal"
+        | "isvertical" | "slope" | "npoints" | "p_npoints" | "path_npoints"
+        | "poly_npoints" | "poly_center" | "isclosed" | "isopen" | "pclose"
+        | "popen" | "lseg" | "path" | "line" | "bound_box" | "diagonal" => {
             match super::geometry::try_eval_geo_func(name, &vals) {
                 Some(r) => r,
                 None => Err(exec_err(
@@ -19676,9 +19687,25 @@ pub(crate) fn func_result_type(
         // v2.44: geometric function result types (without these,
         // plan-time typing rejects the calls with 42883 before
         // eval_func_vals ever sees them).
-        "point" | "circle_center" | "center" => Ok(ColType::Point),
-        "box" => Ok(ColType::BoxGeo),
+        "point" | "circle_center" | "center" | "poly_center" => Ok(ColType::Point),
+        "box" | "bound_box" => Ok(ColType::BoxGeo),
         "circle" => Ok(ColType::Circle),
+        // v2.58: geometry family result types.
+        "slope" | "area" | "radius" | "diameter" | "height" | "width" => Ok(ColType::Float),
+        "ishorizontal" | "isvertical" | "isclosed" | "isopen" => Ok(ColType::Bool),
+        "npoints" | "p_npoints" | "path_npoints" | "poly_npoints" => Ok(ColType::Int),
+        "pclose" | "popen" | "path" => Ok(ColType::PathGeo),
+        "lseg" | "diagonal" => Ok(ColType::Lseg),
+        "line" => Ok(ColType::Line),
+        "__geo_prefix" => match args.first() {
+            Some(Expr::Literal(crate::sql::Literal::Text(t))) => Ok(match &**t {
+                "@@" => ColType::Point,
+                "#" => ColType::Int,
+                "@-@" => ColType::Float,
+                _ => ColType::Bool,
+            }),
+            _ => Ok(ColType::Point),
+        },
         // v2.49: polygon(box) / polygon(circle) constructors.
         "polygon" => Ok(ColType::Polygon),
         // v2.40: slice assignment returns the base array's type.

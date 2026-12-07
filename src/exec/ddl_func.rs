@@ -495,6 +495,9 @@ pub(crate) fn dummy_value_of(ty: &ColType) -> Value {
         ColType::Polygon => Value::text("((0,0))"),
         ColType::BoxGeo => Value::text("(0,0),(0,0)"),
         ColType::Circle => Value::text("<(0,0),0>"),
+        ColType::Lseg => Value::text("[(0,0),(0,0)]"), // v2.58
+        ColType::PathGeo => Value::text("[(0,0)]"),    // v2.58
+        ColType::Line => Value::text("{0,-1,0}"),      // v2.58
         // v1.85: the root path is the honest jsonpath dummy.
         ColType::Jsonpath => Value::jsonpath("$"),
         // v1.88: empty range / multirange dummies.

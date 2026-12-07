@@ -537,6 +537,12 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             } else if i + 1 < chars.len() && chars[i + 1] == '/' {
                 toks.push(Token::PipeSlash);
                 i += 2;
+            } else if i + 2 < chars.len() && chars[i + 1] == '&' && chars[i + 2] == '>' {
+                toks.push(Token::Op("|&>".to_string()));
+                i += 3;
+            } else if i + 2 < chars.len() && chars[i + 1] == '>' && chars[i + 2] == '>' {
+                toks.push(Token::Op("|>>".to_string()));
+                i += 3;
             } else if i + 1 < chars.len() && chars[i + 1] == '|' {
                 toks.push(Token::PipePipe);
                 i += 2;
@@ -553,6 +559,9 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             if i + 1 < chars.len() && chars[i + 1] == '&' {
                 toks.push(Token::AmpAmp);
                 i += 2;
+            } else if i + 2 < chars.len() && chars[i + 1] == '<' && chars[i + 2] == '|' {
+                toks.push(Token::Op("&<|".to_string()));
+                i += 3;
             } else if i + 1 < chars.len() && chars[i + 1] == '<' {
                 toks.push(Token::AmpLt);
                 i += 2;
@@ -568,7 +577,12 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
         // v1.82: `#>` / `#>>` lex as single tokens (PG19 gram.y `Op`);
         // longest match first, like the `|` family above.
         if c == '#' {
-            if i + 1 < chars.len() && chars[i + 1] == '-' {
+            if i + 1 < chars.len() && chars[i + 1] == '#' {
+                // v2.58: `##` (geometric closest-point operator, PG19
+                // gram.y `Op`) lexes as one generic Op token.
+                toks.push(Token::Op("##".to_string()));
+                i += 2;
+            } else if i + 1 < chars.len() && chars[i + 1] == '-' {
                 // v2.38: `#-` (jsonb delete at path) is one Op token.
                 toks.push(Token::HashMinus);
                 i += 2;
@@ -587,6 +601,14 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             continue;
         }
         if c == '~' {
+            if i + 1 < chars.len() && chars[i + 1] == '=' {
+                // v2.58: `~=` (geometric same-as, PG19 gram.y `Op`)
+                // lexes as one generic Op token; without this it was
+                // split into `~` (regex/bitnot) + `=`.
+                toks.push(Token::Op("~=".to_string()));
+                i += 2;
+                continue;
+            }
             // v0.68: `~*` lexes as one operator token (PG lexes the
             // multi-char regex operators as single Op tokens); a lone
             // `~` stays the unary bitwise NOT.
@@ -602,7 +624,13 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
         // v0.21: `@` prefix absolute-value operator.
         // v1.83: `@>` (jsonb containment) lexes as one token, like PG.
         if c == '@' {
-            if i + 1 < chars.len() && chars[i + 1] == '>' {
+            if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] == '@' {
+                // v2.58: `@-@` (geometric length, prefix, PG19 gram.y
+                // `Op`) lexes as one generic Op token when contiguous;
+                // `@ - @x` (spaced) keeps the old abs/neg reading.
+                toks.push(Token::Op("@-@".to_string()));
+                i += 3;
+            } else if i + 1 < chars.len() && chars[i + 1] == '>' {
                 toks.push(Token::AtGt);
                 i += 2;
             } else if i + 1 < chars.len() && chars[i + 1] == '?' {
@@ -769,6 +797,12 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                         toks.push(Token::Lt);
                         i += 1;
                     }
+                } else if i + 2 < chars.len() && chars[i + 1] == '<' && chars[i + 2] == '|' {
+                    toks.push(Token::Op("<<|".to_string()));
+                    i += 3;
+                } else if i + 1 < chars.len() && chars[i + 1] == '^' {
+                    toks.push(Token::Op("<^".to_string()));
+                    i += 2;
                 } else if i + 1 < chars.len() && chars[i + 1] == '<' {
                     toks.push(Token::Shl);
                     i += 2;
@@ -788,7 +822,10 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                 }
             }
             '>' => {
-                if i + 1 < chars.len() && chars[i + 1] == '>' {
+                if i + 1 < chars.len() && chars[i + 1] == '^' {
+                    toks.push(Token::Op(">^".to_string()));
+                    i += 2;
+                } else if i + 1 < chars.len() && chars[i + 1] == '>' {
                     toks.push(Token::Shr);
                     i += 2;
                 } else if i + 1 < chars.len() && chars[i + 1] == '=' {
@@ -1045,6 +1082,21 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             // working statement can contain one; lex `?` plus any
             // following operator characters as a single Op token.
             '?' => {
+                // v2.58: the geometric `?-` family (PG19 gram.y `Op`):
+                // `?-|` (perpendicular) and `?-` (horizontal /
+                // horizontally aligned). `-` is not in the generic
+                // `?`-led operator-char set below, so without this
+                // these split into `?` + `-` (+ `|`).
+                if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] == '|' {
+                    toks.push(Token::Op("?-|".to_string()));
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < chars.len() && chars[i + 1] == '-' {
+                    toks.push(Token::Op("?-".to_string()));
+                    i += 2;
+                    continue;
+                }
                 let start = i;
                 i += 1;
                 while i < chars.len()

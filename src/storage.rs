@@ -179,6 +179,12 @@ pub enum ColType {
     Polygon, // OID 604 (v2.49)
     BoxGeo,  // OID 603 (named BoxGeo: `Box` is taken by the prelude)
     Circle,  // OID 718
+    // v2.58: the rest of PG's geometric family — lseg (OID 601),
+    // path (OID 602), line (OID 628) — carried as canonical text
+    // exactly like the types above.
+    Lseg,    // OID 601
+    PathGeo, // OID 602 (named PathGeo: `Path` may clash)
+    Line,    // OID 628
     // v0.78: PG's array type — carries the element type. Arrays only
     // flow through expression evaluation (like Record/Json); table
     // columns cannot be arrays (no DDL support). Values are carried as
@@ -481,9 +487,13 @@ impl ArrayElem {
             ColType::Inet => ArrayElem::Text,
             ColType::Cidr => ArrayElem::Text,
             // v2.44: geometric arrays degrade to the text element kind.
-            ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon => {
-                ArrayElem::Text
-            }
+            ColType::Point
+            | ColType::BoxGeo
+            | ColType::Circle
+            | ColType::Polygon
+            | ColType::Lseg
+            | ColType::PathGeo
+            | ColType::Line => ArrayElem::Text,
             ColType::Json => ArrayElem::Json,
             // v1.83: jsonb[] (PG _jsonb, OID 3807) is not supported;
             // array-of-jsonb degrades to the json element kind.
@@ -758,6 +768,9 @@ impl ColType {
             ColType::Polygon => 604,   // POLYGON (v2.49)
             ColType::BoxGeo => 603,    // BOX (v2.44)
             ColType::Circle => 718,    // CIRCLE (v2.44)
+            ColType::Lseg => 601,      // LSEG (v2.58)
+            ColType::PathGeo => 602,   // PATH (v2.58)
+            ColType::Line => 628,      // LINE (v2.58)
             ColType::Jsonpath => 4072, // JSONPATH (v1.85)
             // v1.88: range / multirange OIDs (pg_type.dat). Non-builtin
             // elems have no builtin type; 2249 (record) is the fallback,
@@ -841,6 +854,9 @@ impl ColType {
             ColType::Polygon => "polygon",   // v2.49
             ColType::BoxGeo => "box",        // v2.44
             ColType::Circle => "circle",     // v2.44
+            ColType::Lseg => "lseg",         // v2.58
+            ColType::PathGeo => "path",      // v2.58
+            ColType::Line => "line",         // v2.58
             ColType::Jsonpath => "jsonpath", // v1.85
             // v1.88: range names double as SQL name and typname for the
             // builtin elems; user elems fall back to the elem-derived
@@ -919,6 +935,9 @@ impl ColType {
             ColType::BoxGeo => "box",        // v2.44
             ColType::Circle => "circle",     // v2.44
             ColType::Polygon => "polygon",   // v2.49
+            ColType::Lseg => "lseg",         // v2.58
+            ColType::PathGeo => "path",      // v2.58
+            ColType::Line => "line",         // v2.58
             ColType::Jsonpath => "jsonpath", // v1.85
             ColType::Range(e) => {
                 return e

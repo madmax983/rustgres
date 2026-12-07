@@ -282,7 +282,13 @@ pub(crate) fn coerce_value(
     // (PG assignment cast via the input function).
     if matches!(
         col_type,
-        ColType::Point | ColType::BoxGeo | ColType::Circle | ColType::Polygon
+        ColType::Point
+            | ColType::BoxGeo
+            | ColType::Circle
+            | ColType::Polygon
+            | ColType::Lseg
+            | ColType::PathGeo
+            | ColType::Line
     ) {
         return match &v {
             Value::Text(s) | Value::BpChar(s) => {
