@@ -4608,6 +4608,7 @@ pub(crate) fn build_source(
                     | "pg_collation"
                     | "pg_enum"
                     | "pg_type"
+                    | "pg_aggregate"
             ) && q
                 .eng
                 .db
@@ -4620,6 +4621,7 @@ pub(crate) fn build_source(
                     }
                     "pg_database" => pg_database_scan(&q.eng.db),
                     "pg_collation" => pg_collation_scan(&q.eng.db),
+                    "pg_aggregate" => pg_aggregate_scan(&q.eng.db),
                     "pg_enum" => pg_enum_scan(&q.eng.db),
                     "pg_type" => pg_type_scan(&q.eng.db),
                     "pg_namespace" => pg_namespace_scan(&q.eng.db),

@@ -2024,6 +2024,13 @@ pub enum WindowFunc {
     LastValue,
     NthValue,
     Agg(AggFunc),
+    /// v2.59: a name the parser cannot resolve (not a builtin window
+    /// function, not a builtin scalar function) called with OVER —
+    /// resolved at execution as a user-defined aggregate used as a
+    /// window function (PG19 allows any aggregate with OVER). An
+    /// unknown name fails 42883 at execution, like PG's catalog
+    /// lookup.
+    User(String),
 }
 
 /// v0.10: window frame. `Default` follows the Postgres rule: with ORDER BY
@@ -11643,6 +11650,9 @@ pub enum Stmt {
         combinefunc: Option<String>,
         serialfunc: Option<String>,
         deserialfunc: Option<String>,
+        /// v2.59: FINALFUNC_MODIFY option text (read_only / shareable /
+        /// read_write), recorded for pg_aggregate.aggfinalmodify.
+        finalfunc_modify: Option<String>,
     },
     /// v2.41: ALTER AGGREGATE name(args) RENAME TO new_name.
     AlterAggregateRename {

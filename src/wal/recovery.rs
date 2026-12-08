@@ -385,6 +385,41 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                 }
             }
         }
+        // v2.59: aggregate DDL replay — rebuild/remove the registry
+        // entry under its exact key.
+        WalRecord::CreateAggregate {
+            key, sfunc, stype, finalfunc, initcond, arg_types, owner,
+            ordered_set, hypothetical, sort_types, combinefunc, serialfunc,
+            deserialfunc, finalfunc_modify, xmin,
+        } => {
+            if *xmin >= eng.txns.next_xid {
+                eng.txns.next_xid = *xmin + 1;
+            }
+            eng.db.aggregates.insert(
+                key.clone(),
+                crate::storage::AggDef {
+                    sfunc: sfunc.clone(),
+                    stype: stype.clone(),
+                    finalfunc: finalfunc.clone(),
+                    initcond: initcond.clone(),
+                    arg_types: arg_types.clone(),
+                    owner: owner.clone(),
+                    ordered_set: *ordered_set,
+                    hypothetical: *hypothetical,
+                    sort_types: sort_types.clone(),
+                    combinefunc: combinefunc.clone(),
+                    serialfunc: serialfunc.clone(),
+                    deserialfunc: deserialfunc.clone(),
+                    finalfunc_modify: *finalfunc_modify,
+                },
+            );
+        }
+        WalRecord::DropAggregate { key, xmax } => {
+            if *xmax >= eng.txns.next_xid {
+                eng.txns.next_xid = *xmax + 1;
+            }
+            eng.db.aggregates.remove(key);
+        }
         WalRecord::CreateOperator { name, defs, xmin } => {
             if *xmin >= eng.txns.next_xid {
                 eng.txns.next_xid = *xmin + 1;
@@ -450,7 +485,10 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
         // v2.04: publication records likewise.
         | WalRecord::CreatePublication { .. }
         | WalRecord::AlterPublication { .. }
-        | WalRecord::DropPublication { .. } => {}
+        | WalRecord::DropPublication { .. }
+        // v2.59: aggregate records likewise.
+        | WalRecord::CreateAggregate { .. }
+        | WalRecord::DropAggregate { .. } => {}
         // v0.13: replication slot records are applied here.
         WalRecord::ReplSlotCreate {
             name,
@@ -2079,6 +2117,37 @@ pub fn records_for_commit(
                     xmax: own,
                 });
                 // v1.91: no local increment (see CreateType arm note).
+            }
+            // v2.59: aggregate DDL is WAL-logged (RGSWAL42). CREATE
+            // reads the live registry entry under its key (absent =
+            // a later DROP in the same txn removed it; the drop is
+            // logged separately). DROP removes the key.
+            WriteOp::CreateAggregate { key, .. } => {
+                if let Some(d) = eng.db.aggregates.get(key) {
+                    out.push(WalRecord::CreateAggregate {
+                        key: key.clone(),
+                        sfunc: d.sfunc.clone(),
+                        stype: d.stype.clone(),
+                        finalfunc: d.finalfunc.clone(),
+                        initcond: d.initcond.clone(),
+                        arg_types: d.arg_types.clone(),
+                        owner: d.owner.clone(),
+                        ordered_set: d.ordered_set,
+                        hypothetical: d.hypothetical,
+                        sort_types: d.sort_types.clone(),
+                        combinefunc: d.combinefunc.clone(),
+                        serialfunc: d.serialfunc.clone(),
+                        deserialfunc: d.deserialfunc.clone(),
+                        finalfunc_modify: d.finalfunc_modify,
+                        xmin: own,
+                    });
+                }
+            }
+            WriteOp::DropAggregate { key, .. } => {
+                out.push(WalRecord::DropAggregate {
+                    key: key.clone(),
+                    xmax: own,
+                });
             }
             WriteOp::CreateOperator { name, .. } => {
                 if let Some(defs) = eng.db.operators.get(name) {

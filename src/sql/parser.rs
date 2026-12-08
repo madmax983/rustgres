@@ -9704,6 +9704,7 @@ impl Parser {
         let mut combinefunc = None;
         let mut serialfunc = None;
         let mut deserialfunc = None;
+        let mut finalfunc_modify = None;
         let mut hypothetical = false;
         loop {
             let key = self.expect_ident()?;
@@ -9777,6 +9778,7 @@ impl Parser {
                 "mstype" => mstype = Some(val),
                 "parallel" => parallel = Some(val),
                 "combinefunc" => combinefunc = Some(val),
+                "finalfunc_modify" => finalfunc_modify = Some(val),
                 "serialfunc" => serialfunc = Some(val),
                 "deserialfunc" => deserialfunc = Some(val),
                 // v2.41: old-style keys — BASETYPE names the single
@@ -9836,6 +9838,7 @@ impl Parser {
             combinefunc,
             serialfunc,
             deserialfunc,
+            finalfunc_modify,
         })
     }
 
@@ -15315,6 +15318,46 @@ impl Parser {
                 }
             }
             self.expect(Token::RParen, "')'")?;
+            // v2.59: PG19 parse_agg.c — in an aggregate with
+            // DISTINCT, ORDER BY expressions must appear in the
+            // argument list (42P10). The builtin aggregate path
+            // checks this inline; calls resolved at execution
+            // (user-defined aggregates, carried via the __agg_*
+            // markers below) need the same check here.
+            if agg_distinct {
+                if let Some(keys) = &agg_order_keys {
+                    let key_in_args = |k: &Expr| {
+                        let mut core = k;
+                        loop {
+                            match core {
+                                Expr::Func { name, args }
+                                    if args.len() == 1
+                                        && (name == "__wg_desc"
+                                            || name == "__wg_nf"
+                                            || name == "__wg_nl") =>
+                                {
+                                    core = &args[0];
+                                }
+                                // ORDER BY x USING <op>: the key
+                                // rides as __agg_using(key, 'op').
+                                Expr::Func { name, args }
+                                    if args.len() == 2 && name == "__agg_using" =>
+                                {
+                                    core = &args[0];
+                                }
+                                _ => break,
+                            }
+                        }
+                        args.iter().any(|a| a == core)
+                    };
+                    if !keys.iter().all(|k| key_in_args(k)) {
+                        return Err(SqlError {
+                            message: "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list".to_string(),
+                            code: "42P10",
+                        });
+                    }
+                }
+            }
             // v1.30: PG19 parse_func.c — WITHIN GROUP on something
             // that is not an ordered-set aggregate (42809). PG19
             // raises 42883 for unknown names because its catalog
@@ -15498,7 +15541,7 @@ impl Parser {
                     "first_value" => WindowFunc::FirstValue,
                     "last_value" => WindowFunc::LastValue,
                     "nth_value" => WindowFunc::NthValue,
-                    _ => {
+                    _ if is_builtin_fn(&name) => {
                         return Err(SqlError {
                             message: format!(
                                 "OVER specified, but {} is not a window function",
@@ -15507,6 +15550,12 @@ impl Parser {
                             code: "42883",
                         });
                     }
+                    // v2.59: an unresolvable name may be a
+                    // user-defined aggregate (the parser has no
+                    // catalog); carry it as a user window aggregate
+                    // and let execution resolve it (42883 if there
+                    // is no such aggregate, like PG).
+                    _ => WindowFunc::User(name.clone()),
                 };
                 let spec = self.parse_over_spec()?;
                 return Ok(Expr::Window {

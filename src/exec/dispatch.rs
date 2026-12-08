@@ -674,6 +674,7 @@ pub(crate) fn execute_inner(
             combinefunc,
             serialfunc,
             deserialfunc,
+            finalfunc_modify,
         } => exec_create_aggregate(
             eng,
             ctx,
@@ -694,6 +695,7 @@ pub(crate) fn execute_inner(
             combinefunc,
             serialfunc,
             deserialfunc,
+            finalfunc_modify,
         ),
         Stmt::AlterAggregateRename {
             name,

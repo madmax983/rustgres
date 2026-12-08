@@ -2050,7 +2050,18 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
                     )),
                 }
             }
-            Value::Int(i) => Ok(Value::Int(*i)),
+            // v2.59: an OID input renders as the type's NAME
+            // (regtypeout) — before, the raw number leaked into
+            // projections (`aggtranstype::regtype` -> `2281` instead
+            // of `internal`). Unknown OIDs keep the numeric value.
+            Value::Int(i) => Ok(match type_name_for_oid(&q.eng.db, *i) {
+                Some(n) => Value::text(n),
+                None => Value::Int(*i),
+            }),
+            Value::BigInt(i) => Ok(match type_name_for_oid(&q.eng.db, *i) {
+                Some(n) => Value::text(n),
+                None => Value::BigInt(*i),
+            }),
             other => Err(exec_err(
                 "42846",
                 format!("cannot cast type {} to regtype", other.type_name()),
@@ -2092,12 +2103,35 @@ pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value,
     eval_cast_composite_inner(q, v, name)
 }
 
+/// v2.59: reverse of type_oid_for_name for regtype output: the
+/// display name for a type OID, from the pg_type scan (which covers
+/// builtins and user types), plus the internal pseudo-type.
+pub(crate) fn type_name_for_oid(db: &Database, oid: i64) -> Option<String> {
+    if oid == 2281 {
+        return Some("internal".to_string());
+    }
+    let (_, rows) = crate::exec::catalog::pg_type_scan(db);
+    for r in rows {
+        if let (Value::Int(o), Value::Text(n)) = (&r.cells[0], &r.cells[1]) {
+            if *o == oid {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// v2.50: the OID a type name resolves to for regtype casts and the
 /// synthesized pg_type/pg_enum catalogs: builtin types use their real
 /// pg_type OID; user types (composite/domain/range/enum) use the
 /// catalog name hash, the same scheme as `catalog::name_oid`.
 pub(crate) fn type_oid_for_name(db: &Database, raw: &str) -> Option<u32> {
     let name = raw.rsplit('.').next().unwrap_or(raw);
+    // v2.59: the internal pseudo-type (PG19 pg_type oid 2281) has no
+    // ColType; regtypein resolves it by name.
+    if name.eq_ignore_ascii_case("internal") {
+        return Some(2281);
+    }
     // v2.54: trailing `[]` groups (PG19 regtypein): each wraps one
     // array level, but PG has a single array type per element type,
     // so any positive number of `[]`s resolves to the same OID.
@@ -3328,7 +3362,16 @@ pub(crate) fn eval_regproc_cast(q: &mut Q, v: &Value) -> Result<Value, ExecError
         Value::SmallInt(i) => Ok(Value::text(regproc_display(q, *i as u32))),
         Value::Text(s) => {
             let name = s.trim_matches('"');
-            if q.eng.db.functions.contains_key(name) || name == "suppress_redundant_updates_trigger"
+            // v2.59: aggregate names resolve as regproc too (PG19
+            // regprocin looks up pg_proc, where aggregates live).
+            if q.eng.db.functions.contains_key(name)
+                || q.eng.db.aggregates.contains_key(name)
+                || q.eng
+                    .db
+                    .aggregates
+                    .keys()
+                    .any(|k| k.split('\u{1}').next().unwrap_or(k) == name)
+                || name == "suppress_redundant_updates_trigger"
             {
                 Ok(Value::text(name.to_string()))
             } else if name.chars().all(|c| c.is_ascii_digit()) {

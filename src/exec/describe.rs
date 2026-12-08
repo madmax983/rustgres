@@ -549,6 +549,7 @@ pub(crate) fn from_schema_item(
                     | "pg_collation"
                     | "pg_enum"
                     | "pg_type"
+                    | "pg_aggregate"
             ) && eng.db.find_table(name, snap, &[own], session).is_none()
             {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
@@ -558,6 +559,7 @@ pub(crate) fn from_schema_item(
                     }
                     "pg_database" => (pg_database_schema(), Vec::new()),
                     "pg_collation" => (pg_collation_schema(), Vec::new()),
+                    "pg_aggregate" => (pg_aggregate_schema(), Vec::new()),
                     "pg_enum" => (pg_enum_schema(), Vec::new()),
                     "pg_type" => (pg_type_schema(), Vec::new()),
                     "pg_namespace" => pg_namespace_scan(&eng.db),
@@ -1680,6 +1682,7 @@ pub(crate) fn expr_col_name_strength(e: &Expr) -> (String, u8) {
                 crate::sql::WindowFunc::FirstValue => "first_value".to_string(),
                 crate::sql::WindowFunc::LastValue => "last_value".to_string(),
                 crate::sql::WindowFunc::NthValue => "nth_value".to_string(),
+                crate::sql::WindowFunc::User(n) => n.clone(),
             },
             2,
         ),
@@ -1871,6 +1874,13 @@ pub(crate) fn expr_type(
                 // v2.34: `::oid` rides the named path (v2.15) so its
                 // result type is oid; regprocedure likewise.
                 "oid" => return Ok(ColType::Oid),
+                // v2.59: regtype/regproc/regclass casts ride the named
+                // path too (eval_cast_named handles them since v2.50);
+                // without these arms any `x::regtype` in a projection
+                // died 42704 at describe time.
+                "regtype" => return Ok(ColType::Oid),
+                "regproc" => return Ok(ColType::Regproc),
+                "regclass" => return Ok(ColType::Regclass),
                 "regprocedure" => return Ok(ColType::Regprocedure),
                 "regnamespace" => return Ok(ColType::Regnamespace),
                 _ => {}
@@ -2428,6 +2438,26 @@ pub(crate) fn window_result_type(
             let arg = args.first();
             let arg2 = args.get(1);
             agg_result_type(eng, snap, own, session, schemas, outer, ctes, *f, arg, arg2)
+        }
+        // v2.59: user aggregate as window function — the result type
+        // is the final function's return, else the state type.
+        WindowFunc::User(n) => {
+            if let Some(def) = crate::exec::find_user_agg(&eng.db, n) {
+                if let Some(ff) = &def.finalfunc {
+                    let base = ff.rsplit('.').next().unwrap_or(ff);
+                    if let Some(defs) = eng.db.functions.get(base) {
+                        if let Some(d) = defs.iter().find(|d| !d.is_procedure) {
+                            if let Ok(ct) = crate::sql::coltype_by_name(&d.ret_type) {
+                                return Ok(ct);
+                            }
+                        }
+                    }
+                }
+                if let Ok(ct) = crate::sql::coltype_by_name(&def.stype) {
+                    return Ok(ct);
+                }
+            }
+            Ok(ColType::Text)
         }
     }
 }

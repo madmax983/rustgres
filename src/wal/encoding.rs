@@ -1246,6 +1246,70 @@ impl Enc {
                 }
                 self.u64(*xmin);
             }
+            // v2.59 (RGSWAL42): user-aggregate DDL (tags 36/37).
+            WalRecord::CreateAggregate {
+                key,
+                sfunc,
+                stype,
+                finalfunc,
+                initcond,
+                arg_types,
+                owner,
+                ordered_set,
+                hypothetical,
+                sort_types,
+                combinefunc,
+                serialfunc,
+                deserialfunc,
+                finalfunc_modify,
+                xmin,
+            } => {
+                self.u8(36);
+                self.str(key);
+                self.str(sfunc);
+                self.str(stype);
+                match finalfunc {
+                    Some(v) => {
+                        self.u8(1);
+                        self.str(v);
+                    }
+                    None => self.u8(0),
+                }
+                match initcond {
+                    Some(v) => {
+                        self.u8(1);
+                        self.str(v);
+                    }
+                    None => self.u8(0),
+                }
+                self.u32(arg_types.len() as u32);
+                for t in arg_types {
+                    self.str(t);
+                }
+                self.str(owner);
+                self.u8(if *ordered_set { 1 } else { 0 });
+                self.u8(if *hypothetical { 1 } else { 0 });
+                self.u32(sort_types.len() as u32);
+                for t in sort_types {
+                    self.str(t);
+                }
+                for o in [combinefunc, serialfunc, deserialfunc] {
+                    match o {
+                        Some(v) => {
+                            self.u8(1);
+                            self.str(v);
+                        }
+                        None => self.u8(0),
+                    }
+                }
+                self.u8(*finalfunc_modify);
+                self.u64(*xmin);
+            }
+            WalRecord::DropAggregate { key, xmax } => {
+                self.u8(37);
+                self.str(key);
+                self.u64(*xmax);
+            }
             WalRecord::CreateSequence { name, seq, xmin } => {
                 self.u8(10);
                 self.str(name);
@@ -3147,6 +3211,74 @@ impl<'a> Dec<'a> {
                     def,
                     xmin,
                 })
+            }
+            // v2.59 (RGSWAL42): user-aggregate DDL.
+            36 => {
+                let key = self.str()?;
+                let sfunc = self.str()?;
+                let stype = self.str()?;
+                let finalfunc = if self.u8()? != 0 {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let initcond = if self.u8()? != 0 {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let n = self.u32()? as usize;
+                let mut arg_types = Vec::with_capacity(n);
+                for _ in 0..n {
+                    arg_types.push(self.str()?);
+                }
+                let owner = self.str()?;
+                let ordered_set = self.u8()? != 0;
+                let hypothetical = self.u8()? != 0;
+                let n = self.u32()? as usize;
+                let mut sort_types = Vec::with_capacity(n);
+                for _ in 0..n {
+                    sort_types.push(self.str()?);
+                }
+                let combinefunc = if self.u8()? != 0 {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let serialfunc = if self.u8()? != 0 {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let deserialfunc = if self.u8()? != 0 {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let finalfunc_modify = self.u8()?;
+                let xmin = self.u64()?;
+                Ok(WalRecord::CreateAggregate {
+                    key,
+                    sfunc,
+                    stype,
+                    finalfunc,
+                    initcond,
+                    arg_types,
+                    owner,
+                    ordered_set,
+                    hypothetical,
+                    sort_types,
+                    combinefunc,
+                    serialfunc,
+                    deserialfunc,
+                    finalfunc_modify,
+                    xmin,
+                })
+            }
+            37 => {
+                let key = self.str()?;
+                let xmax = self.u64()?;
+                Ok(WalRecord::DropAggregate { key, xmax })
             }
             t => Err(self.err(&format!("unknown record tag {}", t))),
         }

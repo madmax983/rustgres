@@ -388,6 +388,9 @@ pub(crate) fn check_window_arity(func: &WindowFunc, n: usize) -> Result<(), Exec
         WindowFunc::FirstValue | WindowFunc::LastValue => n == 1,
         WindowFunc::NthValue => n == 2,
         WindowFunc::Agg(f) => check_agg_window_arity(f, n),
+        // v2.59: user aggregates take their declared arity, checked
+        // against the registry at execution.
+        WindowFunc::User(_) => true,
     };
     if !ok {
         return Err(exec_err(
@@ -495,6 +498,7 @@ pub(crate) fn window_func_name(func: &WindowFunc) -> String {
         WindowFunc::LastValue => "last_value".to_string(),
         WindowFunc::NthValue => "nth_value".to_string(),
         WindowFunc::Agg(f) => f.name().to_string(),
+        WindowFunc::User(n) => n.clone(),
     }
 }
 
@@ -2161,6 +2165,11 @@ pub(crate) fn gather_window_inputs_plain(
                 for (ai, a) in spec.args.iter().enumerate() {
                     if lazy0 && ai == 0 {
                         av.push(Value::Null);
+                    } else if matches!(a, Expr::Func { name: mn, args: ma } if mn == "__agg_star" && ma.is_empty())
+                    {
+                        // v2.59: `agg(*)` marker — a dummy value;
+                        // the fold of a (*) aggregate ignores it.
+                        av.push(Value::Int(1));
                     } else {
                         av.push(eval_expr(q, &scopes, a)?);
                     }
@@ -2212,6 +2221,10 @@ pub(crate) fn gather_window_inputs_plain(
             for (ai, a) in spec.args.iter().enumerate() {
                 if lazy0 && ai == 0 {
                     av.push(Value::Null);
+                } else if matches!(a, Expr::Func { name: mn, args: ma } if mn == "__agg_star" && ma.is_empty())
+                {
+                    // v2.59: `agg(*)` marker dummy (see above).
+                    av.push(Value::Int(1));
                 } else {
                     av.push(eval_expr(q, &scopes, a)?);
                 }
@@ -2351,6 +2364,13 @@ pub(crate) fn gather_window_inputs_grouped(
                 };
                 let mut av = Vec::with_capacity(spec.args.len());
                 for a in &spec.args {
+                    // v2.59: `agg(*)` marker dummy (see the plain
+                    // gather above).
+                    if matches!(a, Expr::Func { name: mn, args: ma } if mn == "__agg_star" && ma.is_empty())
+                    {
+                        av.push(Value::Int(1));
+                        continue;
+                    }
                     av.push(eval_grouped(
                         q, outer, gscope, schema, rows, idxs, key_vals, group_by, a,
                     )?);
@@ -3279,6 +3299,37 @@ pub(crate) fn compute_partition(
                     }
                     out[j] = eval_window_agg(*f, &vals, array_input)?;
                 }
+            }
+        }
+        // v2.59: user-defined aggregate as a window function — fold
+        // the frame's pre-evaluated argument tuples through the
+        // aggregate's transition/final functions per row.
+        WindowFunc::User(name) => {
+            if find_user_agg(&q.eng.db, name).is_none() {
+                return Err(exec_err(
+                    "42883",
+                    format!("function {}() does not exist", name),
+                ));
+            }
+            for j in 0..n {
+                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
+                let mut tuples: Vec<Vec<Value>> = Vec::new();
+                if s <= e {
+                    for p in s..=e {
+                        if spec.filter.is_some()
+                            && !input.filter_vals.get(idxs[p]).copied().unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        if !matches!(spec.exclusion, FrameExclusion::NoOthers)
+                            && frame_excluded(&spec.exclusion, &peer_id, j, p)
+                        {
+                            continue;
+                        }
+                        tuples.push(input.arg_vals.get(idxs[p]).cloned().unwrap_or_default());
+                    }
+                }
+                out[j] = eval_user_agg_values(q, name, &tuples, spec.distinct)?;
             }
         }
     }

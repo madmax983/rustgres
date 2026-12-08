@@ -5761,6 +5761,7 @@ pub(crate) fn exec_create_aggregate(
     combinefunc: &Option<String>,
     serialfunc: &Option<String>,
     deserialfunc: &Option<String>,
+    finalfunc_modify: &Option<String>,
 ) -> Result<ExecResult, ExecError> {
     let _ = msfunc;
     // v2.41: PG19 writes array types in pg_proc with the internal
@@ -6479,6 +6480,8 @@ pub(crate) fn exec_create_aggregate(
             format!("function {} does not exist", sfunc),
         ));
     }
+    // v2.59: capture the replaced entry for the WAL/undo op below.
+    let prev_agg = eng.db.aggregates.get(&key).cloned();
     eng.db.aggregates.insert(
         key.clone(),
         crate::storage::AggDef {
@@ -6491,8 +6494,28 @@ pub(crate) fn exec_create_aggregate(
             ordered_set,
             hypothetical,
             sort_types: sort_types.to_vec(),
+            // v2.59: catalog fidelity for pg_aggregate.
+            combinefunc: combinefunc.clone(),
+            serialfunc: serialfunc.clone(),
+            deserialfunc: deserialfunc.clone(),
+            finalfunc_modify: match finalfunc_modify
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("shareable") => b's',
+                Some("read_write") => b'w',
+                _ => b'r',
+            },
         },
     );
+    // v2.59: WAL-log the aggregate definition (RGSWAL42) — before
+    // v2.59 aggregates were checkpoint-only and a crash restart
+    // forgot them (the FDW-registry durability class).
+    ctx.writes.push(WriteOp::CreateAggregate {
+        key: key.clone(),
+        prev: prev_agg,
+    });
     // v1.96: record routine ownership like functions (shared map).
     if !eng.db.fn_owners.contains_key(&key) {
         let prev_fn = eng.db.fn_acls.clone();
@@ -6595,7 +6618,16 @@ pub(crate) fn exec_alter_aggregate_rename(
         }
     }
     let def = eng.db.aggregates.remove(&found).unwrap();
-    eng.db.aggregates.insert(new_key, def);
+    eng.db.aggregates.insert(new_key.clone(), def.clone());
+    // v2.59: WAL-log the rename as DROP+CREATE (RGSWAL42).
+    ctx.writes.push(WriteOp::DropAggregate {
+        key: found.clone(),
+        prev: Some(def.clone()),
+    });
+    ctx.writes.push(WriteOp::CreateAggregate {
+        key: new_key,
+        prev: None,
+    });
     Ok(ExecResult::Command {
         tag: "ALTER AGGREGATE".to_string(),
     })
@@ -6708,11 +6740,19 @@ pub(crate) fn exec_drop_aggregate(
             ));
         }
     }
-    if eng.db.aggregates.remove(&key).is_none() && !if_exists {
+    let dropped_agg = eng.db.aggregates.remove(&key);
+    if dropped_agg.is_none() && !if_exists {
         return Err(exec_err(
             "42883",
             format!("function {} does not exist", name),
         ));
+    }
+    // v2.59: WAL-log the drop (RGSWAL42).
+    if dropped_agg.is_some() {
+        ctx.writes.push(WriteOp::DropAggregate {
+            key: key.clone(),
+            prev: dropped_agg,
+        });
     }
     // v1.96: clean the shared owner/ACL records for the aggregate.
     if eng.db.fn_owners.contains_key(&key) || eng.db.fn_acls.contains_key(&key) {

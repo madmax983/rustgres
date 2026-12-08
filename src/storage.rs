@@ -6392,6 +6392,15 @@ pub struct AggDef {
     /// call sites re-derive the sort keys from the call itself.
     #[allow(dead_code)]
     pub sort_types: Vec<String>,
+    /// v2.59: combine/serialize/deserialize functions and the
+    /// FINALFUNC_MODIFY code (pg_aggregate.aggcombinefn/aggserialfn/
+    /// aggdeserialfn/aggfinalmodify: b'r' read-only default, b's'
+    /// shareable, b'w' read-write). Before v2.59 these were validated
+    /// at CREATE and discarded, so pg_aggregate could not be served.
+    pub combinefunc: Option<String>,
+    pub serialfunc: Option<String>,
+    pub deserialfunc: Option<String>,
+    pub finalfunc_modify: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -10375,6 +10384,18 @@ pub enum WriteOp {
         name: String,
         prev: Vec<OperDef>,
     },
+    // --- v2.59: CREATE/DROP AGGREGATE. Aggregates live in
+    // `Database::aggregates` keyed by registry key; the op carries the
+    // previous entry under that key so undo restores it exactly.
+    // Committed DDL is WAL-logged (RGSWAL42) and checkpointed.
+    CreateAggregate {
+        key: String,
+        prev: Option<AggDef>,
+    },
+    DropAggregate {
+        key: String,
+        prev: Option<AggDef>,
+    },
     DropOperator {
         name: String,
         prev: Vec<OperDef>,
@@ -10818,6 +10839,16 @@ pub fn undo_write_op(eng: &mut Engine, owns: &[u64], op: &WriteOp) {
                     .push(f.clone());
             }
             None => {}
+        },
+        // --- v2.59: aggregate DDL undos.
+        WriteOp::CreateAggregate { key, prev } | WriteOp::DropAggregate { key, prev } => match prev
+        {
+            Some(d) => {
+                eng.db.aggregates.insert(key.clone(), d.clone());
+            }
+            None => {
+                eng.db.aggregates.remove(key);
+            }
         },
         WriteOp::CreateOperator { name, prev } | WriteOp::DropOperator { name, prev } => {
             if prev.is_empty() {

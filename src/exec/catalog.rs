@@ -289,6 +289,8 @@ pub(crate) fn pg_class_scan(
         ("pg_depend", 2608),
         ("pg_largeobject", 2613),
         ("pg_largeobject_metadata", 2995),
+        // v2.59: pg_aggregate's own pg_class row (PG19 oid 2600).
+        ("pg_aggregate", 2600),
     ] {
         if !rows
             .iter()
@@ -5546,6 +5548,113 @@ pub(crate) fn pg_shdepend_scan(
     }
     // v2.47: policy -> role shared dependencies ('r').
     rows.extend(pg_shdepend_policy_rows(db, snap, own, session));
+    (schema, rows)
+}
+
+/// v2.59: pg_aggregate (PG19 pg_aggregate.dat column order). Rows are
+/// the USER aggregates from the registry (builtins are served by the
+/// AggFunc machinery and are not materialized here — the suites that
+/// read pg_aggregate filter to user aggregates by aggfnoid).
+/// regproc columns ride as display text (this engine's regproc
+/// representation); a missing function renders `-` (OID 0 in PG).
+pub(crate) fn pg_aggregate_schema() -> Vec<QCol> {
+    [
+        ("oid", ColType::Int),
+        ("aggfnoid", ColType::Regproc),
+        ("aggkind", ColType::SingleChar),
+        ("aggnumdirectargs", ColType::SmallInt),
+        ("aggtransfn", ColType::Regproc),
+        ("aggfinalfn", ColType::Regproc),
+        ("aggcombinefn", ColType::Regproc),
+        ("aggserialfn", ColType::Regproc),
+        ("aggdeserialfn", ColType::Regproc),
+        ("aggmtransfn", ColType::Regproc),
+        ("aggminvtransfn", ColType::Regproc),
+        ("aggfinalextra", ColType::Bool),
+        ("aggmfinalextra", ColType::Bool),
+        ("aggfinalmodify", ColType::SingleChar),
+        ("aggmfinalmodify", ColType::SingleChar),
+        ("aggsortop", ColType::Int),
+        ("aggtranstype", ColType::Oid),
+        ("aggtransspace", ColType::Int),
+        ("aggmtranstype", ColType::Oid),
+        ("aggmtransspace", ColType::Int),
+        ("agginitval", ColType::Text),
+        ("aggminitval", ColType::Text),
+    ]
+    .into_iter()
+    .map(|(n, ty)| qcol("pg_aggregate", n, ty))
+    .collect()
+}
+
+pub(crate) fn pg_aggregate_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
+    let schema = pg_aggregate_schema();
+    let mut keys: Vec<&String> = db.aggregates.keys().collect();
+    keys.sort();
+    let mut rows = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let a = &db.aggregates[*key];
+        let bare = key
+            .split('\u{1}')
+            .next()
+            .unwrap_or(key)
+            .rsplit('.')
+            .next()
+            .unwrap_or(key)
+            .to_string();
+        let rp = |o: &Option<String>| -> Value {
+            match o {
+                Some(s) => Value::text(s.rsplit('.').next().unwrap_or(s).to_string()),
+                None => Value::text("-"),
+            }
+        };
+        let kind = if a.hypothetical {
+            b'h'
+        } else if a.ordered_set {
+            b'o'
+        } else {
+            b'n'
+        };
+        let ndirect = a.arg_types.iter().filter(|t| t.as_str() != "*").count() as i64;
+        let transtype = if a.stype.eq_ignore_ascii_case("internal") {
+            2281 // PG19 pg_type oid for the internal pseudo-type.
+        } else {
+            crate::exec::type_oid_for_name(db, &a.stype)
+                .map(|o| o as i64)
+                .unwrap_or(0)
+        };
+        let cells = vec![
+            Value::Int(50000 + i as i64),
+            Value::text(bare),
+            Value::SingleChar(kind),
+            Value::SmallInt(ndirect as i16),
+            Value::text(a.sfunc.rsplit('.').next().unwrap_or(&a.sfunc).to_string()),
+            rp(&a.finalfunc),
+            rp(&a.combinefunc),
+            rp(&a.serialfunc),
+            rp(&a.deserialfunc),
+            Value::text("-"),
+            Value::text("-"),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::SingleChar(a.finalfunc_modify),
+            Value::SingleChar(b'r'),
+            Value::Int(0),
+            Value::Int(transtype),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            a.initcond
+                .as_ref()
+                .map(|s| Value::text(s.clone()))
+                .unwrap_or(Value::Null),
+            Value::Null,
+        ];
+        rows.push(QRow {
+            cells: Row::new(cells),
+            prov: Vec::new(),
+        });
+    }
     (schema, rows)
 }
 

@@ -5975,6 +5975,9 @@ fn auto_vacuum(engine: &mut Engine, writes: &[WriteOp]) {
             // versions to reap.
             | WriteOp::CreateFunction { .. }
             | WriteOp::DropFunction { .. }
+            // v2.59: aggregate DDL likewise.
+            | WriteOp::CreateAggregate { .. }
+            | WriteOp::DropAggregate { .. }
             | WriteOp::CreateOperator { .. }
             | WriteOp::DropOperator { .. }
             // v1.38: cast DDL likewise leaves no dead row versions.

@@ -4903,6 +4903,87 @@ pub(crate) fn eval_user_agg(
     Ok(state)
 }
 
+/// v2.59: fold a user aggregate over PRE-EVALUATED argument tuples
+/// (the window path: WindowInput already evaluated every row's
+/// arguments). Mirrors eval_user_agg's fold semantics — INITCOND,
+/// strict-sfunc NULL skipping with pristine first-input adoption,
+/// DISTINCT dedupe, FINALFUNC — without re-evaluating expressions.
+pub(crate) fn eval_user_agg_values(
+    q: &mut Q,
+    name: &str,
+    tuples: &[Vec<Value>],
+    distinct: bool,
+) -> Result<Value, ExecError> {
+    let def = find_user_agg(&q.eng.db, name)
+        .ok_or_else(|| exec_err("42883", format!("function {}() does not exist", name)))?;
+    let sfunc_base = def.sfunc.rsplit('.').next().unwrap_or(&def.sfunc);
+    let sfunc_strict = q
+        .eng
+        .db
+        .functions
+        .get(&def.sfunc)
+        .or_else(|| q.eng.db.functions.get(sfunc_base))
+        .map(|defs| defs.iter().filter(|d| !d.is_procedure).any(|d| d.strict))
+        .unwrap_or(false);
+    let stype_is_array = def.stype.ends_with("[]")
+        || matches!(def.stype.as_str(), "anyarray" | "anycompatiblearray");
+    let mut state: Value = match &def.initcond {
+        Some(ic) => {
+            if stype_is_array && ic.trim_start().starts_with('{') {
+                let av = parse_array_literal(ic, crate::storage::ArrayElem::Text)?;
+                let v = Value::Array(Box::new(av));
+                coerce_to_type_name(q, &v, &def.stype).unwrap_or(v)
+            } else {
+                let e = crate::sql::parse_expr_str(ic)
+                    .map_err(|se| exec_err("42601", se.message.clone()))?;
+                let v = eval_expr(q, &[], &e)?;
+                coerce_to_type_name(q, &v, &def.stype).unwrap_or(v)
+            }
+        }
+        None => Value::Null,
+    };
+    let mut pristine = def.initcond.is_none();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    // v2.59: a (*) aggregate's transition runs on the state alone,
+    // once per row — the gathered argument values are dummies.
+    let star = def.arg_types.iter().all(|a| a == "*") && !def.arg_types.is_empty();
+    for vals in tuples {
+        let vals: &[Value] = if star { &[] } else { vals };
+        if distinct {
+            let mut k: Vec<u8> = Vec::new();
+            for v in vals {
+                value_key(v, &mut k);
+            }
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+        }
+        if sfunc_strict {
+            if vals.iter().any(|v| *v == Value::Null) {
+                continue;
+            }
+            if state == Value::Null {
+                if pristine && vals.len() == 1 {
+                    state = coerce_to_type_name(q, &vals[0], &def.stype).unwrap_or(vals[0].clone());
+                    pristine = false;
+                }
+                continue;
+            }
+        }
+        state = agg_transition_multi(q, &[], &def, state, vals)?;
+        pristine = false;
+    }
+    if let Some(ff) = &def.finalfunc {
+        let call = Expr::Func {
+            name: ff.clone(),
+            args: vec![value_literal_expr(&state)],
+        };
+        return eval_expr(q, &[], &call);
+    }
+    Ok(state)
+}
+
 /// One transition step: SFUNC(state, value). Known builtin transition
 /// functions (int4pl & friends) are evaluated arithmetically; user
 /// functions go through the normal call path.

@@ -417,6 +417,35 @@ pub enum WalRecord {
         name: String,
         xmax: u64,
     },
+    // --- v2.59 (RGSWAL42): user-aggregate DDL. Before v2.59 aggregates
+    // were checkpoint-only (CHKPT v22), so a crash restart between
+    // checkpoints forgot every CREATE AGGREGATE while WAL-logged
+    // functions/tables survived — the schedule runner's restart-on-wedge
+    // turned that into 45 phantom "function does not exist" failures in
+    // the aggregates suite. CREATE carries the full AggDef image under
+    // its registry key (name or name\u{1}sig composite); DROP removes
+    // exactly that key. RENAME stages as DROP+CREATE.
+    CreateAggregate {
+        key: String,
+        sfunc: String,
+        stype: String,
+        finalfunc: Option<String>,
+        initcond: Option<String>,
+        arg_types: Vec<String>,
+        owner: String,
+        ordered_set: bool,
+        hypothetical: bool,
+        sort_types: Vec<String>,
+        combinefunc: Option<String>,
+        serialfunc: Option<String>,
+        deserialfunc: Option<String>,
+        finalfunc_modify: u8,
+        xmin: u64,
+    },
+    DropAggregate {
+        key: String,
+        xmax: u64,
+    },
 }
 
 /// v2.04: plain-data form of a `Publication` for WAL records and
