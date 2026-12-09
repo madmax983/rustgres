@@ -789,7 +789,47 @@ pub(crate) fn canonical_line(s: &str) -> Option<String> {
     Some(line_to_text(&parse_line(s)?))
 }
 
+/// v2.58 geo types have no dedicated `Value` variant (unlike
+/// `Numeric`): every row's stored text and every literal `::lseg`/
+/// `::line`/etc. cast runs through `geo_input` to validate + canonicalize
+/// it. A `WHERE`/`ORDER BY` expression with a geometry literal operand
+/// (the common case: comparing/measuring against a fixed reference
+/// shape) re-runs this parse-then-reformat on that *same* literal text
+/// once per row, since the tree-walking evaluator has no constant
+/// folding. `geo_input` is a pure function of `(ty, s)`, so a
+/// thread-local cache keyed on that pair -- same pattern as
+/// `regex::compile_opts`'s `REGEX_CACHE` -- turns the repeat calls into
+/// a clone of the first call's result. Bounded like the regex cache
+/// (32 entries): only successful canonicalizations are cached, so an
+/// invalid literal still re-reports the same error on every call.
+const GEO_INPUT_CACHE_CAP: usize = 32;
+
+thread_local! {
+    static GEO_INPUT_CACHE: std::cell::RefCell<std::collections::HashMap<(u8, String), String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn geo_cache_tag(ty: ColType) -> Option<u8> {
+    Some(match ty {
+        ColType::Point => 0,
+        ColType::BoxGeo => 1,
+        ColType::Circle => 2,
+        ColType::Polygon => 3,
+        ColType::Lseg => 4,
+        ColType::PathGeo => 5,
+        ColType::Line => 6,
+        _ => return None,
+    })
+}
+
 pub(crate) fn geo_input(ty: ColType, s: &str) -> Result<String, ExecError> {
+    let tag = geo_cache_tag(ty);
+    let cache_key = tag.map(|t| (t, s.to_string()));
+    if let Some(key) = &cache_key
+        && let Some(hit) = GEO_INPUT_CACHE.with(|c| c.borrow().get(key).cloned())
+    {
+        return Ok(hit);
+    }
     // PG19 float8in: a numeric token that overflows float8 is
     // 22003 ("<tok>" is out of range for type double precision),
     // distinct from a syntax error; literal infinity is accepted.
@@ -822,12 +862,22 @@ pub(crate) fn geo_input(ty: ColType, s: &str) -> Result<String, ExecError> {
         ColType::Line => ("line", canonical_line(s)),
         _ => return Ok(s.to_string()),
     };
-    canon.ok_or_else(|| {
+    let canon = canon.ok_or_else(|| {
         exec_err(
             "22P02",
             format!("invalid input syntax for type {}: \"{}\"", name, s),
         )
-    })
+    })?;
+    if let Some(key) = cache_key {
+        GEO_INPUT_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= GEO_INPUT_CACHE_CAP {
+                c.clear();
+            }
+            c.insert(key, canon.clone());
+        });
+    }
+    Ok(canon)
 }
 
 fn f64_arg(v: &Value) -> Option<f64> {
