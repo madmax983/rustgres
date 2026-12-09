@@ -3642,6 +3642,10 @@ fn is_generic_guc(name: &str) -> bool {
             | "timezone"
             | "search_path"
             | "default_table_access_method"
+            // v2.60: the text-search default configuration GUC
+            // (PG19 guc_tables: a regconfig-valued string GUC whose
+            // value the executor reads via the installed snapshot).
+            | "default_text_search_config"
             // v2.54: PG19 developer GUC (boot val off); the
             // alter_table suite SHOWs it.
             | "allow_system_table_mods"
@@ -4462,6 +4466,12 @@ fn validate_generic_guc(name: &str, value: &str) -> Result<String, ExecError> {
         // v1.81: PG19 string GUCs; accepted without catalog validation
         // (like v1.07 `lc_numeric`).
         "timezone" | "search_path" => Ok(value.to_string()),
+        // v2.60: default_text_search_config is a regconfig-valued
+        // string GUC; PG validates the name against pg_ts_config at
+        // SET time (42704 for a missing config) — the executor's
+        // registry resolver raises the same error at use time, and
+        // the stored value is the name as written.
+        "default_text_search_config" => Ok(value.to_string()),
         // v1.81: PG19 validates `default_table_access_method` against
         // registered TABLE AMs at SET time (empty / unknown rejected;
         // the only table AM here is `heap`).

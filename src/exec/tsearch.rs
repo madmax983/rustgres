@@ -1157,7 +1157,11 @@ pub(crate) fn tsquery_phrase(
 // ---------------------------------------------------------------------------
 
 /// PG's legacy CRC32 (init/final XOR 0xFFFFFFFF) over the operand
-/// bytes, as stored in QueryOperand.valcrc.
+/// bytes, as stored in QueryOperand.valcrc. NOTE: PG's
+/// COMP_LEGACY_CRC32 drives the (reflected) pg_crc32_table with the
+/// MSB-first Sarwate update -- index from the TOP byte, shift LEFT --
+/// a historical hybrid that is NOT zlib crc32. Verified against real
+/// PG19 tsquery_cmp orderings (sky > foo > bar, dog > cat, ...).
 fn legacy_crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (i, e) in table.iter_mut().enumerate() {
@@ -1173,7 +1177,7 @@ fn legacy_crc32(data: &[u8]) -> u32 {
     }
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
-        crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        crc = table[(((crc >> 24) ^ byte as u32) & 0xFF) as usize] ^ (crc << 8);
     }
     crc ^ 0xFFFF_FFFF
 }
@@ -1190,7 +1194,9 @@ fn tsquery_varsize(q: &TsQueryVal) -> usize {
             }
         }
     }
-    let mut sz = 4 + 8 * q.root.as_ref().map(|r| r.numnode() as usize).unwrap_or(0);
+    // PG VARSIZE: varlena header (4) + size field (4) + 12 bytes
+    // per QueryItem (the QueryItem union) + operand cstrings.
+    let mut sz = 8 + 12 * q.root.as_ref().map(|r| r.numnode() as usize).unwrap_or(0);
     if let Some(r) = &q.root {
         walk(r, &mut sz);
     }
@@ -1222,7 +1228,7 @@ fn qt_node_compare(a: &TsQueryNode, b: &TsQueryNode) -> Ordering {
     }
     match (a, b) {
         (TsQueryNode::Val { text: at, .. }, TsQueryNode::Val { text: bt, .. }) => {
-            match legacy_crc32(at.as_bytes()).cmp(&legacy_crc32(bt.as_bytes())) {
+            match (legacy_crc32(at.as_bytes()) as i32).cmp(&(legacy_crc32(bt.as_bytes()) as i32)) {
                 Ordering::Equal => ts_cmp_str(at.as_bytes(), bt.as_bytes()),
                 o => o.reverse(),
             }
@@ -1233,7 +1239,10 @@ fn qt_node_compare(a: &TsQueryNode, b: &TsQueryNode) -> Ordering {
                 Ordering::Equal => {}
                 o => return o.reverse(),
             }
-            // Children in polish order: right subtree first.
+            // QT2QTN: child[0] is the RIGHT subtree (findoprnd
+            // places the RIGHT argument first in polish order);
+            // QTNodeCompare visits children in array order, so the
+            // RIGHT subtree is compared first.
             let (al, ar) = binary_children(a);
             let (bl, br) = binary_children(b);
             match qt_node_compare(ar, br) {
@@ -1542,27 +1551,66 @@ pub(crate) fn ts_match(v: &TsVectorVal, q: &TsQueryVal) -> bool {
 // ts_parse.c, wparser_def.c — an approximation of the default parser)
 // ---------------------------------------------------------------------------
 
-/// The two configurations this engine implements. Any other name is a
-/// 42704 error at the call site (PG's "text search configuration ...
-/// does not exist").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum TsConfig {
-    English,
-    Simple,
+/// v2.60: a resolved text-search configuration (name + the
+/// executable per-token-type dictionary chains in
+/// `exec::tsdict::TsCfg`). Before v2.60 this was a two-variant enum
+/// (english/simple); user configurations created by CREATE TEXT
+/// SEARCH CONFIGURATION now resolve through the registry into the
+/// same shape. `TsConfig::english()` / `TsConfig::simple()` build
+/// the builtins; the registry path wraps a tsdict::TsCfg directly.
+#[derive(Clone)]
+pub(crate) struct TsConfig {
+    pub(crate) name: String,
+    pub(crate) cfg: std::rc::Rc<super::tsdict::TsCfg>,
 }
 
 impl TsConfig {
-    /// Resolve a configuration name (PG accepts the bare name or a
-    /// schema-qualified `pg_catalog.<name>`, case-insensitively).
+    pub(crate) fn english() -> TsConfig {
+        TsConfig {
+            name: "english".to_string(),
+            cfg: std::rc::Rc::new(super::tsdict::builtin_cfg("english").unwrap()),
+        }
+    }
+    pub(crate) fn simple() -> TsConfig {
+        TsConfig {
+            name: "simple".to_string(),
+            cfg: std::rc::Rc::new(super::tsdict::builtin_cfg("simple").unwrap()),
+        }
+    }
+    pub(crate) fn from_resolved(cfg: super::tsdict::TsCfg) -> TsConfig {
+        TsConfig {
+            name: cfg.name.clone(),
+            cfg: std::rc::Rc::new(cfg),
+        }
+    }
+    pub(crate) fn is_simple(&self) -> bool {
+        self.name == "simple"
+    }
+    /// Resolve a BUILTIN configuration name (PG accepts the bare
+    /// name or a schema-qualified `pg_catalog.<name>`,
+    /// case-insensitively). User configurations resolve through
+    /// the registry (tsdict::resolve_config) in the db-aware
+    /// dispatch; this fallback serves catalog-free contexts.
     pub(crate) fn from_name(name: &str) -> Option<TsConfig> {
         let lower = name.to_lowercase();
         let bare = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
         match bare {
-            "english" => Some(TsConfig::English),
-            "simple" => Some(TsConfig::Simple),
+            "english" => Some(TsConfig::english()),
+            "simple" => Some(TsConfig::simple()),
             _ => None,
         }
     }
+}
+
+/// v2.60: the english stop-word check, exported for tsdict's
+/// snowball/simple dictionary kinds.
+pub(crate) fn is_english_stopword(w: &str) -> bool {
+    is_stopword(w)
+}
+
+/// v2.60: the english stop-word list as owned strings (tsdict).
+pub(crate) fn english_stopwords() -> Vec<String> {
+    ENGLISH_STOPWORDS.iter().map(|s| s.to_string()).collect()
 }
 
 /// The english stop-word list (src/backend/snowball/stopwords/
@@ -2105,6 +2153,46 @@ fn step_5(w: &mut Vec<char>, p1: usize, p2: usize) {
 struct RawToken {
     text: String,
     wordy: bool,
+    /// v2.60: default-parser token type id (wparser_def.c table in
+    /// tsdict::TOKEN_TYPES).
+    ty: i32,
+}
+
+/// v2.60: token type for a plain component (classify_component's
+/// domain): letters -> asciiword(1)/word(2); letters+digits ->
+/// numword(3); pure digits -> uint(22).
+fn component_ty(s: &str) -> i32 {
+    let has_digit = s.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = s.chars().any(|c| c.is_alphabetic());
+    if has_alpha && has_digit {
+        3
+    } else if has_digit {
+        22
+    } else if s.chars().all(|c| c.is_ascii()) {
+        1
+    } else {
+        2
+    }
+}
+
+/// v2.60: token type for a hyphenated whole word from its parts.
+fn hword_ty(parts: &[RawToken]) -> i32 {
+    if parts.iter().any(|t| t.ty == 3 || t.ty == 22) {
+        15 // numhword
+    } else if parts.iter().all(|t| t.ty == 1) {
+        16 // asciihword
+    } else {
+        17 // hword
+    }
+}
+
+/// v2.60: token type for a hyphenated part.
+fn hpart_ty(t: &RawToken) -> i32 {
+    match t.ty {
+        1 => 11,     // hword_asciipart
+        3 | 22 => 9, // hword_numpart
+        _ => 10,     // hword_part
+    }
 }
 
 fn ts_is_word_char(c: char) -> bool {
@@ -2119,6 +2207,7 @@ fn classify_component(s: &str) -> RawToken {
         // PG: pure words (and word parts) stem; anything containing a
         // digit (numword/int/float/version) uses the simple dict.
         wordy: !has_digit,
+        ty: component_ty(s),
     }
 }
 
@@ -2151,14 +2240,92 @@ fn is_scientific(s: &str) -> bool {
     i == b.len() && i > start
 }
 
+/// A hyphen part that is purely numeric (digits and dots):
+/// `4.2` in `readline-4.2`.
+fn is_numeric_part(t: &RawToken) -> bool {
+    !t.text.is_empty() && t.text.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
 /// Emit tokens for one maximal run of word/symbol characters.
-fn emit_run(run: &str, out: &mut Vec<RawToken>) {
+/// Would emit_run_core's leading-sign branch claim this run as a
+/// single numeric token? (Then no '.'/'-' trimming applies.)
+fn sign_token(run: &str) -> bool {
+    if (run.starts_with('+') || run.starts_with('-')) && run.len() > 1 {
+        let rest = &run[1..];
+        let digits_dots = rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if is_scientific(rest) {
+            return true;
+        }
+        if digits_dots && !rest.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_run(run: &str, out: &mut Vec<RawToken>, full: bool) {
+    // In the full parse stream, the '.'/'-' characters that
+    // emit_run_core trims from the run's edges are blank tokens
+    // (PG: 'S.' -> 'S', '.'). Emit them around the core tokens.
+    if full && !sign_token(run) {
+        let lead_len = run.len() - run.trim_start_matches(|c| c == '.' || c == '-').len();
+        let trail_len = run.len() - run.trim_end_matches(|c| c == '.' || c == '-').len();
+        let (lead, trail) = if lead_len + trail_len >= run.len() && !run.is_empty() {
+            (run, "")
+        } else {
+            (&run[..lead_len], &run[run.len() - trail_len..])
+        };
+        if !lead.is_empty() {
+            out.push(RawToken {
+                text: lead.to_string(),
+                wordy: false,
+                ty: 12,
+            });
+        }
+        emit_run_core(run, out, full);
+        if !trail.is_empty() {
+            out.push(RawToken {
+                text: trail.to_string(),
+                wordy: false,
+                ty: 12,
+            });
+        }
+        return;
+    }
+    emit_run_core(run, out, full);
+}
+
+fn emit_run_core(run: &str, out: &mut Vec<RawToken>, full: bool) {
+    // v2.60: a leading sign on a numeric run is part of the token
+    // (+4.0e-10 sfloat, -4.2 float, -123 int).
+    if (run.starts_with('+') || run.starts_with('-')) && run.len() > 1 {
+        let rest = &run[1..];
+        let digits_dots = rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if is_scientific(rest) {
+            out.push(RawToken {
+                text: run.to_string(),
+                wordy: false,
+                ty: 7,
+            });
+            return;
+        }
+        if digits_dots && !rest.is_empty() {
+            let ty = if rest.contains('.') { 20 } else { 21 };
+            out.push(RawToken {
+                text: run.to_string(),
+                wordy: false,
+                ty,
+            });
+            return;
+        }
+    }
     let mut r = run.trim_matches(|c| c == '.' || c == '-');
     // A leading '/' marks a file/url path (PG FILE / URLPATH token).
     if r.len() > 1 && r.starts_with('/') {
         out.push(RawToken {
             text: r.to_string(),
             wordy: false,
+            ty: 19, // file
         });
         return;
     }
@@ -2182,21 +2349,37 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
             out.push(RawToken {
                 text: r.to_string(),
                 wordy: false,
+                ty: 4, // email
             });
             return;
         }
-        // Not an email: '@' acts as a separator.
-        for part in r.split('@') {
-            emit_run(part, out);
+        // Not an email: '@' acts as a separator (a blank token in
+        // the full parse stream).
+        for (idx, part) in r.split('@').enumerate() {
+            if idx > 0 && full {
+                out.push(RawToken {
+                    text: "@".to_string(),
+                    wordy: false,
+                    ty: 12,
+                });
+            }
+            emit_run(part, out, full);
         }
         return;
     }
     // '_' separates words in PG's default parser (no whole-word
     // token, unlike hyphenated words): pg_class -> pg, class.
     if r.contains('_') {
-        for part in r.split('_') {
+        for (idx, part) in r.split('_').enumerate() {
+            if idx > 0 && full {
+                out.push(RawToken {
+                    text: "_".to_string(),
+                    wordy: false,
+                    ty: 12,
+                });
+            }
             if !part.is_empty() {
-                emit_run(part, out);
+                emit_run(part, out, full);
             }
         }
         return;
@@ -2205,7 +2388,11 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
         let parts: Vec<&str> = r.split('-').filter(|p| !p.is_empty()).collect();
         if parts.len() >= 2 {
             // PG emits the whole hyphenated word FIRST, then its
-            // parts (positions follow that order).
+            // parts (positions follow that order) — but only when
+            // every part is word-like. If a part is numeric, there
+            // is no whole token, and a purely numeric part carries
+            // its '-' sign (wparser_def.c: readline-4.2 -> readline,
+            // -4.2).
             let mut any_nonword = false;
             let mut toks = Vec::with_capacity(parts.len());
             for p in &parts {
@@ -2213,11 +2400,30 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
                 any_nonword |= !t.wordy;
                 toks.push(t);
             }
+            if any_nonword {
+                for (idx, t) in toks.into_iter().enumerate() {
+                    if idx > 0 && is_numeric_part(&t) {
+                        out.push(RawToken {
+                            text: format!("-{}", t.text),
+                            wordy: false,
+                            ty: if t.text.contains('.') { 20 } else { 21 },
+                        });
+                    } else {
+                        out.push(t);
+                    }
+                }
+                return;
+            }
+            let whole_ty = hword_ty(&toks);
             out.push(RawToken {
                 text: r.to_string(),
                 wordy: !any_nonword,
+                ty: whole_ty,
             });
-            out.extend(toks);
+            for mut t in toks {
+                t.ty = hpart_ty(&t);
+                out.push(t);
+            }
             return;
         }
         r = parts.first().copied().unwrap_or("");
@@ -2226,8 +2432,32 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
         }
     }
     if r.contains(':') {
-        for part in r.split(':') {
-            emit_run(part, out);
+        // A host:port run is one HOST token (wparser_def.c InPort);
+        // the callers decompose host+path forms themselves.
+        if let Some((head, rest)) = r.split_once(':') {
+            if host_ok(head)
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit() || c == '/')
+            {
+                out.push(RawToken {
+                    text: r.to_string(),
+                    wordy: false,
+                    ty: 6, // host
+                });
+                return;
+            }
+        }
+        for (idx, part) in r.split(':').enumerate() {
+            if idx > 0 && full {
+                out.push(RawToken {
+                    text: ":".to_string(),
+                    wordy: false,
+                    ty: 12,
+                });
+            }
+            if !part.is_empty() {
+                emit_run(part, out, full);
+            }
         }
         return;
     }
@@ -2235,9 +2465,12 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
         // Numbers with dots: float (one dot) or version (many dots).
         let digits_dots = r.chars().all(|c| c.is_ascii_digit() || c == '.');
         if digits_dots {
+            // Multiple dots -> version(8); one dot -> float(20).
+            let ty = if r.matches('.').count() > 1 { 8 } else { 20 };
             out.push(RawToken {
                 text: r.to_string(),
                 wordy: false,
+                ty,
             });
             return;
         }
@@ -2245,13 +2478,22 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
             out.push(RawToken {
                 text: r.to_string(),
                 wordy: false,
+                ty: 7, // sfloat
             });
             return;
         }
-        // host / file / dotted word: one token, simple dictionary.
+        // host / file: one token, simple dictionary. PG's parser
+        // calls a dotted run a HOST only when it satisfies the
+        // InHost* label rules (see host_ok); anything else with a
+        // dot or a slash is a FILE (efd.r, gist.h, a.b/c, rewt/ewr).
+        // For a host+path run the token text is the whole run; the
+        // full-stream callers decompose it into url/host/url_path.
+        let head = r.split('/').next().unwrap_or(r);
+        let ty = if host_head_ok(head) { 6 } else { 19 };
         out.push(RawToken {
             text: r.to_string(),
             wordy: false,
+            ty,
         });
         return;
     }
@@ -2259,6 +2501,7 @@ fn emit_run(run: &str, out: &mut Vec<RawToken>) {
         out.push(RawToken {
             text: r.to_string(),
             wordy: false,
+            ty: 7, // sfloat
         });
         return;
     }
@@ -2280,12 +2523,12 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
             i += 1;
             continue;
         }
-        if c == '<' && i + 1 < n && (w[i + 1].is_alphabetic() || w[i + 1] == '/') {
-            // TAG token: skip to '>'.
-            while i < n && w[i] != '>' {
-                i += 1;
-            }
-            if i < n {
+        if c == '<' {
+            // TAG token: skip a valid tag (quote-aware); a '<' that
+            // does not open a valid tag is a plain separator.
+            if let Some(end) = scan_tag(&w, i) {
+                i = end;
+            } else {
                 i += 1;
             }
             continue;
@@ -2303,7 +2546,29 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
             i += 1;
             continue;
         }
-        if ts_is_word_char(c) {
+        if (c == '+' || c == '-')
+            && i + 1 < n
+            && (w[i + 1].is_ascii_digit()
+                || (w[i + 1] == '.' && i + 2 < n && w[i + 2].is_ascii_digit()))
+        {
+            // v2.60: a sign that starts a numeric token is part of
+            // the token (wparser_def.c: +4.0e-10 is one sfloat
+            // token, -4.2 one float token).
+            let mut k = i + 1;
+            while k < n
+                && (ts_is_word_char(w[k]) || matches!(w[k], '.' | '-' | '/' | ':' | '@' | '~'))
+            {
+                k += 1;
+            }
+            let run: String = w[i..k].iter().collect();
+            emit_run(&run, &mut out, false);
+            i = k;
+            continue;
+        }
+        if ts_is_word_char(c)
+            || (c == '/' && i + 1 < n && (ts_is_word_char(w[i + 1]) || w[i + 1] == '/'))
+            || (c == '~' && i + 1 < n && (ts_is_word_char(w[i + 1]) || w[i + 1] == '/'))
+        {
             // URL with protocol: wordchars '://' rest-of-run.
             let mut j = i;
             while j < n && ts_is_word_char(w[j]) {
@@ -2328,35 +2593,71 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
                         out.push(RawToken {
                             text: url.clone(),
                             wordy: false,
+                            ty: 5, // url
                         });
                         out.push(RawToken {
                             text: host.to_string(),
                             wordy: false,
+                            ty: 6, // host
                         });
                         out.push(RawToken {
                             text: path.to_string(),
                             wordy: false,
+                            ty: 18, // url_path
                         });
                     } else if !host.is_empty() {
                         out.push(RawToken {
                             text: host.to_string(),
                             wordy: false,
+                            ty: 6, // host
                         });
                     }
                 }
                 i = k;
                 continue;
             }
-            // General run: word chars plus . - / : @ ~ %
+            // General run: word chars plus . - / : @ ~
             let mut k = i;
             while k < n
-                && (ts_is_word_char(w[k])
-                    || matches!(w[k], '.' | '-' | '/' | ':' | '@' | '~' | '%'))
+                && (ts_is_word_char(w[k]) || matches!(w[k], '.' | '-' | '/' | ':' | '@' | '~'))
             {
                 k += 1;
             }
             let run: String = w[i..k].iter().collect();
-            emit_run(&run, &mut out);
+            // Bare host+path (no protocol) decomposes as
+            // url+host+url_path, like the protocol form: extend the
+            // scan over URL characters for the path tail.
+            if let Some(slash) = run.find('/') {
+                let head = &run[..slash];
+                if host_head_ok(head) {
+                    let mut e = k;
+                    while e < n && is_urlchar(w[e]) {
+                        e += 1;
+                    }
+                    let full: String = w[i..e].iter().collect();
+                    let path = &full[slash..];
+                    if path.len() > 1 {
+                        out.push(RawToken {
+                            text: full.clone(),
+                            wordy: false,
+                            ty: 5, // url
+                        });
+                        out.push(RawToken {
+                            text: head.to_string(),
+                            wordy: false,
+                            ty: 6, // host
+                        });
+                        out.push(RawToken {
+                            text: path.to_string(),
+                            wordy: false,
+                            ty: 18, // url_path
+                        });
+                        i = e;
+                        continue;
+                    }
+                }
+            }
+            emit_run(&run, &mut out, false);
             i = k;
             continue;
         }
@@ -2366,35 +2667,154 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
     out
 }
 
-/// Apply a configuration's dictionary chain to one raw token:
-/// `None` = stop word (position still consumed).
-fn dict_lexize(tok: &RawToken, cfg: TsConfig) -> Option<String> {
-    match cfg {
-        TsConfig::Simple => Some(tok.text.to_lowercase()),
-        TsConfig::English => {
-            if tok.wordy {
-                let lw = tok.text.to_lowercase();
-                if is_stopword(&lw) {
-                    None
-                } else if lw.len() > 1000 {
-                    Some(lw)
-                } else {
-                    Some(english_stem(&lw))
-                }
-            } else {
-                Some(tok.text.to_lowercase())
-            }
+/// v2.60: run one token through a dictionary chain (PG's
+/// LexizeDictionary in to_tsany.c): dictionaries are tried in order;
+/// the first that recognizes the word ends the chain. A snowball
+/// stopword ends the chain with NO lexeme (the position is still
+/// consumed). Thesaurus dictionaries are handled at the stream
+/// level in parsetext (they can consume following tokens); here a
+/// thesaurus in the chain sees only this token.
+/// Returns the lexemes for the token (empty = no lexeme).
+fn chain_lexize(chain: &[super::tsdict::TsDictRef], text: &str) -> Vec<Vec<(String, bool)>> {
+    for d in chain {
+        if matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }) {
+            continue;
+        }
+        let (variants, stop) = super::tsdict::dict_lexize_variants(&d.kind, text);
+        if stop {
+            return Vec::new();
+        }
+        if let Some(v) = variants {
+            return v;
         }
     }
+    Vec::new()
 }
 
-/// PG's `parsetext`: (lexeme-or-stop, position) pairs in token order.
-pub(crate) fn parsetext(text: &str, cfg: TsConfig) -> Vec<(Option<String>, u32)> {
-    let mut out = Vec::new();
+/// v2.60: does this chain contain a thesaurus dictionary?
+fn chain_has_thesaurus(chain: &[super::tsdict::TsDictRef]) -> bool {
+    chain
+        .iter()
+        .any(|d| matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }))
+}
+
+/// v2.60: apply the thesaurus entries to the token stream starting
+/// at `i` (dict_thesaurus.c): the longest matching phrase wins.
+/// Returns (replacement lexemes, tokens_consumed) — replacements
+/// marked '*' are final; unmarked replacement words continue
+/// through the dictionaries AFTER the thesaurus in the chain.
+/// None = no phrase matches at `i`.
+fn thesaurus_match(
+    chain: &[super::tsdict::TsDictRef],
+    toks: &[RawToken],
+    i: usize,
+) -> Option<(Vec<(String, bool)>, usize)> {
+    let th_pos = chain
+        .iter()
+        .position(|d| matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }))?;
+    let (entries, subdict) = match &chain[th_pos].kind {
+        super::tsdict::DictKind::Thesaurus {
+            entries, subdict, ..
+        } => (entries, subdict),
+        _ => unreachable!(),
+    };
+    // PG's thesaurus_lexize: the incoming word is first lexized
+    // through the SUBDICTIONARY, and the result is looked up in the
+    // compiled phrases (whose words were subdictionary-lexized at
+    // compile time). Dictionaries BEFORE the thesaurus in the chain
+    // process the token first (their output feeds the thesaurus).
+    // `None` here = the token is a stop word for the subdictionary
+    // (matches a '?' wildcard slot).
+    let prefix = &chain[..th_pos];
+    let norm = |t: &RawToken| -> Option<String> {
+        let lex = chain_lexize(prefix, &t.text);
+        let base = lex
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|(w, _)| w)
+            .unwrap_or_else(|| t.text.to_lowercase());
+        let (sv, sstop) = super::tsdict::dict_lexize_one(subdict, &base);
+        if sstop {
+            return None;
+        }
+        match sv {
+            Some(v) if !v.is_empty() => Some(v[0].0.clone()),
+            _ => None,
+        }
+    };
+    for (phrase, repl) in entries {
+        if i + phrase.len() > toks.len() {
+            continue;
+        }
+        let mut ok = true;
+        for (k, slot) in phrase.iter().enumerate() {
+            if norm(&toks[i + k]) != *slot {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        // Substitution: '*' words are final; unmarked words are
+        // lexized through the subdictionary ONLY (the remaining
+        // chain dictionaries never see substitution output in PG).
+        let mut out = Vec::new();
+        for (w, marked) in repl {
+            if *marked {
+                out.push((w.clone(), false));
+            } else {
+                let (sub, stop) = super::tsdict::dict_lexize_one(subdict, w);
+                if stop {
+                    continue;
+                }
+                if let Some(v) = sub {
+                    out.extend(v);
+                }
+            }
+        }
+        return Some((out, phrase.len()));
+    }
+    None
+}
+
+/// PG's `parsetext`: (lexemes, position) pairs in token order. An
+/// empty lexeme list marks a stopword / unrecognized token whose
+/// position is still consumed. v2.60: lexemes are a Vec because
+/// ispell compounds and synonym keep-original yield several
+/// lexemes at one position.
+pub(crate) fn parsetext(text: &str, cfg: TsConfig) -> Vec<(Vec<Vec<(String, bool)>>, u32)> {
+    let toks = ts_tokenize(text);
+    let mut out: Vec<(Vec<Vec<(String, bool)>>, u32)> = Vec::new();
     let mut pos: u32 = 0;
-    for tok in ts_tokenize(text) {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = &toks[i];
         pos += 1;
-        out.push((dict_lexize(&tok, cfg), pos));
+        let chain = cfg.cfg.chain(tok.ty);
+        if chain_has_thesaurus(chain) {
+            if let Some((lexemes, consumed)) = thesaurus_match(chain, &toks, i) {
+                // PG (ts_parse.c): a thesaurus match is ONE
+                // LexizeExec batch -- prs->pos advances once for the
+                // batch, and each substitution lexeme after the
+                // first carries TSL_ADDPOS, advancing the position
+                // again. Net effect: the phrase's lexemes occupy
+                // consecutive positions starting at the first
+                // token's position, however many input tokens the
+                // phrase consumed.
+                for (j, lex) in lexemes.into_iter().enumerate() {
+                    if j > 0 {
+                        pos += 1;
+                    }
+                    out.push((vec![vec![lex]], pos));
+                }
+                i += consumed;
+                continue;
+            }
+        }
+        out.push((chain_lexize(chain, &tok.text), pos));
+        i += 1;
     }
     out
 }
@@ -2446,11 +2866,11 @@ pub(crate) fn json_strings_to_tsvector(strings: &[String], cfg: TsConfig) -> TsV
     let mut by_lexeme: Vec<(String, Vec<(u16, u8)>)> = Vec::new();
     let mut base: u32 = 0;
     for s in strings {
-        let pairs = parsetext(s, cfg);
+        let pairs = parsetext(s, cfg.clone());
         let ntok = pairs.len() as u32;
         let mut any = false;
-        for (lex, p) in pairs {
-            if let Some(lex) = lex {
+        for (variants, p) in pairs {
+            if variants.iter().any(|v| !v.is_empty()) {
                 any = true;
                 let abs = base + p;
                 let pp = if abs > MAXPOS as u32 {
@@ -2458,7 +2878,9 @@ pub(crate) fn json_strings_to_tsvector(strings: &[String], cfg: TsConfig) -> TsV
                 } else {
                     abs as u16
                 };
-                by_lexeme.push((lex, vec![(pp, 0)]));
+                for (lex, _) in variants.into_iter().flatten() {
+                    by_lexeme.push((lex, vec![(pp, 0)]));
+                }
             }
         }
         base += ntok;
@@ -2477,7 +2899,7 @@ pub(crate) fn json_strings_to_tsvector(strings: &[String], cfg: TsConfig) -> TsV
 pub(crate) fn to_tsvector_json(cfg_val: Option<&Value>, doc: &Value) -> Result<Value, ExecError> {
     let cfg = match cfg_val {
         Some(v) => ts_config_arg(v)?,
-        None => TsConfig::English,
+        None => TsConfig::english(),
     };
     let text = ts_text_arg(doc).ok_or_else(|| no_ts_func("to_tsvector", &[doc.clone()]))?;
     let parsed = super::json::parse_json(&text)
@@ -2490,13 +2912,13 @@ pub(crate) fn to_tsvector_json(cfg_val: Option<&Value>, doc: &Value) -> Result<V
 /// PG's `to_tsvector`: parsetext + make_tsvector (weights all D).
 pub(crate) fn text_to_tsvector(text: &str, cfg: TsConfig) -> TsVectorVal {
     let mut by_lexeme: Vec<(String, Vec<(u16, u8)>)> = Vec::new();
-    for (lex, pos) in parsetext(text, cfg) {
-        if let Some(lex) = lex {
-            let p = if pos > MAXPOS as u32 {
-                MAXPOS
-            } else {
-                pos as u16
-            };
+    for (variants, pos) in parsetext(text, cfg) {
+        let p = if pos > MAXPOS as u32 {
+            MAXPOS
+        } else {
+            pos as u16
+        };
+        for (lex, _) in variants.into_iter().flatten() {
             by_lexeme.push((lex, vec![(p, 0)]));
         }
     }
@@ -2531,36 +2953,45 @@ pub(crate) fn morph_expand(
     prefix: bool,
     join: MorphJoin,
 ) -> TsQueryNode {
-    let parsed = parsetext(text, *cfg);
+    let parsed = parsetext(text, cfg.clone());
     // Group by position (positions are strictly increasing here, but
     // group defensively like PG's pushval_morph state machine).
-    let mut groups: Vec<(u32, Vec<Option<String>>)> = Vec::new();
-    for (lex, pos) in parsed {
+    let mut groups: Vec<(u32, Vec<Vec<(String, bool)>>)> = Vec::new();
+    for (variants, pos) in parsed {
         match groups.last_mut() {
-            Some((p, words)) if *p == pos => words.push(lex),
-            _ => groups.push((pos, vec![lex])),
+            Some((p, vars)) if *p == pos => vars.extend(variants),
+            _ => groups.push((pos, variants)),
         }
     }
     let mut acc: Option<TsQueryNode> = None;
-    for (_, words) in groups {
-        // Variants at one position are OR'd; the words of one variant
-        // AND'd (this engine's dictionaries yield at most one lexeme
-        // per position, so both folds are trivial in practice).
+    for (_, variants) in groups {
+        // PG's pushval_morph: lexemes within one variant are AND'd,
+        // variants are OR'd. An empty group is a stopword position:
+        // a Stop leaf.
         let mut gnode: Option<TsQueryNode> = None;
-        for word in words {
-            let leaf = match word {
-                Some(l) => TsQueryNode::Val {
-                    text: l,
+        if variants.is_empty() {
+            gnode = Some(TsQueryNode::Stop);
+        }
+        for variant in variants {
+            let mut vnode: Option<TsQueryNode> = None;
+            for (word, pfx) in variant {
+                let leaf = TsQueryNode::Val {
+                    text: word,
                     weight,
-                    prefix,
+                    prefix: prefix || pfx,
                     id: 0,
-                },
-                None => TsQueryNode::Stop,
-            };
-            gnode = Some(match gnode {
-                None => leaf,
-                Some(prev) => TsQueryNode::Or(Box::new(prev), Box::new(leaf)),
-            });
+                };
+                vnode = Some(match vnode {
+                    None => leaf,
+                    Some(prev) => TsQueryNode::And(Box::new(prev), Box::new(leaf)),
+                });
+            }
+            if let Some(vnode) = vnode {
+                gnode = Some(match gnode {
+                    None => vnode,
+                    Some(prev) => TsQueryNode::Or(Box::new(prev), Box::new(vnode)),
+                });
+            }
         }
         let gnode = gnode.unwrap_or(TsQueryNode::Stop);
         acc = Some(match acc {
@@ -2620,14 +3051,24 @@ pub(crate) fn phraseto_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
 /// the keyword `or` (PG's parse_or_operator rule) is OR, other
 /// operator punctuation is skipped, and anything else inserts an
 /// implicit AND.
+/// PG19's websearch lexer (gettoken_query_websearch in tsquery.c):
+/// values are read with the tsvector value tokenizer — a word is a
+/// run of characters up to whitespace, a quote, or an ISOPERATOR
+/// character (! & | ( ) <). '-' in operand position is NOT; other
+/// operator characters are ignored in both states; anything else in
+/// operator position inserts an implicit AND. "OR" (parse_or_
+/// operator) splits alternatives. Quoted chunks are single values.
+/// A value whose morph expansion is empty (e.g. ">") becomes a Stop
+/// operand, which the cleanup pass removes along with any NOT on it.
 pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
     let w: Vec<char> = text.chars().collect();
     let n = w.len();
     let mut i = 0usize;
-    let is_op = |c: char| matches!(c, '!' | '&' | '|' | '(' | ')' | '<' | '>' | ':');
+    let is_operator = |c: char| matches!(c, '!' | '&' | '|' | '(' | ')' | '<');
     enum Item {
         Operand(TsQueryNode),
         Or,
+        And,
     }
     let mut items: Vec<Item> = Vec::new();
     let mut pending_nots = 0usize;
@@ -2640,11 +3081,7 @@ pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
                 i += 1;
                 continue;
             }
-            if is_op(c) || c.is_whitespace() {
-                i += 1;
-                continue;
-            }
-            let node = if c == '"' {
+            if c == '"' {
                 i += 1;
                 let start = i;
                 while i < n && w[i] != '"' {
@@ -2654,25 +3091,35 @@ pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
                 if i < n {
                     i += 1; // closing quote
                 }
-                morph_expand(&chunk, &cfg, 0, false, MorphJoin::Phrase)
-            } else {
-                let start = i;
-                while i < n
-                    && (ts_is_word_char(w[i])
-                        || matches!(w[i], '.' | '-' | '/' | '@' | '~' | '%' | '_' | '\''))
-                {
-                    i += 1;
+                let mut node = morph_expand(&chunk, &cfg, 0, false, MorphJoin::Phrase);
+                for _ in 0..pending_nots {
+                    node = TsQueryNode::Not(Box::new(node));
                 }
-                if i == start {
-                    // A separator character that starts no token
-                    // (PG's parser skips it the same way).
-                    i += 1;
-                    continue;
-                }
-                let chunk: String = w[start..i].iter().collect();
-                morph_expand(&chunk, &cfg, 0, false, MorphJoin::Phrase)
-            };
-            let mut node = node;
+                pending_nots = 0;
+                items.push(Item::Operand(node));
+                expect_operand = false;
+                continue;
+            }
+            if is_operator(c) || c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            // A value: tsvector-tokenizer rules (gettoken_tsvector
+            // with is_web + oprisdelim): the first character is
+            // always part of the value; the value ends at
+            // whitespace, a quote, an ISOPERATOR character, or a
+            // ':' (the tsvector tokenizer returns the token at ':',
+            // leaving the ':' to start the next value, where the
+            // morph pass discards it as a separator — 'abc:def'
+            // yields 'abc' & 'def', 'fat:A' yields 'fat' & 'a').
+            let start = i;
+            i += 1;
+            while i < n && !w[i].is_whitespace() && w[i] != '"' && !is_operator(w[i]) && w[i] != ':'
+            {
+                i += 1;
+            }
+            let chunk: String = w[start..i].iter().collect();
+            let mut node = morph_expand(&chunk, &cfg, 0, false, MorphJoin::Phrase);
             for _ in 0..pending_nots {
                 node = TsQueryNode::Not(Box::new(node));
             }
@@ -2680,7 +3127,7 @@ pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
             items.push(Item::Operand(node));
             expect_operand = false;
         } else {
-            // parse_or_operator at this exact position.
+            // WAITOPERATOR: "or" literal?
             let or_here = i + 1 < n
                 && w[i].eq_ignore_ascii_case(&'o')
                 && w[i + 1].eq_ignore_ascii_case(&'r')
@@ -2703,10 +3150,11 @@ pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
                 items.push(Item::Or);
                 i += 2;
                 expect_operand = true;
-            } else if is_op(w[i]) || w[i].is_whitespace() {
+            } else if is_operator(w[i]) || w[i].is_whitespace() {
                 i += 1;
             } else {
                 // Implicit AND before the next operand.
+                items.push(Item::And);
                 expect_operand = true;
             }
         }
@@ -2722,6 +3170,7 @@ pub(crate) fn websearch_to_tsquery(text: &str, cfg: TsConfig) -> TsQueryVal {
                     Some(prev) => TsQueryNode::And(Box::new(prev), Box::new(node)),
                 });
             }
+            Item::And => {}
             Item::Or => {
                 if let Some(g) = cur.take() {
                     groups.push(g);
@@ -3423,7 +3872,7 @@ pub(crate) fn eval_ts_op(op: JsonOp, left: &Value, right: &Value) -> Result<Valu
                     Value::tsquery(parse_tsquery(t)?)
                 }
                 (Value::Text(t) | Value::BpChar(t), Value::TsQuery(_)) => {
-                    Value::tsvector(text_to_tsvector(t, TsConfig::English))
+                    Value::tsvector(text_to_tsvector(t, session_default_cfg()))
                 }
                 _ => left.clone(),
             };
@@ -3432,7 +3881,7 @@ pub(crate) fn eval_ts_op(op: JsonOp, left: &Value, right: &Value) -> Result<Valu
                     Value::tsquery(parse_tsquery(t)?)
                 }
                 (Value::Text(t) | Value::BpChar(t), Value::TsQuery(_)) => {
-                    Value::tsvector(text_to_tsvector(t, TsConfig::English))
+                    Value::tsvector(text_to_tsvector(t, session_default_cfg()))
                 }
                 _ => right.clone(),
             };
@@ -3463,8 +3912,66 @@ pub(crate) fn eval_ts_op(op: JsonOp, left: &Value, right: &Value) -> Result<Valu
                 _ => Err(no_op(left, right)),
             }
         }
+        // v2.60: tsquery @> tsquery / tsquery <@ tsquery
+        // (tsq_mcontains): pure operand-SET containment — every
+        // distinct operand string of the contained query occurs
+        // among the container's operand strings; operators and
+        // weights are ignored.
+        JsonOp::Contains | JsonOp::ContainedBy => {
+            let coerce = |v: &Value| -> Result<Option<TsQueryVal>, ExecError> {
+                match v {
+                    Value::TsQuery(q) => Ok(Some((**q).clone())),
+                    Value::Text(t) | Value::BpChar(t) => Ok(Some(parse_tsquery(t)?)),
+                    _ => Ok(None),
+                }
+            };
+            let a = coerce(left)?;
+            let b = coerce(right)?;
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    let (container, contained) = if matches!(op, JsonOp::Contains) {
+                        (&a, &b)
+                    } else {
+                        (&b, &a)
+                    };
+                    Ok(Value::Bool(tsquery_mcontains(container, contained)))
+                }
+                _ => Err(no_op(left, right)),
+            }
+        }
         _ => Err(no_op(left, right)),
     }
+}
+
+/// v2.60: operand strings of a tsquery tree (for tsq_mcontains).
+fn tsquery_operand_strings(q: &TsQueryVal, out: &mut Vec<String>) {
+    fn walk(n: &TsQueryNode, out: &mut Vec<String>) {
+        match n {
+            TsQueryNode::Val { text, .. } => out.push(text.clone()),
+            TsQueryNode::Stop => {}
+            TsQueryNode::Not(c) => walk(c, out),
+            TsQueryNode::And(l, r) | TsQueryNode::Or(l, r) | TsQueryNode::Phrase(l, r, _) => {
+                walk(l, out);
+                walk(r, out);
+            }
+        }
+    }
+    if let Some(r) = &q.root {
+        walk(r, out);
+    }
+}
+
+/// PG19 tsq_mcontains: sorted-set subset over operand strings.
+pub(crate) fn tsquery_mcontains(container: &TsQueryVal, contained: &TsQueryVal) -> bool {
+    let mut a = Vec::new();
+    tsquery_operand_strings(container, &mut a);
+    let mut b = Vec::new();
+    tsquery_operand_strings(contained, &mut b);
+    a.sort();
+    a.dedup();
+    b.sort();
+    b.dedup();
+    b.iter().all(|x| a.binary_search(x).is_ok())
 }
 
 // =====================================================================
@@ -3566,11 +4073,25 @@ fn ts_config_arg(v: &Value) -> Result<TsConfig, ExecError> {
     }
 }
 
+/// v2.60: the session default configuration for catalog-free
+/// contexts (the @@ text coercion): the installed
+/// default_text_search_config GUC when it names a builtin,
+/// else english. Registry-resolved defaults are handled by the
+/// db-aware dispatch (eval_ts_func_db).
+pub(crate) fn session_default_cfg() -> TsConfig {
+    if let Some(v) = super::installed_guc("default_text_search_config") {
+        if let Some(c) = TsConfig::from_name(&v) {
+            return c;
+        }
+    }
+    TsConfig::english()
+}
+
 fn ts_config_oid(oid: i64) -> Result<TsConfig, ExecError> {
     // pg_ts_config bootstrap: only `simple` (3748) has a stable OID;
     // `english` is created by initdb without one we can rely on.
     if oid == 3748 {
-        Ok(TsConfig::Simple)
+        Ok(TsConfig::simple())
     } else {
         Err(exec_err(
             "42704",
@@ -3667,10 +4188,130 @@ pub(crate) fn try_eval_ts_func(name: &str, vals: &[Value]) -> Option<Result<Valu
     if vals.iter().any(|v| matches!(v, Value::Null)) {
         return Some(Ok(Value::Null));
     }
-    Some(eval_ts_func(name, vals))
+    Some(eval_ts_func(
+        name,
+        vals,
+        &TsConfig::english(),
+        &ts_config_arg,
+    ))
 }
 
-fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
+/// v2.60: the db-aware dispatch (funcs.rs eval_func hook): config
+/// arguments resolve through the TEXT SEARCH registry, the session
+/// default comes from the default_text_search_config GUC, and the
+/// registry-backed functions (ts_lexize / ts_headline /
+/// ts_rewrite) are served. Returns None for names this dispatch
+/// does not claim.
+pub(crate) fn eval_ts_func_db(
+    q: &mut super::Q,
+    name: &str,
+    vals: &[Value],
+) -> Option<Result<Value, ExecError>> {
+    if !TS_FUNC_NAMES.contains(&name) && !TS_DB_FUNC_NAMES.contains(&name) {
+        return None;
+    }
+    if name == "length" && !matches!(vals.first(), Some(Value::TsVector(_))) {
+        return None;
+    }
+    if vals.iter().any(|v| matches!(v, Value::Null)) {
+        return Some(Ok(Value::Null));
+    }
+    let db = &q.eng.db;
+    // ts_lexize resolves a DICTIONARY (not a configuration), so it
+    // is served here directly against the registry.
+    if name == "ts_lexize" && vals.len() == 2 {
+        let word = match ts_text_arg(&vals[1]) {
+            Some(w) => w,
+            None => return Some(Err(no_ts_func(name, vals))),
+        };
+        let def = match &vals[0] {
+            Value::Text(t) | Value::BpChar(t) => super::tsdict::find_dict(db, t),
+            Value::SmallInt(i) => super::tsdict::find_dict_oid(db, *i as i64),
+            Value::Int(i) => super::tsdict::find_dict_oid(db, *i as i64),
+            Value::BigInt(i) => super::tsdict::find_dict_oid(db, *i),
+            _ => None,
+        };
+        let def = match def {
+            Some(d) => d,
+            None => {
+                let shown = match &vals[0] {
+                    Value::Text(t) | Value::BpChar(t) => t.to_string(),
+                    other => other.to_text().unwrap_or_default(),
+                };
+                return Some(Err(exec_err(
+                    "42704",
+                    format!("text search dictionary \"{}\" does not exist", shown),
+                )));
+            }
+        };
+        let kind = match super::tsdict::dict_kind(db, &def) {
+            Ok(k) => k,
+            Err(e) => return Some(Err(e)),
+        };
+        let (lexemes, stop) = super::tsdict::dict_lexize_one(&kind, &word);
+        if stop {
+            return Some(Ok(Value::Null));
+        }
+        let lexemes = match lexemes {
+            Some(v) => v,
+            None => return Some(Ok(Value::Null)),
+        };
+        let strs: Vec<String> = lexemes.into_iter().map(|(w, _)| w).collect();
+        return Some(Ok(Value::Array(Box::new(crate::storage::ArrayVal {
+            elem: crate::storage::ArrayElem::Text,
+            dims: if strs.is_empty() {
+                Vec::new()
+            } else {
+                vec![strs.len() as i32]
+            },
+            lower: vec![1],
+            elems: strs.into_iter().map(Value::text).collect(),
+        }))));
+    }
+    // ts_rewrite(query, text) is the SPI form: it needs statement
+    // execution, so the db dispatch declines it and the AST-level
+    // hook in funcs.rs serves it.
+    if name == "ts_rewrite" && vals.len() == 2 {
+        return None;
+    }
+    let default = match super::tsdict::resolve_config(
+        db,
+        super::installed_guc("default_text_search_config")
+            .as_deref()
+            .unwrap_or("english"),
+    ) {
+        Ok(c) => TsConfig::from_resolved(c),
+        Err(e) => return Some(Err(e)),
+    };
+    let resolve = |v: &Value| -> Result<TsConfig, ExecError> {
+        match v {
+            Value::Text(t) | Value::BpChar(t) => {
+                super::tsdict::resolve_config(db, t).map(TsConfig::from_resolved)
+            }
+            Value::SmallInt(i) => {
+                super::tsdict::resolve_config_oid(db, *i as i64).map(TsConfig::from_resolved)
+            }
+            Value::Int(i) => {
+                super::tsdict::resolve_config_oid(db, *i as i64).map(TsConfig::from_resolved)
+            }
+            Value::BigInt(i) => {
+                super::tsdict::resolve_config_oid(db, *i).map(TsConfig::from_resolved)
+            }
+            _ => ts_config_arg(v),
+        }
+    };
+    Some(eval_ts_func(name, vals, &default, &resolve))
+}
+
+/// v2.60: functions served only by the db-aware dispatch.
+const TS_DB_FUNC_NAMES: &[&str] = &["ts_lexize", "ts_headline", "ts_rewrite"];
+
+fn eval_ts_func(
+    name: &str,
+    vals: &[Value],
+    default_cfg: &TsConfig,
+    resolve: &dyn Fn(&Value) -> Result<TsConfig, ExecError>,
+) -> Result<Value, ExecError> {
     // The hook runs before check_builtin_arity, so guard the arity
     // here (a wrong-arity call must 42883, never panic on indexing).
     let arity_ok = match name {
@@ -3684,24 +4325,27 @@ fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
         "ts_delete" | "ts_filter" | "tsquery_and" | "tsquery_or" => vals.len() == 2,
         "setweight" | "tsquery_phrase" | "__tsquery_phrase" => (2..=3).contains(&vals.len()),
         "get_current_ts_config" => vals.is_empty(),
+        "ts_lexize" => vals.len() == 2,
+        "ts_headline" => (2..=4).contains(&vals.len()),
+        "ts_rewrite" => (2..=3).contains(&vals.len()),
         _ => vals.len() == 1,
     };
     if !arity_ok {
         return Err(no_ts_func(name, vals));
     }
     match name {
-        // The engine's default_text_search_config is english (the
-        // 1-arg forms resolve to it); there is no SET support for the
-        // GUC yet, so the current config is always english.
-        "get_current_ts_config" => Ok(Value::text("english")),
+        // v2.60: the session default (default_text_search_config
+        // GUC, english unless SET). The 1-arg function forms use
+        // the same default.
+        "get_current_ts_config" => Ok(Value::text(default_cfg.name.clone())),
         // v2.38: jsonb_to_tsvector([cfg,] jsonb, filter) — PG19
         // to_tsany.c: the filter is a jsonb scalar flag or array of
         // flags ("string" / "numeric" / "boolean" / "key" / "all")
         // selecting which document elements feed the vector.
         "jsonb_to_tsvector" => {
             let (cfg, doc_v, filter_v) = match vals {
-                [d, f] => (TsConfig::English, d, f),
-                [c, d, f] => (ts_config_arg(c)?, d, f),
+                [d, f] => (default_cfg.clone(), d, f),
+                [c, d, f] => (resolve(c)?, d, f),
                 _ => return Err(no_ts_func(name, vals)),
             };
             let doc = match doc_v {
@@ -3818,8 +4462,8 @@ fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
         }
         "to_tsvector" => {
             let (cfg, doc) = match vals {
-                [d] => (TsConfig::English, d),
-                [c, d] => (ts_config_arg(c)?, d),
+                [d] => (default_cfg.clone(), d),
+                [c, d] => (resolve(c)?, d),
                 _ => return Err(no_ts_func(name, vals)),
             };
             // A jsonb document walks its string values (the json
@@ -3838,8 +4482,8 @@ fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
         }
         "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" => {
             let (cfg, text) = match vals {
-                [t] => (TsConfig::English, t),
-                [c, t] => (ts_config_arg(c)?, t),
+                [t] => (default_cfg.clone(), t),
+                [c, t] => (resolve(c)?, t),
                 _ => return Err(no_ts_func(name, vals)),
             };
             let text = ts_text_arg(text).ok_or_else(|| no_ts_func(name, vals))?;
@@ -4004,6 +4648,916 @@ fn eval_ts_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
             let b = ts_query_arg(&vals[1])?.ok_or_else(|| no_ts_func(name, vals))?;
             Ok(Value::tsquery(tsquery_or(&a, &b)))
         }
+        // v2.60: ts_lexize(dict, word) — the dictionary is a
+        // regdictionary argument (name text or OID integer). The
+        // result is a text[] of the lexemes, or NULL when the
+        // dictionary reports a stopword; an empty array when the
+        // word is not recognized. In the catalog-free dispatch the
+        // registry is unavailable, so only builtin dicts resolve.
+        "ts_lexize" => {
+            let (lexemes, stop) = ts_lexize_impl(default_cfg, &vals[0], &vals[1])
+                .ok_or_else(|| no_ts_func(name, vals))??;
+            if stop {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Array(Box::new(crate::storage::ArrayVal {
+                elem: crate::storage::ArrayElem::Text,
+                dims: if lexemes.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![lexemes.len() as i32]
+                },
+                lower: vec![1],
+                elems: lexemes.into_iter().map(Value::text).collect(),
+            })))
+        }
+        // v2.60: ts_headline — the (config, doc, query[, options])
+        // and (doc, query[, options]) forms. The worker port in
+        // ts_headline.rs takes the resolved TsConfig; for user
+        // configurations its tokenizer lexizes through
+        // text_to_tsvector, which follows the same chains.
+        "ts_headline" => {
+            // PG has two 3-argument signatures — (regconfig, text,
+            // tsquery) and (text, tsquery, text options) — told
+            // apart by which argument carries the tsquery.
+            let (cfg, doc_v, query_v, opts) = match vals {
+                [c, d, q, o] => (resolve(c)?, d, q, Some(o)),
+                [x, y, z] => {
+                    if matches!(y, Value::TsQuery(_)) {
+                        (default_cfg.clone(), x, y, Some(z))
+                    } else {
+                        (resolve(x)?, y, z, None)
+                    }
+                }
+                [d, q] => (default_cfg.clone(), d, q, None),
+                _ => return Err(no_ts_func(name, vals)),
+            };
+            let doc = ts_text_arg(doc_v).ok_or_else(|| no_ts_func(name, vals))?;
+            let query = ts_query_arg(query_v)?.ok_or_else(|| no_ts_func(name, vals))?;
+            let options = match opts {
+                Some(o) => ts_text_arg(o).ok_or_else(|| no_ts_func(name, vals))?,
+                None => String::new(),
+            };
+            let out = super::ts_headline::ts_headline(cfg, &doc, &query, &options)?;
+            Ok(Value::text(out))
+        }
+        // v2.60: ts_rewrite(query, target, substitute) — the pure
+        // form. The (query, text-SQL) form needs SPI and is served
+        // by the AST-level hook in funcs.rs (eval_ts_rewrite_text).
+        "ts_rewrite" => {
+            if vals.len() != 3 {
+                return Err(no_ts_func(name, vals));
+            }
+            let q0 = ts_query_arg(&vals[0])?.ok_or_else(|| no_ts_func(name, vals))?;
+            let target = ts_query_arg(&vals[1])?.ok_or_else(|| no_ts_func(name, vals))?;
+            let subst = ts_query_arg(&vals[2])?.ok_or_else(|| no_ts_func(name, vals))?;
+            Ok(Value::tsquery(super::ts_headline::ts_rewrite_query(
+                &q0, &target, &subst,
+            )))
+        }
         _ => Err(no_ts_func(name, vals)),
+    }
+}
+
+/// v2.60: ts_lexize core. The dictionary argument resolves by name
+/// against the registry snapshot carried in `default_cfg`'s TsCfg
+/// universe — but dictionaries are not configurations, so this
+/// helper instead takes the dictionary name and looks it up in the
+/// resolved-config-independent way: the caller in the db-aware
+/// dispatch pre-resolves through tsdict (see eval_ts_lexize_db).
+/// This catalog-free variant resolves builtin dictionary names
+/// only. Returns None when the argument shapes are not
+/// (regdictionary, text).
+fn ts_lexize_impl(
+    _default_cfg: &TsConfig,
+    dict_v: &Value,
+    word_v: &Value,
+) -> Option<Result<(Vec<String>, bool), ExecError>> {
+    let word = ts_text_arg(word_v)?;
+    let kind = match dict_v {
+        Value::Text(t) | Value::BpChar(t) => {
+            let def = super::tsdict::find_dict_builtin(t)?;
+            match super::tsdict::dict_kind_builtin(&def) {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        _ => return None,
+    };
+    let (lexemes, stop) = super::tsdict::dict_lexize_one(&kind, &word);
+    let strs: Vec<String> = lexemes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect();
+    Some(Ok((strs, stop)))
+}
+
+// =====================================================================
+// v2.60: full token stream (ts_parse / ts_debug) — wparser_def.c
+// prsd_nexttoken with ALL token classes: the dictionary tokens of
+// ts_tokenize plus blank(12) runs, tag(13), protocol(14) and
+// entity(23) tokens, which the plain tokenizer skips.
+// =====================================================================
+
+/// One token of the full parser stream.
+pub(crate) struct FullToken {
+    pub ty: i32,
+    pub text: String,
+}
+
+/// PG p_isurlchar (wparser_def.c): ASCII printable except the
+/// RFC 3986 exclusions.
+fn is_urlchar(c: char) -> bool {
+    if !c.is_ascii() {
+        return false;
+    }
+    let b = c as u32;
+    if b <= 0x20 || b >= 0x7f {
+        return false;
+    }
+    !matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
+}
+
+/// PG's HOST recognition (wparser_def.c InHost* states), distilled
+/// from the state machine and verified against live PG19: at least
+/// two dot-separated labels; the first label is alphanumerics with
+/// interior '-'/'_' allowed; every later label is at least two
+/// ASCII letters and nothing else (a digit, '-', or '_' in a later
+/// label makes the whole token a FILE instead).
+fn host_ok(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let first = labels[0];
+    if first.is_empty()
+        || !first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || first.starts_with(['-', '_'])
+        || first.ends_with(['-', '_'])
+    {
+        return false;
+    }
+    labels[1..]
+        .iter()
+        .all(|l| l.len() >= 2 && l.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// A host head possibly carrying a `:port` suffix (all digits).
+/// Returns the head unchanged when it is a valid host head.
+fn host_head_ok(s: &str) -> bool {
+    let base = match s.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => s,
+    };
+    host_ok(base)
+}
+
+/// Scan a tag starting at w[i] == '<' the way wparser_def.c's
+/// InTag* states do; returns the index just past the closing '>'
+/// or None when the '<' does not begin a valid tag (it is then a
+/// blank character). Quoted attribute values (single or double,
+/// backslash-escaped) may contain '<' and '>'.
+fn scan_tag(w: &[char], i: usize) -> Option<usize> {
+    let n = w.len();
+    if w[i] != '<' || i + 1 >= n {
+        return None;
+    }
+    let mut j = i + 1;
+    match w[j] {
+        '/' => {
+            j += 1;
+            if j >= n || !w[j].is_ascii_alphabetic() {
+                return None;
+            }
+        }
+        '!' => {
+            // Only <!-- comments --> are tags here.
+            if j + 2 < n && w[j + 1] == '-' && w[j + 2] == '-' {
+                let mut k = j + 3;
+                while k + 2 < n && !(w[k] == '-' && w[k + 1] == '-' && w[k + 2] == '>') {
+                    k += 1;
+                }
+                if k + 2 < n {
+                    return Some(k + 3);
+                }
+            }
+            return None;
+        }
+        '?' => {
+            j += 1;
+        }
+        c if c.is_ascii_alphabetic() || c == ':' || c == '_' => {}
+        _ => return None,
+    }
+    // Tag name.
+    while j < n && (w[j].is_alphanumeric() || matches!(w[j], ':' | '_' | '.' | '-')) {
+        j += 1;
+    }
+    if j >= n {
+        return None;
+    }
+    if w[j] == '>' {
+        return Some(j + 1);
+    }
+    if w[j] == '/' {
+        if j + 1 < n && w[j + 1] == '>' {
+            return Some(j + 2);
+        }
+        return None;
+    }
+    if !w[j].is_whitespace() {
+        return None;
+    }
+    // Tag body.
+    while j < n {
+        let c = w[j];
+        if c == '>' {
+            return Some(j + 1);
+        }
+        if c == '\'' || c == '"' {
+            let q = c;
+            j += 1;
+            let mut closed = false;
+            while j < n {
+                if w[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if w[j] == q {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if c.is_alphanumeric()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '=' | '-' | '_' | '#' | '/' | ':' | '.' | '&' | '?' | '%' | '~'
+            )
+        {
+            j += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn entity_end(w: &[char], i: usize) -> Option<usize> {
+    // &name; / &#123; / &#x1f; — returns index just past ';'.
+    if w[i] != '&' || i + 1 >= w.len() {
+        return None;
+    }
+    let mut j = i + 1;
+    if w[j] == '#' {
+        j += 1;
+        if j < w.len() && (w[j] == 'x' || w[j] == 'X') {
+            j += 1;
+            let start = j;
+            while j < w.len() && w[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+        } else {
+            let start = j;
+            while j < w.len() && w[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+        }
+    } else if w[j].is_alphabetic() {
+        while j < w.len() && (w[j].is_alphanumeric()) {
+            j += 1;
+        }
+    } else {
+        return None;
+    }
+    if j < w.len() && w[j] == ';' {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+/// Tokenize with every token class (ts_parse's stream). The word
+/// decomposition mirrors ts_tokenize/emit_run (hyphenated wholes +
+/// parts, URLs as url+host+url_path, emails, files, hosts), with
+/// two parse-stream differences PG makes: a protocol token is
+/// emitted for `word://`, and separators become blank tokens
+/// (maximal runs, broken by tag/entity/word starts).
+pub(crate) fn ts_tokenize_full(text: &str) -> Vec<FullToken> {
+    let w: Vec<char> = text.chars().collect();
+    let n = w.len();
+    let mut out: Vec<FullToken> = Vec::new();
+    let mut i = 0usize;
+    let push_raw = |out: &mut Vec<FullToken>, toks: Vec<RawToken>| {
+        // PG's parse stream separates the parts of a hyphenated
+        // word with a blank '-' token (ts_parse('qwe-wer') ->
+        // whole, 'qwe', '-', 'wer').
+        let mut in_parts = false;
+        let mut seen_part = false;
+        for t in toks {
+            let is_part = matches!(t.ty, 9 | 10 | 11);
+            if is_part && in_parts && seen_part {
+                out.push(FullToken {
+                    ty: 12,
+                    text: "-".to_string(),
+                });
+            }
+            if matches!(t.ty, 15 | 16 | 17) {
+                in_parts = true;
+                seen_part = false;
+            } else if is_part {
+                seen_part = true;
+            } else {
+                in_parts = false;
+                seen_part = false;
+            }
+            out.push(FullToken {
+                ty: t.ty,
+                text: t.text,
+            });
+        }
+    };
+    while i < n {
+        let c = w[i];
+        // Tag token (quote-aware scan; an invalid '<' falls through
+        // to the blank handling below).
+        if c == '<' {
+            if let Some(end) = scan_tag(&w, i) {
+                out.push(FullToken {
+                    ty: 13,
+                    text: w[i..end].iter().collect(),
+                });
+                i = end;
+                continue;
+            }
+        }
+        // Entity token.
+        if c == '&' {
+            if let Some(end) = entity_end(&w, i) {
+                out.push(FullToken {
+                    ty: 23,
+                    text: w[i..end].iter().collect(),
+                });
+                i = end;
+                continue;
+            }
+        }
+        // Word-ish run (incl. protocol).
+        if ts_is_word_char(c)
+            || ((c == '+' || c == '-')
+                && i + 1 < n
+                && (w[i + 1].is_ascii_digit()
+                    || (w[i + 1] == '.' && i + 2 < n && w[i + 2].is_ascii_digit())))
+        {
+            // Protocol: wordchars '://'.
+            let mut j = i;
+            while j < n && ts_is_word_char(w[j]) {
+                j += 1;
+            }
+            if j > i && j + 2 < n && w[j] == ':' && w[j + 1] == '/' && w[j + 2] == '/' {
+                out.push(FullToken {
+                    ty: 14,
+                    text: w[i..j + 3].iter().collect(),
+                });
+                i = j + 3;
+                // The remainder over URL characters is the URL
+                // body: decompose like ts_tokenize's URL handling.
+                let mut k = i;
+                while k < n && is_urlchar(w[k]) {
+                    k += 1;
+                }
+                let url: String = w[i..k].iter().collect();
+                if !url.is_empty() {
+                    let (host, path) = match url.find('/') {
+                        Some(p) => (&url[..p], &url[p..]),
+                        None => (&url[..], ""),
+                    };
+                    if path.len() > 1 {
+                        out.push(FullToken {
+                            ty: 5,
+                            text: url.clone(),
+                        });
+                        out.push(FullToken {
+                            ty: 6,
+                            text: host.to_string(),
+                        });
+                        out.push(FullToken {
+                            ty: 18,
+                            text: path.to_string(),
+                        });
+                        i = k;
+                    } else if !host.is_empty() {
+                        out.push(FullToken {
+                            ty: 6,
+                            text: host.to_string(),
+                        });
+                        // A bare "/" path is not part of the URL:
+                        // leave it for the blank handling.
+                        i = if path.len() == 1 { k - 1 } else { k };
+                    } else {
+                        i = k;
+                    }
+                } else {
+                    i = k;
+                }
+                continue;
+            }
+            // General run.
+            let mut k = i;
+            if c == '+' || c == '-' {
+                k = i + 1;
+            }
+            while k < n
+                && (ts_is_word_char(w[k]) || matches!(w[k], '.' | '-' | '/' | ':' | '@' | '~'))
+            {
+                k += 1;
+            }
+            let run: String = w[i..k].iter().collect();
+            // A bare host+path (no protocol) decomposes as
+            // url+host+url_path in the full stream (PG:
+            // 1aew.werc.ewr/?ad=qwe&dw); the path tail scans over
+            // URL characters, past the run characters proper.
+            if let Some(slash) = run.find('/') {
+                let head = &run[..slash];
+                if host_head_ok(head) {
+                    let mut e = k;
+                    while e < n && is_urlchar(w[e]) {
+                        e += 1;
+                    }
+                    let full: String = w[i..e].iter().collect();
+                    let path = &full[slash..];
+                    if path.len() > 1 {
+                        out.push(FullToken {
+                            ty: 5,
+                            text: full.clone(),
+                        });
+                        out.push(FullToken {
+                            ty: 6,
+                            text: head.to_string(),
+                        });
+                        out.push(FullToken {
+                            ty: 18,
+                            text: path.to_string(),
+                        });
+                        i = e;
+                        continue;
+                    }
+                    // Bare "/" path: host only; leave the '/' for
+                    // the blank handling.
+                    out.push(FullToken {
+                        ty: 6,
+                        text: head.to_string(),
+                    });
+                    i += slash;
+                    continue;
+                }
+            }
+            let mut toks = Vec::new();
+            emit_run(&run, &mut toks, true);
+            push_raw(&mut out, toks);
+            i = k;
+            continue;
+        }
+        // File/path run starting with '/' or '~/'.
+        if (c == '/' || c == '~')
+            && i + 1 < n
+            && (ts_is_word_char(w[i + 1]) || w[i + 1] == '/' || w[i + 1] == '.')
+        {
+            let mut k = i;
+            while k < n
+                && (ts_is_word_char(w[k]) || matches!(w[k], '.' | '-' | '/' | ':' | '@' | '~'))
+            {
+                k += 1;
+            }
+            let run: String = w[i..k].iter().collect();
+            let mut toks = Vec::new();
+            emit_run(&run, &mut toks, true);
+            push_raw(&mut out, toks);
+            i = k;
+            continue;
+        }
+        // Blank run: maximal run of separator characters, stopping
+        // at a word char, a tag start, an entity start, or a sign
+        // that begins a number.
+        let start = i;
+        while i < n {
+            let c = w[i];
+            if ts_is_word_char(c) {
+                break;
+            }
+            // PG's InSpace state ends the blank token before '<',
+            // and (once the blank has started) before '-', '+',
+            // '&', '/' — those characters begin their own tokens.
+            if c == '<' && i > start {
+                break;
+            }
+            if matches!(c, '-' | '+' | '&' | '/') && i > start {
+                break;
+            }
+            if c == '&' && entity_end(&w, i).is_some() {
+                break;
+            }
+            if (c == '+' || c == '-')
+                && i + 1 < n
+                && (w[i + 1].is_ascii_digit()
+                    || (w[i + 1] == '.' && i + 2 < n && w[i + 2].is_ascii_digit()))
+            {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+        }
+        out.push(FullToken {
+            ty: 12,
+            text: w[start..i].iter().collect(),
+        });
+    }
+    // PG's InSpace produces maximal blank runs, so adjacent blank
+    // tokens (e.g. a trimmed '.' from emit_run next to a following
+    // space blank) are a single token in the real parse stream.
+    // One exception: a blank that starts with a failed-tag '<'
+    // begins a fresh InSpace run in PG and never merges backward.
+    let mut merged: Vec<FullToken> = Vec::with_capacity(out.len());
+    for t in out {
+        if t.ty == 12 && !t.text.starts_with('<') {
+            if let Some(last) = merged.last_mut().filter(|l: &&mut FullToken| l.ty == 12) {
+                last.text.push_str(&t.text);
+                continue;
+            }
+        }
+        merged.push(t);
+    }
+    merged
+}
+
+/// v2.60: ts_parse rows: (tokid, token) for every parser token.
+pub(crate) fn ts_parse_rows(text: &str) -> Vec<(i32, String)> {
+    ts_tokenize_full(text)
+        .into_iter()
+        .map(|t| (t.ty, t.text))
+        .collect()
+}
+
+/// v2.60: ts_debug rows: (alias, description, token, dictionaries,
+/// dictionary, lexemes) — PG's ts_debug: every parser token,
+/// blanks included (with an empty dictionary chain); `dictionaries`
+/// is the config's chain for the token type,
+/// `dictionary` the chain member that produced the lexemes (empty
+/// when none did), `lexemes` its output (NULL for a stopword —
+/// rendered by the caller; here an empty Vec with stop=true).
+pub(crate) fn ts_debug_rows(
+    cfg: &TsConfig,
+    text: &str,
+) -> Vec<(
+    String,
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    Vec<String>,
+    bool,
+)> {
+    let mut out = Vec::new();
+    for t in ts_tokenize_full(text) {
+        let (alias, descr) = match super::tsdict::TOKEN_TYPES
+            .iter()
+            .find(|(id, _, _)| *id == t.ty)
+        {
+            Some((_, a, d)) => (a.to_string(), d.to_string()),
+            None => (String::new(), String::new()),
+        };
+        let chain = cfg.cfg.chain(t.ty);
+        let dict_names: Vec<String> = chain.iter().map(|d| d.name.clone()).collect();
+        let mut used: Option<String> = None;
+        let mut lexemes: Vec<String> = Vec::new();
+        let mut stop = false;
+        if !chain.is_empty() {
+            // The thesaurus stream pass does not apply in ts_debug
+            // (PG lexizes each token independently there too, with
+            // the thesaurus in its per-token mode).
+            for d in chain {
+                let (lex, st) = super::tsdict::dict_lexize_one(&d.kind, &t.text);
+                if st {
+                    used = Some(d.name.clone());
+                    stop = true;
+                    break;
+                }
+                if let Some(v) = lex {
+                    used = Some(d.name.clone());
+                    lexemes = v.into_iter().map(|(w, _)| w).collect();
+                    break;
+                }
+            }
+        }
+        out.push((alias, descr, t.text, dict_names, used, lexemes, stop));
+    }
+    out
+}
+
+/// v2.60: ts_stat core: count (word -> (ndoc, nentry)) over a set
+/// of tsvectors, optionally restricted to entries carrying one of
+/// the weight letters in `weights` (PG: the weights string selects
+/// which weighted positions count; entries with NO positions —
+/// stripped — always count).
+pub(crate) fn ts_stat_rows(
+    vectors: &[TsVectorVal],
+    weights: Option<&str>,
+) -> Vec<(String, i64, i64)> {
+    let mask: u8 = match weights {
+        None => 0,
+        Some(ws) => {
+            let mut m = 0u8;
+            for c in ws.chars() {
+                match c {
+                    'A' | 'a' => m |= 1 << 3,
+                    'B' | 'b' => m |= 1 << 2,
+                    'C' | 'c' => m |= 1 << 1,
+                    'D' | 'd' => m |= 1 << 0,
+                    _ => {}
+                }
+            }
+            m
+        }
+    };
+    let mut counts: std::collections::HashMap<String, (i64, i64)> =
+        std::collections::HashMap::new();
+    for v in vectors {
+        for (lexeme, positions) in &v.entries {
+            // PG ts_stat (tsvector_op.c insertStatEntry): with no
+            // weights argument a position-less entry counts once;
+            // with weights it counts only matching positions (and a
+            // position-less entry counts zero).
+            let n = if mask == 0 {
+                if positions.is_empty() {
+                    1
+                } else {
+                    positions.len() as i64
+                }
+            } else if positions.is_empty() {
+                0
+            } else {
+                positions
+                    .iter()
+                    .filter(|(_, w)| mask & (1u8 << *w) != 0)
+                    .count() as i64
+            };
+            if n == 0 && mask != 0 {
+                continue;
+            }
+            let ent = counts.entry(lexeme.clone()).or_insert((0, 0));
+            ent.0 += 1;
+            ent.1 += n;
+        }
+    }
+    let mut rows: Vec<(String, i64, i64)> =
+        counts.into_iter().map(|(w, (d, n))| (w, d, n)).collect();
+    rows.sort_by(|a, b| ts_cmp_str(a.0.as_bytes(), b.0.as_bytes()));
+    rows
+}
+
+// =====================================================================
+// v2.60: text-search SRFs (FROM-clause + target-list expansion).
+// =====================================================================
+
+/// Resolve a parser argument (regparser): a name or OID. Only the
+/// `default` parser has an implementation; user parsers record the
+/// default lextype family, so their token table is the same.
+fn ts_parser_arg(db: &crate::storage::Database, v: &Value) -> Result<(), ExecError> {
+    match v {
+        Value::Text(t) | Value::BpChar(t) => {
+            if super::tsdict::find_parser(db, t).is_some() {
+                Ok(())
+            } else {
+                Err(exec_err(
+                    "42704",
+                    format!("text search parser \"{}\" does not exist", t),
+                ))
+            }
+        }
+        Value::SmallInt(i) => ts_parser_arg_oid(db, *i as i64),
+        Value::Int(i) => ts_parser_arg_oid(db, *i as i64),
+        Value::BigInt(i) => ts_parser_arg_oid(db, *i),
+        _ => Err(exec_err(
+            "42704",
+            format!(
+                "text search parser \"{}\" does not exist",
+                v.to_text().unwrap_or_default()
+            ),
+        )),
+    }
+}
+
+fn ts_parser_arg_oid(db: &crate::storage::Database, oid: i64) -> Result<(), ExecError> {
+    if super::tsdict::all_parsers(db)
+        .iter()
+        .any(|p| p.oid as i64 == oid)
+    {
+        Ok(())
+    } else {
+        Err(exec_err(
+            "42704",
+            format!("text search parser \"{}\" does not exist", oid),
+        ))
+    }
+}
+
+fn text_array_val(elems: Vec<String>) -> Value {
+    // PG's empty array has NO dimensions (array_dims -> NULL,
+    // array_ndims -> 0); a [0] dim would render as [1:0].
+    let (dims, lower) = if elems.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        (vec![elems.len() as i32], vec![1])
+    };
+    Value::Array(Box::new(crate::storage::ArrayVal {
+        elem: crate::storage::ArrayElem::Text,
+        dims,
+        lower,
+        elems: elems.into_iter().map(Value::text).collect(),
+    }))
+}
+
+/// The FROM-clause SRF evaluation (join.rs eval_srf_call hook).
+/// Returns (column names, column types, rows).
+pub(crate) fn eval_ts_srf(
+    q: &mut super::Q,
+    name: &str,
+    vals: &[Value],
+) -> Result<(Vec<String>, Vec<ColType>, Vec<Row>), ExecError> {
+    match name {
+        "ts_token_type" => {
+            if vals.len() != 1 {
+                return Err(no_ts_func(name, vals));
+            }
+            ts_parser_arg(&q.eng.db, &vals[0])?;
+            let names = vec![
+                "tokid".to_string(),
+                "alias".to_string(),
+                "description".to_string(),
+            ];
+            let types = vec![ColType::Int, ColType::Text, ColType::Text];
+            let rows = super::tsdict::TOKEN_TYPES
+                .iter()
+                .map(|(id, a, d)| {
+                    Row::new(vec![
+                        Value::Int(*id as i64),
+                        Value::text(a.to_string()),
+                        Value::text(d.to_string()),
+                    ])
+                })
+                .collect();
+            Ok((names, types, rows))
+        }
+        "ts_parse" => {
+            if vals.len() != 2 {
+                return Err(no_ts_func(name, vals));
+            }
+            ts_parser_arg(&q.eng.db, &vals[0])?;
+            let text = ts_text_arg(&vals[1]).ok_or_else(|| no_ts_func(name, vals))?;
+            let names = vec!["tokid".to_string(), "token".to_string()];
+            let types = vec![ColType::Int, ColType::Text];
+            let rows = ts_parse_rows(&text)
+                .into_iter()
+                .map(|(id, tok)| Row::new(vec![Value::Int(id as i64), Value::text(tok)]))
+                .collect();
+            Ok((names, types, rows))
+        }
+        "ts_debug" => {
+            if vals.len() != 2 {
+                return Err(no_ts_func(name, vals));
+            }
+            let cfg = resolve_config_value_db(&q.eng.db, &vals[0])?;
+            let text = ts_text_arg(&vals[1]).ok_or_else(|| no_ts_func(name, vals))?;
+            let names = [
+                "alias",
+                "description",
+                "token",
+                "dictionaries",
+                "dictionary",
+                "lexemes",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+            let types = vec![
+                ColType::Text,
+                ColType::Text,
+                ColType::Text,
+                ColType::Array(crate::storage::ArrayElem::Text),
+                ColType::Text,
+                ColType::Array(crate::storage::ArrayElem::Text),
+            ];
+            let rows = ts_debug_rows(&cfg, &text)
+                .into_iter()
+                .map(|(alias, descr, token, dicts, used, lexemes, stop)| {
+                    let claimed = used.is_some() || stop;
+                    Row::new(vec![
+                        Value::text(alias),
+                        Value::text(descr),
+                        Value::text(token),
+                        text_array_val(dicts),
+                        match used {
+                            Some(u) => Value::text(u),
+                            None => Value::Null,
+                        },
+                        // PG ts_debug: lexemes is NULL only when no
+                        // dictionary claimed the token (blank, or a
+                        // type with no chain); a stopword yields an
+                        // EMPTY array, not NULL.
+                        if claimed {
+                            text_array_val(lexemes)
+                        } else {
+                            Value::Null
+                        },
+                    ])
+                })
+                .collect();
+            Ok((names, types, rows))
+        }
+        "ts_stat" => {
+            if !(1..=2).contains(&vals.len()) {
+                return Err(no_ts_func(name, vals));
+            }
+            let sql = ts_text_arg(&vals[0]).ok_or_else(|| no_ts_func(name, vals))?;
+            let weights = if vals.len() == 2 {
+                Some(ts_text_arg(&vals[1]).ok_or_else(|| no_ts_func(name, vals))?)
+            } else {
+                None
+            };
+            let rows_in = super::funcs::internal_select_rows(q, &sql)?;
+            let mut vectors = Vec::new();
+            for row in &rows_in {
+                match row.first() {
+                    Some(Value::TsVector(v)) => vectors.push((**v).clone()),
+                    Some(Value::Text(t)) | Some(Value::BpChar(t)) => {
+                        vectors.push(parse_tsvector(t)?);
+                    }
+                    _ => {
+                        return Err(exec_err(
+                            "42804",
+                            "ts_stat: query must return a tsvector column".to_string(),
+                        ));
+                    }
+                }
+            }
+            let names = vec!["word".to_string(), "ndoc".to_string(), "nentry".to_string()];
+            let types = vec![ColType::Text, ColType::Int, ColType::Int];
+            let rows = ts_stat_rows(&vectors, weights.as_deref())
+                .into_iter()
+                .map(|(w, d, n)| Row::new(vec![Value::text(w), Value::Int(d), Value::Int(n)]))
+                .collect();
+            Ok((names, types, rows))
+        }
+        // Scalar text-search functions in FROM: a one-row table
+        // named for the function (PG19 func_table), evaluated
+        // through the registry-aware dispatch.
+        _ => {
+            if let Some(r) = eval_ts_func_db(q, name, vals) {
+                let v = r?;
+                let ty = v.col_type();
+                Ok((vec![name.to_string()], vec![ty], vec![Row::new(vec![v])]))
+            } else {
+                Err(no_ts_func(name, vals))
+            }
+        }
+    }
+}
+
+/// Resolve a regconfig argument against the registry (eval_ts_srf
+/// helper, also used by the target-list SRF path).
+pub(crate) fn resolve_config_value_db(
+    db: &crate::storage::Database,
+    v: &Value,
+) -> Result<TsConfig, ExecError> {
+    match v {
+        Value::Text(t) | Value::BpChar(t) => {
+            super::tsdict::resolve_config(db, t).map(TsConfig::from_resolved)
+        }
+        Value::SmallInt(i) => {
+            super::tsdict::resolve_config_oid(db, *i as i64).map(TsConfig::from_resolved)
+        }
+        Value::Int(i) => {
+            super::tsdict::resolve_config_oid(db, *i as i64).map(TsConfig::from_resolved)
+        }
+        Value::BigInt(i) => super::tsdict::resolve_config_oid(db, *i).map(TsConfig::from_resolved),
+        _ => ts_config_arg(v),
     }
 }

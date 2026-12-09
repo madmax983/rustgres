@@ -826,7 +826,7 @@ pub(crate) fn eval_array_func(name: &str, vals: &[Value]) -> Result<Value, ExecE
             None => return Ok(None),
             Some(d) => d,
         };
-        if a.ndim() == 0 || d < 1 || d > a.ndim() as i64 {
+        if a.ndim() == 0 || a.nitems() == 0 || d < 1 || d > a.ndim() as i64 {
             return Ok(None);
         }
         let i = (d - 1) as usize;
@@ -847,11 +847,12 @@ pub(crate) fn eval_array_func(name: &str, vals: &[Value]) -> Result<Value, ExecE
         }),
         "array_ndims" => Ok(match arr(0)? {
             None => Value::Null,
+            Some(a) if a.nitems() == 0 => Value::Int(0),
             Some(a) => Value::Int(a.ndim() as i64),
         }),
         "array_dims" => Ok(match arr(0)? {
             None => Value::Null,
-            Some(a) if a.ndim() == 0 => Value::Null,
+            Some(a) if a.ndim() == 0 || a.nitems() == 0 => Value::Null,
             Some(a) => {
                 let mut s = String::new();
                 for (d, l) in a.dims.iter().zip(a.lower.iter()) {

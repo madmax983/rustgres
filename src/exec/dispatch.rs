@@ -851,6 +851,126 @@ pub(crate) fn execute_inner(
         Stmt::AlterDatabaseRefreshCollation { name } => {
             crate::exec::collate::exec_alter_database_refresh_collation(eng, ctx, name)
         }
+        // --- v2.60: TEXT SEARCH DDL ---
+        Stmt::CreateTsDict {
+            name,
+            if_not_exists,
+            options,
+        } => crate::exec::tsdict::exec_create_ts_dict(eng, ctx, name, *if_not_exists, options),
+        Stmt::AlterTsDict { name, options } => {
+            crate::exec::tsdict::exec_alter_ts_dict(eng, ctx, name, options)
+        }
+        Stmt::DropTsDict {
+            names,
+            if_exists,
+            cascade,
+        } => crate::exec::tsdict::exec_drop_ts(
+            eng,
+            ctx,
+            crate::sql::TsObjKind::Dictionary,
+            names,
+            *if_exists,
+            *cascade,
+        ),
+        Stmt::CreateTsConfig {
+            name,
+            if_not_exists,
+            parser,
+            copy,
+        } => crate::exec::tsdict::exec_create_ts_config(
+            eng,
+            ctx,
+            name,
+            *if_not_exists,
+            parser.as_deref(),
+            copy.as_deref(),
+        ),
+        Stmt::AlterTsConfig { name, action } => {
+            crate::exec::tsdict::exec_alter_ts_config(eng, ctx, name, action)
+        }
+        Stmt::DropTsConfig {
+            names,
+            if_exists,
+            cascade,
+        } => crate::exec::tsdict::exec_drop_ts(
+            eng,
+            ctx,
+            crate::sql::TsObjKind::Configuration,
+            names,
+            *if_exists,
+            *cascade,
+        ),
+        Stmt::CreateTsParser {
+            name,
+            if_not_exists,
+            start,
+            gettoken,
+            end,
+            lextypes,
+            headline,
+        } => crate::exec::tsdict::exec_create_ts_parser(
+            eng,
+            ctx,
+            name,
+            *if_not_exists,
+            start,
+            gettoken,
+            end,
+            lextypes,
+            headline.as_deref(),
+        ),
+        Stmt::DropTsParser {
+            names,
+            if_exists,
+            cascade,
+        } => crate::exec::tsdict::exec_drop_ts(
+            eng,
+            ctx,
+            crate::sql::TsObjKind::Parser,
+            names,
+            *if_exists,
+            *cascade,
+        ),
+        Stmt::CreateTsTemplate {
+            name,
+            if_not_exists,
+            init,
+            lexize,
+        } => crate::exec::tsdict::exec_create_ts_template(
+            eng,
+            ctx,
+            name,
+            *if_not_exists,
+            init.as_deref(),
+            lexize,
+        ),
+        Stmt::DropTsTemplate {
+            names,
+            if_exists,
+            cascade,
+        } => crate::exec::tsdict::exec_drop_ts(
+            eng,
+            ctx,
+            crate::sql::TsObjKind::Template,
+            names,
+            *if_exists,
+            *cascade,
+        ),
+        Stmt::AlterTsRename {
+            kind,
+            name,
+            rename_to,
+            owner_to,
+            set_schema,
+        } => crate::exec::tsdict::exec_alter_ts_rename(
+            eng,
+            ctx,
+            *kind,
+            name,
+            rename_to.as_deref(),
+            owner_to.as_deref(),
+            set_schema.as_deref(),
+        ),
         // --- v0.97: ALTER DOMAIN ---
         Stmt::AlterDomain { name, action } => exec_alter_domain(eng, ctx, name, action),
         // --- v1.09: ALTER FUNCTION ---

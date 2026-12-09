@@ -1150,6 +1150,7 @@ impl Parser {
                 }
                 Token::Ident(s) if s == "table" => self.parse_alter(),
                 Token::Ident(s) if s == "index" => self.parse_alter_index(),
+                Token::Ident(s) if s == "text" => self.parse_alter_text_search(),
                 Token::Ident(s) if s == "statistics" => self.parse_alter_statistics(),
                 Token::Ident(s) if s == "view" => self.parse_alter_view(false),
                 Token::Ident(s) if s == "materialized" => self.parse_alter_view(true),
@@ -1882,6 +1883,14 @@ impl Parser {
     }
 
     pub(crate) fn parse_create(&mut self) -> Result<Stmt, SqlError> {
+        // v2.60: CREATE TEXT SEARCH {DICTIONARY|CONFIGURATION|PARSER|TEMPLATE}.
+        if matches!(self.peek(), Token::Ident(s) if s == "text")
+            && matches!(self.peek2(), Token::Ident(s) if s == "search")
+        {
+            self.next(); // 'text'
+            self.next(); // 'search'
+            return self.parse_create_text_search();
+        }
         // v2.36: CREATE FOREIGN DATA WRAPPER / CREATE FOREIGN TABLE /
         // CREATE SERVER / CREATE USER MAPPING.
         if matches!(self.peek(), Token::Ident(s) if s == "foreign") {
@@ -6955,6 +6964,12 @@ impl Parser {
                     crate::sql::Expr::Literal(crate::sql::Literal::Text(t)) => t.to_string(),
                     crate::sql::Expr::Literal(crate::sql::Literal::Int(i)) => i.to_string(),
                     crate::sql::Expr::Literal(crate::sql::Literal::Float(f)) => f.to_string(),
+                    // v2.60: PG19's grammar also accepts a bare
+                    // ColId as a trigger argument, passed as its
+                    // name string (tsvector_update_trigger(a,
+                    // 'pg_catalog.english', t) names its columns
+                    // this way).
+                    crate::sql::Expr::Column { name, .. } => name.clone(),
                     _ => format!("{:?}", arg),
                 });
                 if !matches!(self.peek(), Token::Comma) {
@@ -10874,6 +10889,359 @@ impl Parser {
             owner_to: None,
             set_schema: None,
             refresh_version: true,
+        })
+    }
+
+    // ---------------------------------------------------------------
+    // v2.60: TEXT SEARCH DDL (PG19 gram.y TSDictionaryStmt /
+    // TSConfigStmt / TSParserStmt / TSTemplateStmt and the ALTER
+    // forms in commands/tsearchcmds.c).
+    // ---------------------------------------------------------------
+
+    pub(crate) fn parse_ts_kind(&mut self) -> Result<crate::sql::TsObjKind, SqlError> {
+        match self.next() {
+            Token::Ident(s) if s == "dictionary" => Ok(crate::sql::TsObjKind::Dictionary),
+            Token::Ident(s) if s == "configuration" => Ok(crate::sql::TsObjKind::Configuration),
+            Token::Ident(s) if s == "parser" => Ok(crate::sql::TsObjKind::Parser),
+            Token::Ident(s) if s == "template" => Ok(crate::sql::TsObjKind::Template),
+            other => Err(err(format!(
+                "syntax error: expected DICTIONARY, CONFIGURATION, PARSER or TEMPLATE after TEXT SEARCH, found {:?}",
+                other
+            ))),
+        }
+    }
+
+    /// One DefElem list `( name = value [, ...] )` for TEXT SEARCH
+    /// DDL. Values: string literal, number, or bare word (ident /
+    /// quoted ident). Names record quotedness (PG rejects quoted
+    /// non-lowercase option names at execution with the template's
+    /// "unrecognized ... parameter" error).
+    pub(crate) fn parse_ts_options(
+        &mut self,
+    ) -> Result<Vec<(String, bool, crate::sql::TsOptVal)>, SqlError> {
+        self.expect(Token::LParen, "'('")?;
+        let mut out = Vec::new();
+        if *self.peek() == Token::RParen {
+            self.next();
+            return Ok(out);
+        }
+        loop {
+            let (name, quoted) = match self.next() {
+                Token::Ident(s) => (s, false),
+                Token::QIdent(s) => (s, true),
+                other => {
+                    return Err(err(format!(
+                        "syntax error: expected option name, found {:?}",
+                        other
+                    )));
+                }
+            };
+            self.expect(Token::Eq, "'='")?;
+            // A bare-word value may be a qualified name
+            // (TEMPLATE = pg_catalog.simple, Dictionary =
+            // pg_catalog.english_stem): fold Dot continuations.
+            if matches!(self.peek(), Token::Ident(_) | Token::QIdent(_)) {
+                let mut qname = match self.next() {
+                    Token::Ident(s) | Token::QIdent(s) => s,
+                    _ => unreachable!(),
+                };
+                while *self.peek() == Token::Dot {
+                    self.next();
+                    match self.next() {
+                        Token::Ident(s) | Token::QIdent(s) => {
+                            qname.push('.');
+                            qname.push_str(&s);
+                        }
+                        other => {
+                            return Err(err(format!(
+                                "syntax error: expected identifier after '.', found {:?}",
+                                other
+                            )));
+                        }
+                    }
+                }
+                let value = crate::sql::TsOptVal::Str(qname);
+                out.push((name, quoted, value));
+                if *self.peek() == Token::Comma {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
+            let value = match self.next() {
+                Token::Str(s) => crate::sql::TsOptVal::Str(s),
+                Token::Number(n) => crate::sql::TsOptVal::Num(n),
+                Token::Ident(s) => crate::sql::TsOptVal::Str(s),
+                Token::QIdent(s) => crate::sql::TsOptVal::Str(s),
+                Token::Minus => match self.next() {
+                    Token::Number(n) => crate::sql::TsOptVal::Num(format!("-{n}")),
+                    other => {
+                        return Err(err(format!(
+                            "syntax error: expected number after '-', found {:?}",
+                            other
+                        )));
+                    }
+                },
+                other => {
+                    return Err(err(format!(
+                        "syntax error: expected option value, found {:?}",
+                        other
+                    )));
+                }
+            };
+            out.push((name, quoted, value));
+            if *self.peek() == Token::Comma {
+                self.next();
+                continue;
+            }
+            break;
+        }
+        self.expect(Token::RParen, "')'")?;
+        Ok(out)
+    }
+
+    pub(crate) fn parse_create_text_search(&mut self) -> Result<Stmt, SqlError> {
+        let kind = self.parse_ts_kind()?;
+        let if_not_exists = if self.eat_keyword("if") {
+            self.expect_keyword("not")?;
+            self.expect_keyword("exists")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_table_name()?;
+        match kind {
+            crate::sql::TsObjKind::Dictionary => {
+                let options = self.parse_ts_options()?;
+                Ok(Stmt::CreateTsDict {
+                    name,
+                    if_not_exists,
+                    options,
+                })
+            }
+            crate::sql::TsObjKind::Configuration => {
+                self.expect(Token::LParen, "'('")?;
+                let (mut parser, mut copy) = (None, None);
+                loop {
+                    if self.eat_keyword("parser") {
+                        self.expect(Token::Eq, "'='")?;
+                        parser = Some(self.parse_table_name()?);
+                    } else if self.eat_keyword("copy") {
+                        self.expect(Token::Eq, "'='")?;
+                        copy = Some(self.parse_table_name()?);
+                    } else {
+                        return Err(err(
+                            "syntax error: expected PARSER or COPY in CREATE TEXT SEARCH CONFIGURATION"
+                                .to_string(),
+                        ));
+                    }
+                    if *self.peek() == Token::Comma {
+                        self.next();
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(Token::RParen, "')'")?;
+                Ok(Stmt::CreateTsConfig {
+                    name,
+                    if_not_exists,
+                    parser,
+                    copy,
+                })
+            }
+            crate::sql::TsObjKind::Parser => {
+                let options = self.parse_ts_options()?;
+                let get = |k: &str| {
+                    options
+                        .iter()
+                        .find(|(n, _, _)| n.eq_ignore_ascii_case(k))
+                        .map(|(_, _, v)| match v {
+                            crate::sql::TsOptVal::Str(s) => s.clone(),
+                            crate::sql::TsOptVal::Num(n) => n.clone(),
+                        })
+                };
+                Ok(Stmt::CreateTsParser {
+                    name,
+                    if_not_exists,
+                    start: get("start").unwrap_or_default(),
+                    gettoken: get("gettoken").unwrap_or_default(),
+                    end: get("end").unwrap_or_default(),
+                    lextypes: get("lextypes").unwrap_or_default(),
+                    headline: get("headline"),
+                })
+            }
+            crate::sql::TsObjKind::Template => {
+                let options = self.parse_ts_options()?;
+                let get = |k: &str| {
+                    options
+                        .iter()
+                        .find(|(n, _, _)| n.eq_ignore_ascii_case(k))
+                        .map(|(_, _, v)| match v {
+                            crate::sql::TsOptVal::Str(s) => s.clone(),
+                            crate::sql::TsOptVal::Num(n) => n.clone(),
+                        })
+                };
+                Ok(Stmt::CreateTsTemplate {
+                    name,
+                    if_not_exists,
+                    init: get("init"),
+                    lexize: get("lexize").unwrap_or_default(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn parse_alter_text_search(&mut self) -> Result<Stmt, SqlError> {
+        self.next(); // 'text'
+        self.expect_keyword("search")?;
+        let kind = self.parse_ts_kind()?;
+        let name = self.parse_table_name()?;
+        // Generic actions: RENAME TO / OWNER TO / SET SCHEMA.
+        if self.eat_keyword("rename") {
+            self.expect_keyword("to")?;
+            let rename_to = self.expect_ident()?;
+            return Ok(Stmt::AlterTsRename {
+                kind,
+                name,
+                rename_to: Some(rename_to),
+                owner_to: None,
+                set_schema: None,
+            });
+        }
+        if self.eat_keyword("owner") {
+            self.expect_keyword("to")?;
+            let owner_to = self.expect_ident()?;
+            return Ok(Stmt::AlterTsRename {
+                kind,
+                name,
+                rename_to: None,
+                owner_to: Some(owner_to),
+                set_schema: None,
+            });
+        }
+        if matches!(self.peek(), Token::Ident(s) if s == "set") {
+            let save = self.pos;
+            self.next(); // 'set'
+            if self.eat_keyword("schema") {
+                let set_schema = self.expect_ident()?;
+                return Ok(Stmt::AlterTsRename {
+                    kind,
+                    name,
+                    rename_to: None,
+                    owner_to: None,
+                    set_schema: Some(set_schema),
+                });
+            }
+            self.pos = save;
+        }
+        match kind {
+            crate::sql::TsObjKind::Dictionary => {
+                let options = self.parse_ts_options()?;
+                Ok(Stmt::AlterTsDict { name, options })
+            }
+            crate::sql::TsObjKind::Configuration => {
+                let action = self.parse_alter_ts_config_action()?;
+                Ok(Stmt::AlterTsConfig { name, action })
+            }
+            _ => Err(err(
+                "syntax error: expected RENAME, OWNER or SET SCHEMA for ALTER TEXT SEARCH"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// ALTER TEXT SEARCH CONFIGURATION mapping actions (PG19
+    /// AlterTSConfigStmt: ALTCONFIG_ADD/ALTER/DROP_MAPPING + REPLACE).
+    pub(crate) fn parse_alter_ts_config_action(
+        &mut self,
+    ) -> Result<crate::sql::TsConfigAction, SqlError> {
+        let parse_types = |p: &mut Self| -> Result<Vec<String>, SqlError> {
+            let mut types = Vec::new();
+            loop {
+                types.push(p.expect_ident()?);
+                if *p.peek() == Token::Comma {
+                    // A comma may separate types OR end the FOR list
+                    // (WITH follows). PG's grammar is unambiguous
+                    // because WITH is a keyword token: types are idents,
+                    // and after a comma another ident continues the
+                    // list unless it is the WITH keyword — but dict
+                    // names in ADD/ALTER ... WITH are also idents.
+                    // Disambiguate: the FOR list ends at WITH; a comma
+                    // directly before WITH belongs to the list end.
+                    let save = p.pos;
+                    p.next(); // ','
+                    match p.peek() {
+                        Token::Ident(s) if s == "with" => {
+                            p.pos = save;
+                            break;
+                        }
+                        _ => continue,
+                    }
+                }
+                break;
+            }
+            Ok(types)
+        };
+        let parse_dicts = |p: &mut Self| -> Result<Vec<String>, SqlError> {
+            let mut dicts = Vec::new();
+            loop {
+                dicts.push(p.parse_table_name()?);
+                if *p.peek() == Token::Comma {
+                    p.next();
+                    continue;
+                }
+                break;
+            }
+            Ok(dicts)
+        };
+        if self.eat_keyword("add") {
+            self.expect_keyword("mapping")?;
+            self.expect_keyword("for")?;
+            let types = parse_types(self)?;
+            self.expect_keyword("with")?;
+            let dicts = parse_dicts(self)?;
+            return Ok(crate::sql::TsConfigAction::AddMapping { types, dicts });
+        }
+        if self.eat_keyword("drop") {
+            self.expect_keyword("mapping")?;
+            let if_exists = if self.eat_keyword("if") {
+                self.expect_keyword("exists")?;
+                true
+            } else {
+                false
+            };
+            self.expect_keyword("for")?;
+            let types = parse_types(self)?;
+            return Ok(crate::sql::TsConfigAction::DropMapping { types, if_exists });
+        }
+        // ALTER MAPPING ...
+        self.expect_keyword("alter")?;
+        self.expect_keyword("mapping")?;
+        if self.eat_keyword("replace") {
+            let old = self.parse_table_name()?;
+            self.expect_keyword("with")?;
+            let new = self.parse_table_name()?;
+            return Ok(crate::sql::TsConfigAction::AlterMappingReplace {
+                types: None,
+                old,
+                new,
+            });
+        }
+        let mut types = None;
+        if self.eat_keyword("for") {
+            types = Some(parse_types(self)?);
+        }
+        if self.eat_keyword("replace") {
+            let old = self.parse_table_name()?;
+            self.expect_keyword("with")?;
+            let new = self.parse_table_name()?;
+            return Ok(crate::sql::TsConfigAction::AlterMappingReplace { types, old, new });
+        }
+        self.expect_keyword("with")?;
+        let dicts = parse_dicts(self)?;
+        Ok(crate::sql::TsConfigAction::AlterMappingFor {
+            types: types.unwrap_or_default(),
+            dicts,
         })
     }
 
@@ -21254,6 +21622,51 @@ impl Parser {
     }
 
     pub(crate) fn parse_drop(&mut self) -> Result<Stmt, SqlError> {
+        // v2.60: DROP TEXT SEARCH {DICTIONARY|CONFIGURATION|PARSER|TEMPLATE}.
+        if matches!(self.peek(), Token::Ident(s) if s == "text")
+            && matches!(self.peek2(), Token::Ident(s) if s == "search")
+        {
+            self.next(); // 'text'
+            self.next(); // 'search'
+            let kind = self.parse_ts_kind()?;
+            let if_exists = if self.eat_keyword("if") {
+                self.expect_keyword("exists")?;
+                true
+            } else {
+                false
+            };
+            let mut names = Vec::new();
+            loop {
+                names.push(self.parse_table_name()?);
+                if !matches!(self.peek(), Token::Comma) {
+                    break;
+                }
+                self.next();
+            }
+            let cascade = self.parse_cascade_opt()?;
+            return Ok(match kind {
+                crate::sql::TsObjKind::Dictionary => Stmt::DropTsDict {
+                    names,
+                    if_exists,
+                    cascade,
+                },
+                crate::sql::TsObjKind::Configuration => Stmt::DropTsConfig {
+                    names,
+                    if_exists,
+                    cascade,
+                },
+                crate::sql::TsObjKind::Parser => Stmt::DropTsParser {
+                    names,
+                    if_exists,
+                    cascade,
+                },
+                crate::sql::TsObjKind::Template => Stmt::DropTsTemplate {
+                    names,
+                    if_exists,
+                    cascade,
+                },
+            });
+        }
         // v2.36: DROP FOREIGN DATA WRAPPER / DROP FOREIGN TABLE /
         // DROP SERVER / DROP USER MAPPING.
         if matches!(self.peek(), Token::Ident(s) if s == "foreign") {

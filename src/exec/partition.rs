@@ -3347,8 +3347,17 @@ pub(crate) fn fire_before_insert_triggers(
         return Ok(rows.iter().map(|r| Some(r.clone())).collect());
     }
     // Resolve and parse each trigger's function body once.
-    let mut bodies: Vec<TriggerBody> = Vec::with_capacity(firing.len());
+    // v2.60: the built-in tsvector update triggers have no user
+    // body (None) and are applied natively in the row loop.
+    let mut bodies: Vec<Option<TriggerBody>> = Vec::with_capacity(firing.len());
     for tr in &firing {
+        if (tr.function == "tsvector_update_trigger"
+            || tr.function == "tsvector_update_trigger_column")
+            && find_function_by_signature(eng, &tr.function, &[]).is_none()
+        {
+            bodies.push(None);
+            continue;
+        }
         let fdef = find_function_by_signature(eng, &tr.function, &[]).ok_or_else(|| {
             exec_err(
                 "42883",
@@ -3361,7 +3370,7 @@ pub(crate) fn fire_before_insert_triggers(
                 format!("invalid trigger function body: {}", e.message),
             )
         })?;
-        bodies.push(body);
+        bodies.push(Some(body));
     }
     let mut out: Vec<Option<Row>> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -3396,7 +3405,16 @@ pub(crate) fn fire_before_insert_triggers(
                 cur = Some(row_vals);
                 continue;
             }
-            cur = exec_trigger_body(eng, ctx, &tctx, cols, Some(&row_vals), None, body)?;
+            cur = match body {
+                Some(body) => {
+                    exec_trigger_body(eng, ctx, &tctx, cols, Some(&row_vals), None, body)?
+                }
+                None => {
+                    let mut vals = row_vals;
+                    apply_tsvector_update_trigger(eng, tr, cols, &mut vals, None)?;
+                    Some(vals)
+                }
+            };
             fired_any = true;
         }
         if fired_any {
@@ -4937,6 +4955,17 @@ pub(crate) fn fire_before_update_triggers(
         {
             if old_row.len() == cur.len() && old_row.iter().zip(cur.iter()).all(|(a, b)| a == b) {
                 return Ok(None);
+            }
+            continue;
+        }
+        // v2.60: the built-in tsvector update triggers recompute
+        // the tsvector column natively (no user body).
+        if (tr.function == "tsvector_update_trigger"
+            || tr.function == "tsvector_update_trigger_column")
+            && find_function_by_signature(eng, &tr.function, &[]).is_none()
+        {
+            if apply_tsvector_update_trigger(eng, tr, cols, &mut cur, Some(set_cols))? {
+                fired_any = true;
             }
             continue;
         }
@@ -8712,4 +8741,129 @@ pub(crate) fn fire_statement_triggers(
         r?;
     }
     Ok(())
+}
+
+/// v2.60: PG19's built-in tsvector_update_trigger /
+/// tsvector_update_trigger_column (tsvector_op.c): recompute the
+/// tsvector column from the text columns in the NEW row.
+/// Arguments: (tsvector_col, config, text_col...) where config is a
+/// schema-qualified configuration NAME for tsvector_update_trigger
+/// and a regconfig COLUMN name for tsvector_update_trigger_column.
+/// On UPDATE the recompute happens only when one of the text
+/// columns is in the SET list (tg_updatedcols). Returns true when
+/// the row was modified.
+pub(crate) fn apply_tsvector_update_trigger(
+    eng: &Engine,
+    tr: &TriggerDef,
+    cols: &[(String, ColType)],
+    cur: &mut [Value],
+    set_cols: Option<&[String]>,
+) -> Result<bool, ExecError> {
+    let config_column = tr.function == "tsvector_update_trigger_column";
+    if tr.args.len() < 3 {
+        return Err(exec_err(
+            "XX000",
+            "tsvector_update_trigger: arguments must be tsvector_field, ts_config, text_field1, ..."
+                .to_string(),
+        ));
+    }
+    let col_idx =
+        |n: &str| -> Option<usize> { cols.iter().position(|(cn, _)| cn.eq_ignore_ascii_case(n)) };
+    let tsv_idx = col_idx(&tr.args[0]).ok_or_else(|| {
+        exec_err(
+            "42703",
+            format!("tsvector column \"{}\" does not exist", tr.args[0]),
+        )
+    })?;
+    if cols[tsv_idx].1 != ColType::TsVector {
+        return Err(exec_err(
+            "42804",
+            format!("column \"{}\" is not of tsvector type", tr.args[0]),
+        ));
+    }
+    let cfg = if config_column {
+        let ci = col_idx(&tr.args[1]).ok_or_else(|| {
+            exec_err(
+                "42703",
+                format!("configuration column \"{}\" does not exist", tr.args[1]),
+            )
+        })?;
+        match &cur[ci] {
+            Value::Null => {
+                return Err(exec_err(
+                    "23502",
+                    format!("configuration column \"{}\" must not be null", tr.args[1]),
+                ));
+            }
+            Value::Text(t) | Value::BpChar(t) => super::tsdict::resolve_config(&eng.db, t)
+                .map(super::tsearch::TsConfig::from_resolved)?,
+            Value::SmallInt(i) => super::tsdict::resolve_config_oid(&eng.db, *i as i64)
+                .map(super::tsearch::TsConfig::from_resolved)?,
+            Value::Int(i) => super::tsdict::resolve_config_oid(&eng.db, *i as i64)
+                .map(super::tsearch::TsConfig::from_resolved)?,
+            Value::BigInt(i) => super::tsdict::resolve_config_oid(&eng.db, *i)
+                .map(super::tsearch::TsConfig::from_resolved)?,
+            _ => {
+                return Err(exec_err(
+                    "42804",
+                    format!("column \"{}\" is not of regconfig type", tr.args[1]),
+                ));
+            }
+        }
+    } else {
+        // The name must be schema-qualified (PG19 errors otherwise).
+        let raw = &tr.args[1];
+        let parts: Vec<&str> = raw.split('.').collect();
+        if parts.len() < 2 {
+            return Err(exec_err(
+                "22023",
+                format!(
+                    "text search configuration name \"{}\" must be schema-qualified",
+                    raw
+                ),
+            ));
+        }
+        super::tsdict::resolve_config(&eng.db, parts[parts.len() - 1])
+            .map(super::tsearch::TsConfig::from_resolved)?
+    };
+    let mut text_idx: Vec<usize> = Vec::new();
+    for a in &tr.args[2..] {
+        let ci = col_idx(a)
+            .ok_or_else(|| exec_err("42703", format!("column \"{}\" does not exist", a)))?;
+        if !matches!(
+            cols[ci].1,
+            ColType::Text | ColType::Varchar(_) | ColType::Char(_) | ColType::Name
+        ) {
+            return Err(exec_err(
+                "42804",
+                format!("column \"{}\" is not of a character type", a),
+            ));
+        }
+        text_idx.push(ci);
+    }
+    if let Some(set) = set_cols {
+        let touched = text_idx
+            .iter()
+            .any(|&ci| set.iter().any(|c| c.eq_ignore_ascii_case(&cols[ci].0)));
+        if !touched {
+            return Ok(false);
+        }
+    }
+    // PG parsetext's each column in sequence with positions
+    // continuing across columns; joining with a space separator is
+    // equivalent (a separator consumes no position).
+    let mut doc = String::new();
+    for &ci in &text_idx {
+        match &cur[ci] {
+            Value::Null => continue,
+            v => {
+                if !doc.is_empty() {
+                    doc.push(' ');
+                }
+                doc.push_str(&v.to_text().unwrap_or_default());
+            }
+        }
+    }
+    cur[tsv_idx] = Value::tsvector(super::tsearch::text_to_tsvector(&doc, cfg));
+    Ok(true)
 }

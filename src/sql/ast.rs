@@ -10680,6 +10680,50 @@ pub enum OpFamilyItem {
     },
 }
 
+/// v2.60: a TEXT SEARCH option value (PG19 DefElem arg): a string /
+/// bare-word value (rendered quoted in dictinitoption) or a numeric
+/// literal (rendered bare).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TsOptVal {
+    Str(String),
+    Num(String),
+}
+
+/// v2.60: which TEXT SEARCH object family an ALTER ... RENAME /
+/// OWNER / SET SCHEMA targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TsObjKind {
+    Dictionary,
+    Configuration,
+    Parser,
+    Template,
+}
+
+/// v2.60: ALTER TEXT SEARCH CONFIGURATION actions (PG19
+/// AlterTSConfigStmt + the generic rename family, which rides
+/// Stmt::AlterTsRename instead).
+#[derive(Clone, Debug)]
+pub enum TsConfigAction {
+    /// ADD MAPPING FOR types WITH dicts.
+    AddMapping {
+        types: Vec<String>,
+        dicts: Vec<String>,
+    },
+    /// ALTER MAPPING FOR types WITH dicts (replace or add).
+    AlterMappingFor {
+        types: Vec<String>,
+        dicts: Vec<String>,
+    },
+    /// ALTER MAPPING [FOR types] REPLACE old WITH new.
+    AlterMappingReplace {
+        types: Option<Vec<String>>,
+        old: String,
+        new: String,
+    },
+    /// DROP MAPPING [IF EXISTS] FOR types.
+    DropMapping { types: Vec<String>, if_exists: bool },
+}
+
 #[derive(Clone, Debug)]
 pub enum Stmt {
     /// v2.36: CREATE FOREIGN DATA WRAPPER name [HANDLER f |
@@ -11037,6 +11081,88 @@ pub enum Stmt {
     /// validates the database name and succeeds.
     AlterDatabaseRefreshCollation {
         name: String,
+    },
+    /// v2.60: `CREATE TEXT SEARCH DICTIONARY [IF NOT EXISTS] name
+    /// ( option = value [, ...] )` — the Template option is one of
+    /// the options (PG19 DefineTSDictionary / TSConfig grammar:
+    /// defelems). Option names keep their token spelling class:
+    /// (name, was_quoted, value).
+    CreateTsDict {
+        name: String,
+        if_not_exists: bool,
+        options: Vec<(String, bool, TsOptVal)>,
+    },
+    /// v2.60: `ALTER TEXT SEARCH DICTIONARY name ( options )`.
+    AlterTsDict {
+        name: String,
+        options: Vec<(String, bool, TsOptVal)>,
+    },
+    /// v2.60: `DROP TEXT SEARCH DICTIONARY [IF EXISTS] name [, ...]
+    /// [CASCADE|RESTRICT]`.
+    DropTsDict {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// v2.60: `CREATE TEXT SEARCH CONFIGURATION [IF NOT EXISTS] name
+    /// ( PARSER = p | COPY = c )`.
+    CreateTsConfig {
+        name: String,
+        if_not_exists: bool,
+        parser: Option<String>,
+        copy: Option<String>,
+    },
+    /// v2.60: `ALTER TEXT SEARCH CONFIGURATION name <action>`.
+    AlterTsConfig {
+        name: String,
+        action: TsConfigAction,
+    },
+    /// v2.60: `DROP TEXT SEARCH CONFIGURATION [IF EXISTS] ...`.
+    DropTsConfig {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// v2.60: `CREATE TEXT SEARCH PARSER [IF NOT EXISTS] name
+    /// ( START = f, GETTOKEN = f, END = f, LEXTYPES = f
+    /// [, HEADLINE = f] )`.
+    CreateTsParser {
+        name: String,
+        if_not_exists: bool,
+        start: String,
+        gettoken: String,
+        end: String,
+        lextypes: String,
+        headline: Option<String>,
+    },
+    /// v2.60: `DROP TEXT SEARCH PARSER [IF EXISTS] ...`.
+    DropTsParser {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// v2.60: `CREATE TEXT SEARCH TEMPLATE [IF NOT EXISTS] name
+    /// ( [INIT = f,] LEXIZE = f )`.
+    CreateTsTemplate {
+        name: String,
+        if_not_exists: bool,
+        init: Option<String>,
+        lexize: String,
+    },
+    /// v2.60: `DROP TEXT SEARCH TEMPLATE [IF EXISTS] ...`.
+    DropTsTemplate {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// v2.60: `ALTER TEXT SEARCH {DICTIONARY|CONFIGURATION|PARSER|
+    /// TEMPLATE} name { RENAME TO n | OWNER TO r | SET SCHEMA s }`.
+    AlterTsRename {
+        kind: TsObjKind,
+        name: String,
+        rename_to: Option<String>,
+        owner_to: Option<String>,
+        set_schema: Option<String>,
     },
     DropDomain {
         names: Vec<String>,

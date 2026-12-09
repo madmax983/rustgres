@@ -3111,7 +3111,10 @@ pub(crate) fn exec_create_trigger(
     // `RETURNS trigger`). Trigger functions take no arguments.
     // v2.14: PG's built-in suppress_redundant_updates_trigger() is
     // accepted without a user definition (executor special-case).
-    if function != "suppress_redundant_updates_trigger" {
+    if function != "suppress_redundant_updates_trigger"
+        && function != "tsvector_update_trigger"
+        && function != "tsvector_update_trigger_column"
+    {
         let fdef = find_function_by_signature(eng, function, &[])
             .ok_or_else(|| exec_err("42883", format!("function {}() does not exist", function)))?;
         if !fdef.ret_type.eq_ignore_ascii_case("trigger") {

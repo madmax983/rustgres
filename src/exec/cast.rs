@@ -3372,6 +3372,8 @@ pub(crate) fn eval_regproc_cast(q: &mut Q, v: &Value) -> Result<Value, ExecError
                     .keys()
                     .any(|k| k.split('\u{1}').next().unwrap_or(k) == name)
                 || name == "suppress_redundant_updates_trigger"
+                || name == "tsvector_update_trigger"
+                || name == "tsvector_update_trigger_column"
             {
                 Ok(Value::text(name.to_string()))
             } else if name.chars().all(|c| c.is_ascii_digit()) {

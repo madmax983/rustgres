@@ -119,6 +119,10 @@ mod seq;
 mod sje;
 mod statistic;
 mod statrestore;
+pub(crate) mod ts_data;
+pub(crate) mod ts_headline;
+pub(crate) mod ts_ispell;
+pub(crate) mod tsdict;
 pub(crate) mod tsearch;
 mod viewdml;
 mod views;
@@ -456,6 +460,9 @@ mod v257_tests;
 #[cfg(test)]
 #[path = "test_mods/v259_tests.rs"]
 mod v259_tests;
+#[cfg(test)]
+#[path = "test_mods/v260_tests.rs"]
+mod v260_tests;
 #[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;

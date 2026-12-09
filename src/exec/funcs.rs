@@ -8750,6 +8750,59 @@ pub(crate) fn eval_func(
         for v in raw_vals {
             vals.push(normalize_func_arg(name, v));
         }
+        // v2.60: text-search functions resolve configurations and
+        // dictionaries through the registry (CREATE TEXT SEARCH ...)
+        // and the session's default_text_search_config.
+        if let Some(r) = super::tsearch::eval_ts_func_db(q, name, &vals) {
+            return r;
+        }
+        // v2.60: ts_rewrite(query, text) — the SPI form: the text is
+        // a SELECT returning (target, substitute) tsquery pairs.
+        if name == "ts_rewrite" && vals.len() == 2 {
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let q0 = match &vals[0] {
+                Value::TsQuery(x) => (**x).clone(),
+                Value::Text(t) | Value::BpChar(t) => super::tsearch::parse_tsquery(t)?,
+                _ => {
+                    return Err(exec_err(
+                        "42883",
+                        "function ts_rewrite(tsquery, text) does not exist".to_string(),
+                    ));
+                }
+            };
+            let sql = match &vals[1] {
+                Value::Text(t) | Value::BpChar(t) => t.to_string(),
+                _ => {
+                    return Err(exec_err(
+                        "42883",
+                        "function ts_rewrite(tsquery, text) does not exist".to_string(),
+                    ));
+                }
+            };
+            let (_, rows) = xml_internal_select(q, &sql)?;
+            let mut pairs = Vec::new();
+            for row in &rows {
+                if row.len() < 2 {
+                    continue;
+                }
+                let parse_q = |v: &Value| -> Result<crate::storage::TsQueryVal, ExecError> {
+                    match v {
+                        Value::TsQuery(x) => Ok((**x).clone()),
+                        Value::Text(t) | Value::BpChar(t) => super::tsearch::parse_tsquery(t),
+                        _ => Err(exec_err(
+                            "42804",
+                            "ts_rewrite: query result must be tsquery".to_string(),
+                        )),
+                    }
+                };
+                pairs.push((parse_q(&row[0])?, parse_q(&row[1])?));
+            }
+            return Ok(Value::tsquery(super::ts_headline::ts_rewrite_pairs(
+                &q0, &pairs,
+            )));
+        }
         // v1.89: JSON_VALUE needs the catalog for its RETURNING
         // conversion (domain checks, typmod assignment semantics).
         if name == "__sqljson_value" {
@@ -13078,6 +13131,11 @@ pub(crate) fn is_builtin_srf(name: &str) -> bool {
             // v2.40: text split + array subscript SRFs.
             | "string_to_table"
             | "generate_subscripts"
+            // v2.60: text-search SRFs (record rows in target list).
+            | "ts_token_type"
+            | "ts_parse"
+            | "ts_debug"
+            | "ts_stat"
     )
 }
 
@@ -13175,6 +13233,26 @@ pub(crate) fn eval_srf_vals(
     vals: &[Value],
     arg_exprs: &[Expr],
 ) -> Result<Vec<Value>, ExecError> {
+    match name {
+        // v2.60: text-search SRFs — record rows built from the same
+        // core as the FROM-clause path (join.rs eval_ts_srf).
+        "ts_token_type" | "ts_parse" | "ts_debug" | "ts_stat" => {
+            let (names, _, rows) = super::tsearch::eval_ts_srf(q, name, vals)?;
+            return Ok(rows
+                .into_iter()
+                .map(|r| {
+                    Value::Record(
+                        names
+                            .iter()
+                            .cloned()
+                            .zip(r.iter().cloned())
+                            .collect::<Vec<(String, Value)>>(),
+                    )
+                })
+                .collect());
+        }
+        _ => {}
+    }
     check_builtin_arity(name, vals)?;
     match name {
         // v2.34: pg_stat_get_backend_* SRFs in target-list position.
@@ -19514,6 +19592,13 @@ pub(crate) fn func_result_type(
             Ok(ColType::TsQuery)
         }
         "ts_rank" | "ts_rank_cd" => Ok(ColType::Float4),
+        // v2.60: dictionary / headline / rewrite functions (PG19).
+        "ts_lexize" => Ok(ColType::Array(crate::storage::ArrayElem::Text)),
+        // v2.60: the text-search SRFs return records; in scalar
+        // (field-access) position their type is the record itself.
+        "ts_token_type" | "ts_parse" | "ts_debug" | "ts_stat" => Ok(ColType::Record),
+        "ts_headline" => Ok(ColType::Text),
+        "ts_rewrite" => Ok(ColType::TsQuery),
         "tsvector_to_array" => Ok(ColType::Array(crate::storage::ArrayElem::Text)),
         "numnode" => Ok(ColType::Int),
         "tsvectorout" | "tsqueryout" => Ok(ColType::Text),
@@ -20289,6 +20374,13 @@ pub(crate) fn value_type_name(v: &Value) -> Cow<'static, str> {
 
 // v2.42: table_to_xml / query_to_xml / schema_to_xml (PG's SPI-based
 // SQL/XML mapping functions; xmlschema variants remain unimplemented).
+
+/// v2.60: internal SELECT execution for ts_stat's query argument
+/// (same SPI-style helper as the XML functions).
+pub(crate) fn internal_select_rows(q: &mut Q, sql: &str) -> Result<Vec<Vec<Value>>, ExecError> {
+    let (_, rows) = xml_internal_select(q, sql)?;
+    Ok(rows)
+}
 
 fn xml_internal_select(q: &mut Q, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>), ExecError> {
     let stmt = crate::sql::parse_statement(sql).map_err(|e| exec_err(e.code, e.message.clone()))?;

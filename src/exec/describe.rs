@@ -550,6 +550,11 @@ pub(crate) fn from_schema_item(
                     | "pg_enum"
                     | "pg_type"
                     | "pg_aggregate"
+                    | "pg_ts_dict"
+                    | "pg_ts_config"
+                    | "pg_ts_config_map"
+                    | "pg_ts_parser"
+                    | "pg_ts_template"
             ) && eng.db.find_table(name, snap, &[own], session).is_none()
             {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
@@ -559,6 +564,8 @@ pub(crate) fn from_schema_item(
                     }
                     "pg_database" => (pg_database_schema(), Vec::new()),
                     "pg_collation" => (pg_collation_schema(), Vec::new()),
+                    "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map" | "pg_ts_parser"
+                    | "pg_ts_template" => (pg_ts_scan(&eng.db, &name).0, Vec::new()),
                     "pg_aggregate" => (pg_aggregate_schema(), Vec::new()),
                     "pg_enum" => (pg_enum_schema(), Vec::new()),
                     "pg_type" => (pg_type_schema(), Vec::new()),

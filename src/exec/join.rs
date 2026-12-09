@@ -878,6 +878,41 @@ pub(crate) fn table_function_col_names(name: &str) -> Result<Vec<String>, ExecEr
         }
     }
     match name {
+        // v2.60: text-search SRFs (PG19 tsfuncs).
+        "ts_token_type" => Ok(["tokid", "alias", "description"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()),
+        "ts_parse" => Ok(["tokid", "token"].iter().map(|s| s.to_string()).collect()),
+        "ts_debug" => Ok([
+            "alias",
+            "description",
+            "token",
+            "dictionaries",
+            "dictionary",
+            "lexemes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()),
+        "ts_stat" => Ok(["word", "ndoc", "nentry"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()),
+        // v2.60: scalar text-search functions in FROM are one-row
+        // tables named for the function (PG19 func_table).
+        "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        | "to_tsvector"
+        | "ts_headline"
+        | "ts_lexize"
+        | "ts_rewrite"
+        | "get_current_ts_config"
+        | "ts_rank"
+        | "ts_rank_cd"
+        | "numnode" => Ok(vec![name.to_string()]),
         "regexp_split_to_table" | "generate_series" => Ok(vec![name.to_string()]),
         // v2.40: string_to_table / generate_subscripts — one column
         // named for the function.
@@ -980,6 +1015,29 @@ pub(crate) fn table_function_col_types(
         }
     }
     match name {
+        // v2.60: text-search SRF column types (PG19).
+        "ts_token_type" => Ok(vec![ColType::Int, ColType::Text, ColType::Text]),
+        "ts_parse" => Ok(vec![ColType::Int, ColType::Text]),
+        "ts_debug" => Ok(vec![
+            ColType::Text,
+            ColType::Text,
+            ColType::Text,
+            ColType::Array(crate::storage::ArrayElem::Text),
+            ColType::Text,
+            ColType::Array(crate::storage::ArrayElem::Text),
+        ]),
+        "ts_stat" => Ok(vec![ColType::Text, ColType::Int, ColType::Int]),
+        // v2.60: scalar text-search functions in FROM (one row).
+        "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        | "ts_rewrite" => Ok(vec![ColType::TsQuery]),
+        "to_tsvector" => Ok(vec![ColType::TsVector]),
+        "ts_headline" | "get_current_ts_config" => Ok(vec![ColType::Text]),
+        "ts_lexize" => Ok(vec![ColType::Array(crate::storage::ArrayElem::Text)]),
+        "ts_rank" | "ts_rank_cd" => Ok(vec![ColType::Float4]),
+        "numnode" => Ok(vec![ColType::Int]),
         // v2.35: statistics import returns bool; the clears return
         // void (declared Text, the engine's void stand-in).
         "pg_restore_relation_stats"
@@ -1686,6 +1744,40 @@ pub(crate) fn eval_srf_call(
         return Ok((col_names, col_types, rows, authoritative));
     }
     validate_coldef_for_builtin(name, col_defs)?;
+    // v2.60: text-search SRFs (ts_token_type / ts_parse / ts_debug /
+    // ts_stat) — they need the registry (config resolution) and, for
+    // ts_stat, SPI execution of its query argument.
+    if matches!(
+        name,
+        "ts_token_type"
+            | "ts_parse"
+            | "ts_debug"
+            | "ts_stat"
+            | "to_tsquery"
+            | "plainto_tsquery"
+            | "phraseto_tsquery"
+            | "websearch_to_tsquery"
+            | "to_tsvector"
+            | "ts_headline"
+            | "ts_lexize"
+            | "ts_rewrite"
+            | "get_current_ts_config"
+    ) {
+        let (names, types, rows) = super::tsearch::eval_ts_srf(q, name, &arg_vals)?;
+        let (names, types) = if col_defs.is_empty() {
+            (names, types)
+        } else {
+            (
+                col_defs.iter().map(|(n, _, _)| n.clone()).collect(),
+                col_defs.iter().map(|(_, t, _)| *t).collect(),
+            )
+        };
+        // A single-column function's column takes the table alias
+        // as its name in PG (function_item_schema_auth's rename
+        // rule), so single-column results are not authoritative.
+        let authoritative = names.len() != 1;
+        return Ok((names, types, rows, authoritative));
+    }
     // v1.87: pg_input_error_info resolves user-defined types against
     // the live catalog (domains, composites, aclitem, reg*).
     let (col_names, row_vals) = if name == "pg_input_error_info" && arg_vals.len() == 2 {
@@ -4609,6 +4701,11 @@ pub(crate) fn build_source(
                     | "pg_enum"
                     | "pg_type"
                     | "pg_aggregate"
+                    | "pg_ts_dict"
+                    | "pg_ts_config"
+                    | "pg_ts_config_map"
+                    | "pg_ts_parser"
+                    | "pg_ts_template"
             ) && q
                 .eng
                 .db
@@ -4622,6 +4719,8 @@ pub(crate) fn build_source(
                     "pg_database" => pg_database_scan(&q.eng.db),
                     "pg_collation" => pg_collation_scan(&q.eng.db),
                     "pg_aggregate" => pg_aggregate_scan(&q.eng.db),
+                    "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map" | "pg_ts_parser"
+                    | "pg_ts_template" => pg_ts_scan(&q.eng.db, name),
                     "pg_enum" => pg_enum_scan(&q.eng.db),
                     "pg_type" => pg_type_scan(&q.eng.db),
                     "pg_namespace" => pg_namespace_scan(&q.eng.db),

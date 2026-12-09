@@ -6766,6 +6766,16 @@ pub struct Database {
     /// v1.96: large object contents (oid -> bytes) and owners.
     /// v1.96: user-defined aggregates by name.
     pub aggregates: std::collections::HashMap<String, AggDef>,
+    /// v2.60: user text-search dictionaries / configurations /
+    /// parsers / templates (CREATE TEXT SEARCH ...). Runtime-only
+    /// registries (the collations/FDW class — not WAL-logged or
+    /// checkpointed; recorded as a v2.60 hold-back in
+    /// hidden_files/v260/scope.md). Builtin objects are NOT stored
+    /// here; exec::tsdict synthesizes them.
+    pub ts_dicts: Vec<TsDictDef>,
+    pub ts_configs: Vec<TsConfigDef>,
+    pub ts_parsers: Vec<TsParserDef>,
+    pub ts_templates: Vec<TsTemplateDef>,
     pub large_objects: std::collections::HashMap<i64, Vec<u8>>,
     pub lo_owners: std::collections::HashMap<i64, String>,
     /// v1.96: per-large-object ACL entries (SELECT/UPDATE bits).
@@ -7015,6 +7025,75 @@ pub struct CollationDef {
     pub owner: String,
 }
 
+/// v2.60: a user text-search dictionary (pg_ts_dict row). `options`
+/// are the CREATE/ALTER options with keys lowercased (PG stores the
+/// option names as written-folded; values as text). The template name
+/// is the bare (schema-stripped, lowercased) template.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TsDictDef {
+    pub oid: u32,
+    pub name: String,
+    pub owner: String,
+    pub template: String,
+    /// (name, value, value_was_numeric) — the numeric flag drives
+    /// dictinitoption rendering (PG renders numeric DefElem values
+    /// bare, string values quoted).
+    pub options: Vec<(String, String, bool)>,
+    pub comment: Option<String>,
+}
+
+/// v2.60: one pg_ts_config_map row: token type id -> dictionary at
+/// sequence position (implicit by Vec order within the config).
+#[derive(Clone, Debug)]
+pub struct TsMapEntry {
+    pub tokid: i32,
+    pub dict: String,
+}
+
+/// v2.60: a user text-search configuration (pg_ts_config row).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TsConfigDef {
+    pub oid: u32,
+    pub name: String,
+    pub owner: String,
+    /// Bare parser name (e.g. "default").
+    pub parser: String,
+    pub mappings: Vec<TsMapEntry>,
+    pub comment: Option<String>,
+}
+
+/// v2.60: a user text-search parser (pg_ts_parser row). Only the
+/// `default` parser has an implementation in this engine; user
+/// parsers are catalog objects whose function names are recorded
+/// verbatim (PG stores OIDs; we store the name text).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TsParserDef {
+    pub oid: u32,
+    pub name: String,
+    pub owner: String,
+    pub start: String,
+    pub gettoken: String,
+    pub end: String,
+    pub lextypes: String,
+    pub headline: Option<String>,
+    pub comment: Option<String>,
+}
+
+/// v2.60: a user text-search template (pg_ts_template row).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TsTemplateDef {
+    pub oid: u32,
+    pub name: String,
+    pub owner: String,
+    pub init: Option<String>,
+    pub lexize: String,
+    pub comment: Option<String>,
+}
+
 /// A sequence (v0.9). Bounds and parameters are transactional DDL;
 /// `current` (last nextval result) advances outside transactions.
 #[derive(Clone, Debug)]
@@ -7145,6 +7224,15 @@ impl Database {
             user_mappings: Vec::new(),
             foreign_tables: std::collections::HashMap::default(),
             aggregates: std::collections::HashMap::default(),
+            // v2.60: no user text-search objects at bootstrap (the
+            // builtins — english/simple configs, english_stem/simple
+            // dicts, default parser, snowball/simple/synonym/
+            // thesaurus/ispell templates — are synthesized by
+            // exec::tsdict, not stored).
+            ts_dicts: Vec::new(),
+            ts_configs: Vec::new(),
+            ts_parsers: Vec::new(),
+            ts_templates: Vec::new(),
             large_objects: std::collections::HashMap::default(),
             lo_owners: std::collections::HashMap::default(),
             lo_acls: std::collections::HashMap::default(),

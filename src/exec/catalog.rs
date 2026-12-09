@@ -5660,6 +5660,165 @@ pub(crate) fn pg_aggregate_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
 
 /// Empty virtual catalogs whose mere existence the suites probe
 /// (COUNT(*) >= 0 shape).
+/// v2.60: pg_ts_dict / pg_ts_config / pg_ts_config_map /
+/// pg_ts_parser / pg_ts_template scans (PG19 catalog layouts).
+/// regproc columns ride as this engine's regproc stand-in OIDs
+/// (tsdict::regproc_oid — nonzero, stable); namespace is pg_catalog
+/// (11); owners resolve through role_oid_pub.
+pub(crate) fn pg_ts_scan(db: &Database, name: &str) -> (Vec<QCol>, Vec<QRow>) {
+    use crate::exec::tsdict as tsd;
+    let q = |n: &str, ty: ColType| qcol(name, n, ty);
+    match name {
+        "pg_ts_dict" => {
+            let schema = vec![
+                q("oid", ColType::Int),
+                q("dictname", ColType::Text),
+                q("dictnamespace", ColType::Int),
+                q("dictowner", ColType::Int),
+                q("dicttemplate", ColType::Int),
+                q("dictinitoption", ColType::Text),
+            ];
+            let mut rows = Vec::new();
+            for d in tsd::all_dicts(db) {
+                let tmpl_oid = tsd::find_template(db, &d.template)
+                    .map(|t| t.oid as i64)
+                    .unwrap_or(0);
+                let opts: Vec<(String, String, bool)> = d.options.clone();
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::Int(d.oid as i64),
+                        Value::text(d.name.clone()),
+                        Value::Int(11),
+                        Value::Int(role_oid_pub(&d.owner) as i64),
+                        Value::Int(tmpl_oid),
+                        match tsd::dict_init_option_text(&opts) {
+                            Some(t) => Value::text(t),
+                            None => Value::Null,
+                        },
+                    ]),
+                    prov: Vec::new(),
+                });
+            }
+            (schema, rows)
+        }
+        "pg_ts_config" => {
+            let schema = vec![
+                q("oid", ColType::Int),
+                q("cfgname", ColType::Text),
+                q("cfgnamespace", ColType::Int),
+                q("cfgowner", ColType::Int),
+                q("cfgparser", ColType::Int),
+            ];
+            let mut rows = Vec::new();
+            for c in tsd::all_configs(db) {
+                let p_oid = tsd::find_parser(db, &c.parser)
+                    .map(|p| p.oid as i64)
+                    .unwrap_or(0);
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::Int(c.oid as i64),
+                        Value::text(c.name.clone()),
+                        Value::Int(11),
+                        Value::Int(role_oid_pub(&c.owner) as i64),
+                        Value::Int(p_oid),
+                    ]),
+                    prov: Vec::new(),
+                });
+            }
+            (schema, rows)
+        }
+        "pg_ts_config_map" => {
+            let schema = vec![
+                q("mapcfg", ColType::Int),
+                q("maptokentype", ColType::Int),
+                q("mapseqno", ColType::Int),
+                q("mapdict", ColType::Int),
+            ];
+            let mut rows = Vec::new();
+            for c in tsd::all_configs(db) {
+                // PG orders map rows by (cfg, tokentype, seqno) in
+                // the catalog's physical order; emit grouped by
+                // token type with seqno = position in the chain.
+                let mut by_tok: std::collections::BTreeMap<i32, Vec<&crate::storage::TsMapEntry>> =
+                    std::collections::BTreeMap::new();
+                for m in &c.mappings {
+                    by_tok.entry(m.tokid).or_default().push(m);
+                }
+                for (tokid, entries) in by_tok {
+                    for (i, m) in entries.iter().enumerate() {
+                        let d_oid = tsd::find_dict(db, &m.dict)
+                            .map(|d| d.oid as i64)
+                            .unwrap_or(0);
+                        rows.push(QRow {
+                            cells: Row::new(vec![
+                                Value::Int(c.oid as i64),
+                                Value::Int(tokid as i64),
+                                Value::Int((i + 1) as i64),
+                                Value::Int(d_oid),
+                            ]),
+                            prov: Vec::new(),
+                        });
+                    }
+                }
+            }
+            (schema, rows)
+        }
+        "pg_ts_parser" => {
+            let schema = vec![
+                q("oid", ColType::Int),
+                q("prsname", ColType::Text),
+                q("prsnamespace", ColType::Int),
+                q("prsstart", ColType::Int),
+                q("prstoken", ColType::Int),
+                q("prsend", ColType::Int),
+                q("prsheadline", ColType::Int),
+                q("prslextype", ColType::Int),
+            ];
+            let mut rows = Vec::new();
+            for p in tsd::all_parsers(db) {
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::Int(p.oid as i64),
+                        Value::text(p.name.clone()),
+                        Value::Int(11),
+                        Value::Int(tsd::regproc_oid(&p.start)),
+                        Value::Int(tsd::regproc_oid(&p.gettoken)),
+                        Value::Int(tsd::regproc_oid(&p.end)),
+                        Value::Int(p.headline.as_deref().map(tsd::regproc_oid).unwrap_or(0)),
+                        Value::Int(tsd::regproc_oid(&p.lextypes)),
+                    ]),
+                    prov: Vec::new(),
+                });
+            }
+            (schema, rows)
+        }
+        _ => {
+            // pg_ts_template
+            let schema = vec![
+                q("oid", ColType::Int),
+                q("tmplname", ColType::Text),
+                q("tmplnamespace", ColType::Int),
+                q("tmplinit", ColType::Int),
+                q("tmpllexize", ColType::Int),
+            ];
+            let mut rows = Vec::new();
+            for t in tsd::all_templates(db) {
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::Int(t.oid as i64),
+                        Value::text(t.name.clone()),
+                        Value::Int(11),
+                        Value::Int(t.init.as_deref().map(tsd::regproc_oid).unwrap_or(0)),
+                        Value::Int(tsd::regproc_oid(&t.lexize)),
+                    ]),
+                    prov: Vec::new(),
+                });
+            }
+            (schema, rows)
+        }
+    }
+}
+
 pub(crate) fn pg_empty_stub_scan(name: &str) -> (Vec<QCol>, Vec<QRow>) {
     let schema = vec![qcol(name, "oid", ColType::Int)];
     (schema, Vec::new())
@@ -7390,6 +7549,10 @@ pub(crate) fn pg_trigger_scan(
                 // PG19 pg_proc OIDs.
                 match fname {
                     "suppress_redundant_updates_trigger" => 1291,
+                    // v2.60: PG19 pg_proc OIDs for the tsvector
+                    // update trigger functions.
+                    "tsvector_update_trigger" => 3752,
+                    "tsvector_update_trigger_column" => 3753,
                     _ => 0,
                 }
             })
