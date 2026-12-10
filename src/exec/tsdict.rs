@@ -425,6 +425,44 @@ fn opt<'a>(def: &'a TsDictDef, key: &str) -> Option<&'a str> {
         .map(|(_, v, _)| v.as_str())
 }
 
+const ISPELL_CACHE_CAP: usize = 16;
+
+thread_local! {
+    // v2.60: `IspellDict::load` parses the whole affix file (ispell
+    // and Hunspell OO-affix rule sets) and the whole word dictionary
+    // into a trie — every call rebuilds all of it from scratch, and
+    // every to_tsvector()/to_tsquery()/ts_lexize() call against a
+    // config mapped to an ispell dictionary reaches `dict_kind` (see
+    // `resolve_config`), so a per-row scan reloads the same dictionary
+    // once per row. `IspellDict::load(dictfile, afffile)` is a pure
+    // function of its two name arguments (both resolve to embedded
+    // `&'static str` text, see ts_ispell::dict_source/affix_source),
+    // so caching it by that pair is safe regardless of catalog state
+    // -- same shape as regex::REGEX_CACHE / geometry's GEO_INPUT_CACHE.
+    static ISPELL_CACHE: std::cell::RefCell<
+        std::collections::HashMap<(String, String), Option<std::rc::Rc<super::ts_ispell::IspellDict>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn load_ispell_cached(
+    dictfile: &str,
+    afffile: &str,
+) -> Option<std::rc::Rc<super::ts_ispell::IspellDict>> {
+    let key = (dictfile.to_string(), afffile.to_string());
+    if let Some(hit) = ISPELL_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let loaded = super::ts_ispell::IspellDict::load(dictfile, afffile).map(std::rc::Rc::new);
+    ISPELL_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= ISPELL_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(key, loaded.clone());
+    });
+    loaded
+}
+
 pub(crate) fn dict_kind(db: &Database, def: &TsDictDef) -> Result<DictKind, ExecError> {
     match def.template.as_str() {
         "simple" => {
@@ -497,8 +535,8 @@ pub(crate) fn dict_kind(db: &Database, def: &TsDictDef) -> Result<DictKind, Exec
         "ispell" => {
             let dictfile = opt(def, "dictfile").unwrap_or("");
             let afffile = opt(def, "afffile").unwrap_or("");
-            match super::ts_ispell::IspellDict::load(dictfile, afffile) {
-                Some(d) => Ok(DictKind::Ispell(std::rc::Rc::new(d))),
+            match load_ispell_cached(dictfile, afffile) {
+                Some(d) => Ok(DictKind::Ispell(d)),
                 None => Err(exec_err(
                     "F0000",
                     format!("could not open dictionary file \"{}\"", dictfile),
