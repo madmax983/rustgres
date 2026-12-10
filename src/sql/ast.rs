@@ -10936,6 +10936,10 @@ pub enum Stmt {
     DropSequence {
         names: Vec<String>,
         if_exists: bool,
+        // v2.61: CASCADE was parsed-and-discarded before; a view
+        // over a sequence is a real dependency (PG19 pg_depend), so
+        // DROP SEQUENCE ... CASCADE must drop it.
+        cascade: bool,
     },
     // v2.17: CREATE STATISTICS (extended statistics), modeled after
     // PG19 CreateStatsStmt: optional kinds, items are column names or

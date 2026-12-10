@@ -1815,6 +1815,16 @@ fn materialize_insert_rows(
             let expanded = expand_insert_srf_rows(&mut q, rows)?;
             {
                 for erow in &expanded {
+                    // v2.61: a row wider than the target list is
+                    // PG's 42601, never an index panic (this fired
+                    // on INSERT INTO a view-on-view whose translated
+                    // column list was shorter than the VALUES row).
+                    if erow.len() > target_cols.len() {
+                        return Err(exec_err(
+                            "42601",
+                            "INSERT has more expressions than target columns".to_string(),
+                        ));
+                    }
                     let mut values = vec![Value::Null; cols.len()];
                     let mut explicit = vec![false; cols.len()];
                     for (k, v) in erow.iter().enumerate() {

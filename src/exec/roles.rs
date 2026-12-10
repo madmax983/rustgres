@@ -3539,7 +3539,7 @@ pub(crate) fn exec_drop_schema(
             .filter(|n| eng.db.find_sequence(n, ctx.snap, ctx.own).is_some())
             .collect();
         if !seqs.is_empty() {
-            exec_drop_sequence(eng, ctx, &seqs, true)?;
+            exec_drop_sequence(eng, ctx, &seqs, true, false)?;
         }
         // Functions last (nothing in this engine hard-depends on them
         // at catalog level except operators, which CASCADE handles).
@@ -4189,7 +4189,7 @@ pub(crate) fn exec_drop_owned(
             .cloned()
             .collect();
         if !seqs.is_empty() {
-            exec_drop_sequence(eng, ctx, &seqs, true)?;
+            exec_drop_sequence(eng, ctx, &seqs, true, false)?;
         }
         // v1.96: DROP OWNED also drops owned functions, aggregates,
         // types, large objects and schemas (PG19 DropOwnedObjects) —

@@ -66,6 +66,19 @@ pub(crate) fn validate_explain_stmt(
     ctx: &StmtCtx,
     stmt: &Stmt,
 ) -> Result<(), ExecError> {
+    // v2.61: EXPLAIN of view DML validates the REWRITTEN statement
+    // (PG19 plans post-rewrite); a chain that stops at an
+    // INSTEAD-handled view validates against the view itself.
+    let owned;
+    let stmt = match rewrite_explain_stmt(&q.eng, ctx, stmt)? {
+        ExplainRewrite::Rewritten(s) => {
+            owned = s;
+            &owned
+        }
+        ExplainRewrite::InsteadView(s) => {
+            return vx_view_target(q, ctx, &s);
+        }
+    };
     match stmt {
         Stmt::Select(sel) => validate_explain_select(q, sel),
         Stmt::Insert {
@@ -169,10 +182,211 @@ pub(crate) fn validate_explain_stmt(
     }
 }
 
-/// The target table of a DML statement, or PG's 42P01. The engine's
-/// DML executors resolve targets through `find_table` only (views are
-/// NOT DML targets anywhere in this engine — plain DML on a view fails
-/// 42P01 identically), so EXPLAIN mirrors that exactly.
+/// v2.61: light validation for a DML statement whose target is a
+/// view handled by INSTEAD OF triggers or INSTEAD rules (the
+/// rewrite chain stops there — PG plans the statement against the
+/// view). Column-name checks run against the view's own columns;
+/// expressions resolve over a synthesized SELECT level whose FROM
+/// is the view, mirroring the vx_update shape. Privilege checks
+/// are the executor's business at this layer (the trigger/rule
+/// path enforces its own), so they are not duplicated here.
+fn vx_view_target(q: &mut Q, ctx: &StmtCtx, stmt: &Stmt) -> Result<(), ExecError> {
+    let (table, alias, extra_from, where_, with): (
+        &str,
+        Option<&str>,
+        &[FromItem],
+        Option<&Expr>,
+        &[CteDef],
+    ) = match stmt {
+        Stmt::Insert {
+            table, alias, with, ..
+        } => (table, alias.as_deref(), &[], None, with),
+        Stmt::Update {
+            table,
+            alias,
+            from,
+            where_,
+            with,
+            ..
+        } => (table, alias.as_deref(), from, where_.as_ref(), with),
+        Stmt::Delete {
+            table,
+            alias,
+            using,
+            where_,
+            with,
+            ..
+        } => (table, alias.as_deref(), using, where_.as_ref(), with),
+        Stmt::Merge {
+            table,
+            alias,
+            source,
+            on,
+            with,
+            ..
+        } => (table, alias.as_deref(), source, Some(on), with),
+        _ => return Ok(()),
+    };
+    let vcols = view_columns_of(&q.eng, ctx, table)?;
+    let col_exists = |name: &str| vcols.iter().any(|(n, _)| n == name);
+    let col_err = |name: &str| {
+        exec_err(
+            "42703",
+            format!(
+                "column \"{}\" of relation \"{}\" does not exist",
+                name,
+                table.rsplit('.').next().unwrap_or(table)
+            ),
+        )
+    };
+    let mut items: Vec<SelectItem> = Vec::new();
+    match stmt {
+        Stmt::Insert {
+            columns,
+            rows,
+            select,
+            on_conflict,
+            returning,
+            ..
+        } => {
+            if let Some(targets) = columns {
+                for t in targets {
+                    if !col_exists(&t.name) {
+                        return Err(col_err(&t.name));
+                    }
+                }
+            }
+            let n_targets = match columns {
+                Some(t) => t.len(),
+                None => vcols.len(),
+            };
+            for row in rows {
+                if row.len() > n_targets {
+                    return Err(exec_err(
+                        "42601",
+                        "INSERT has more expressions than target columns".to_string(),
+                    ));
+                }
+                for v in row {
+                    if let InsertValue::Expr(e) = v {
+                        items.push(SelectItem::Expr {
+                            expr: e.clone(),
+                            alias: None,
+                        });
+                    }
+                }
+            }
+            if let Some(sel) = select {
+                validate_explain_select(q, sel)?;
+            }
+            if let Some(oc) = on_conflict {
+                if let ConflictAction::DoUpdate { sets, .. } = &oc.action {
+                    for (n, e) in sets {
+                        if !col_exists(n) {
+                            return Err(col_err(n));
+                        }
+                        items.push(SelectItem::Expr {
+                            expr: e.clone(),
+                            alias: None,
+                        });
+                    }
+                }
+            }
+            items.extend(returning.iter().cloned());
+        }
+        Stmt::Update {
+            sets, returning, ..
+        } => {
+            let mut seen = std::collections::HashSet::new();
+            for (name, e) in sets {
+                if !seen.insert(name) {
+                    return Err(exec_err(
+                        "42701",
+                        format!("multiple assignments to same column \"{}\"", name),
+                    ));
+                }
+                if !col_exists(name) {
+                    return Err(col_err(name));
+                }
+                items.push(SelectItem::Expr {
+                    expr: e.clone(),
+                    alias: None,
+                });
+            }
+            items.extend(returning.iter().cloned());
+        }
+        Stmt::Delete { returning, .. } => {
+            items.extend(returning.iter().cloned());
+        }
+        Stmt::Merge {
+            whens, returning, ..
+        } => {
+            for w in whens {
+                if let Some(c) = &w.condition {
+                    items.push(SelectItem::Expr {
+                        expr: c.clone(),
+                        alias: None,
+                    });
+                }
+                match &w.action {
+                    MergeAction::Update { sets } => {
+                        for (name, e) in sets {
+                            if !col_exists(name) {
+                                return Err(col_err(name));
+                            }
+                            items.push(SelectItem::Expr {
+                                expr: e.clone(),
+                                alias: None,
+                            });
+                        }
+                    }
+                    MergeAction::Insert {
+                        columns, values, ..
+                    } => {
+                        if let Some(cols) = columns {
+                            for c in cols {
+                                if !col_exists(c) {
+                                    return Err(col_err(c));
+                                }
+                            }
+                        }
+                        if let Some(vs) = values {
+                            items.extend(vs.iter().map(|e| SelectItem::Expr {
+                                expr: e.clone(),
+                                alias: None,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for item in returning {
+                if let SelectItem::Expr { expr, .. } = item {
+                    let mut refs: Vec<(Option<String>, String)> = Vec::new();
+                    crate::sql::collect_col_refs(expr, &mut refs);
+                    let special = refs.iter().any(|(qq, n)| {
+                        qq.as_deref() == Some("old")
+                            || qq.as_deref() == Some("new")
+                            || (qq.is_none() && (n == "old" || n == "new"))
+                    }) || matches!(expr, Expr::Func { name, .. } if name.eq_ignore_ascii_case("merge_action"));
+                    if !special {
+                        items.push(item.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    vx_cte_defs(q, ctx, with)?;
+    let mut synth = scan_select(table, alias, extra_from, where_, with);
+    synth.items = items;
+    validate_explain_select(q, &synth)?;
+    Ok(())
+}
+
+/// The target table of a DML statement, or PG's 42P01 after the
+/// v2.61 view rewrite (explain_dml's validate entry rewrites view
+/// targets onto their base tables before dispatching here).
 fn dml_target<'a>(q: &'a Q, table: &str) -> Result<&'a Table, ExecError> {
     q.eng
         .db
@@ -948,13 +1162,20 @@ fn insert_plan(
     verbose: bool,
     out: &mut Vec<String>,
 ) -> Result<(), ExecError> {
-    let meta = {
-        let t = eng
-            .db
-            .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
-            .ok_or_else(|| exec_err("42P01", format!("relation \"{}\" does not exist", table)))?;
-        TableMeta::of(t)
-    };
+    // v2.61: the target may be an INSTEAD-handled view (the
+    // rewrite stopped there); meta is only needed for the ON
+    // CONFLICT arbiter lines, which a view target does not reach
+    // in PG's trigger/rule plan shape either.
+    let meta = eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        .map(TableMeta::of);
+    if meta.is_none() && eng.db.find_view(table, ctx.snap, ctx.own).is_none() {
+        return Err(exec_err(
+            "42P01",
+            format!("relation \"{}\" does not exist", table),
+        ));
+    }
     if costs {
         // Legacy (COSTS ON) shape, consistent with render_plan_costs_on.
         let n = if select.is_some() {
@@ -977,7 +1198,7 @@ fn insert_plan(
             on_conflict,
             eng,
             ctx,
-            Some(&meta),
+            meta.as_ref(),
             0,
             out,
         );
@@ -1110,6 +1331,14 @@ pub(crate) fn explain_dml_plan(
     costs: bool,
     verbose: bool,
 ) -> Result<Vec<String>, ExecError> {
+    // v2.61: plan the rewritten statement (see validate_explain_stmt).
+    let owned;
+    let stmt = match rewrite_explain_stmt(eng, ctx, stmt)? {
+        ExplainRewrite::Rewritten(s) | ExplainRewrite::InsteadView(s) => {
+            owned = s;
+            &owned
+        }
+    };
     let mut out: Vec<String> = Vec::new();
     match stmt {
         Stmt::Insert {
@@ -1414,9 +1643,23 @@ pub(crate) fn exec_explain_dml_analyze(
                 None => None,
             };
             let meta = {
+                // v2.61: a view target's arbiter meta comes from
+                // the rewritten statement's base table.
+                let base_table =
+                    match eng
+                        .db
+                        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+                    {
+                        Some(_) => table.clone(),
+                        None => match rewrite_explain_stmt(eng, ctx, stmt)? {
+                            ExplainRewrite::Rewritten(Stmt::Insert { table: bt, .. })
+                            | ExplainRewrite::InsteadView(Stmt::Insert { table: bt, .. }) => bt,
+                            _ => table.clone(),
+                        },
+                    };
                 let t = eng
                     .db
-                    .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+                    .find_table(&base_table, ctx.snap, &ctx.all_xids, ctx.session)
                     .ok_or_else(|| {
                         exec_err("42P01", format!("relation \"{}\" does not exist", table))
                     })?;

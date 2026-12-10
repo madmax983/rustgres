@@ -361,6 +361,70 @@ pub(crate) fn collect_base_tables(from: &[FromItem], out: &mut Vec<String>) {
     }
 }
 
+/// v2.61: walk this query level's FROM items for a locking-clause
+/// SELECT and run the view UPDATE-privilege chain check for every
+/// view the clause locks (all of them, or only the FOR UPDATE OF
+/// targets when named). Derived tables are entered with the OF
+/// filter cleared once the derived alias itself is a lock target
+/// (or no OF list was given).
+fn check_locking_view_privs(q: &mut Q, stmt: &SelectStmt) -> Result<(), ExecError> {
+    fn walk(q: &mut Q, item: &FromItem, of: &[String]) -> Result<(), ExecError> {
+        match item {
+            FromItem::Table { name, alias, .. } => {
+                if !of.is_empty() {
+                    let qual = alias.as_deref().unwrap_or(name);
+                    if !of.iter().any(|n| n == qual || n == name) {
+                        return Ok(());
+                    }
+                }
+                if q.ctes.iter().any(|b| b.name == *name) {
+                    return Ok(());
+                }
+                if q.eng
+                    .db
+                    .find_table(name, q.snap, &q.all_xids, q.session)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                if q.eng.db.find_view(name, q.snap, q.own).is_some() {
+                    let role = q
+                        .priv_role_override
+                        .clone()
+                        .unwrap_or_else(|| q.role.to_string());
+                    crate::exec::viewdml::check_view_lock_privs(
+                        &q.eng,
+                        q.snap,
+                        q.own,
+                        q.session,
+                        &q.all_xids,
+                        &role,
+                        name,
+                    )?;
+                }
+                Ok(())
+            }
+            FromItem::Join { left, right, .. } => {
+                walk(q, left, of)?;
+                walk(q, right, of)
+            }
+            FromItem::Derived { alias, sub, .. } => {
+                if of.is_empty() || of.iter().any(|n| n == alias) {
+                    for inner in &sub.from {
+                        walk(q, inner, &[])?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    for item in &stmt.from {
+        walk(q, item, &stmt.for_update_of)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run_select_inner(
     q: &mut Q,
     stmt: &SelectStmt,
@@ -377,6 +441,15 @@ pub(crate) fn run_select_inner(
         }
     }
     validate_select(stmt)?;
+    // v2.61: a locking clause (FOR UPDATE / FOR SHARE / ...) over a
+    // view requires UPDATE privilege through the view's definer
+    // chain (PG19 checks the rowmark against ACL_UPDATE at every
+    // expansion hop). Plain SELECT privilege checks happen in the
+    // scan path; this adds the locking requirement for views named
+    // at this query level.
+    if stmt.for_update || stmt.lock_clause {
+        check_locking_view_privs(q, stmt)?;
+    }
     // Column metadata first, so names/types are identical between
     // Describe and execution.
     // v0.73: PG19 correlated references — the enclosing scopes' schemas

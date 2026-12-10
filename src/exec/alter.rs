@@ -4484,13 +4484,25 @@ pub(crate) fn alter_drop_column_ext(
             }
         }
     }
-    // Views reading the table.
+    // Views reading the table. v2.61: PG19's view dependencies
+    // are per-column — only views that actually reference THIS
+    // column block (or cascade-drop with) the DROP COLUMN.
     let mut dep_views: Vec<String> = Vec::new();
     if !is_temp {
         for (vname, vs) in &eng.db.views {
             if vs.iter().any(|v| {
                 crate::storage::view_visible(v, ctx.snap, ctx.own)
                     && v.deps.iter().any(|d| d == name)
+                    && crate::exec::viewdml::view_depends_on_column(
+                        eng,
+                        ctx.snap,
+                        ctx.own,
+                        ctx.session,
+                        vname,
+                        v,
+                        name,
+                        col,
+                    )
             }) {
                 dep_views.push(vname.clone());
             }
