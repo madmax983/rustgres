@@ -11951,3 +11951,137 @@ python3 benches/profile_virtualgen_scan.py --tool callgrind --rows 2500 --querie
 callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -i clone
 python3 benches/profile_virtualgen_scan.py --tool dhat --rows 2500 --queries 50
 ```
+
+## v2.58 GEOMETRY FAMILY: `geo_input` re-canonicalizes constant literals per row (2026-12-09)
+
+### Workload
+
+v2.58 added 2,004 lines to `src/exec/geometry.rs` (lseg/path/line types,
+geo operators, comparisons) and had never been profiled. New harness
+`benches/profile_geometry.py` (self-contained callgrind/dhat driver,
+same pattern as `profile_virtualgen_scan.py`): a table with `lseg` and
+`line` columns (the two brand-new v2.58 types -- `point`/`box`/`circle`/
+`polygon` predate v2.58), `--rows` rows, each run exercising the two
+query shapes real geometry use actually takes: a nearest-neighbor sort
+(`ORDER BY seg <-> '[(0,0),(1,1)]'::lseg LIMIT 20`, the `<->` distance
+operator driving the sort key) and a containment/comparison scan
+(`WHERE seg ?-| '[(0,0),(0,5)]'::lseg AND ln = '((0,0),(2,0))'::line`),
+`--queries` times over the same static data.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_geometry.py --tool callgrind --sizes --queries 10
+python3 benches/profile_geometry.py --tool callgrind --rows 1000 --queries 10 \
+    --keep-log /tmp/cg.out
+python3 benches/profile_geometry.py --tool dhat --rows 1000 --queries 10
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `--rows 1000 --queries 10`, kept log
+`benches/profiles/callgrind.out.geometry-base-n1000q10-2026-12-09`,
+`callgrind_annotate --inclusive=yes --auto=no`:
+
+| function (inclusive) | % of program totals |
+|---|---|
+| `geometry::geo_input` | 35.49% |
+| `geometry::parse_point_list` | 32.08% |
+| `geometry::parse_lseg` | 24.40% |
+| `geometry::eval_geo_user_op` | 20.20% |
+| `geometry::canonical_lseg` | 12.52% |
+| `geometry::canonical_line` | 11.41% |
+| `geometry::eval_geo_cmp` | 9.02% |
+
+`geo_input` -- the per-literal/per-row-insert validate-and-canonicalize
+entry point every geo type cast runs through (`src/exec/cast.rs`'s
+`::lseg`/`::line`/etc. Cast evaluator, called once per row by the
+tree-walking expression evaluator, which has no constant folding) --
+is over a third of the whole profile, well above the 5% floor.
+
+### Hypothesis
+
+`geo_input(ty, s)` is a pure function of its two arguments: validate +
+canonicalize `s` for geometry type `ty`, independent of which row is
+being evaluated. The workload's two query shapes both compare/measure
+a column against a *fixed* geometry literal (`'[(0,0),(1,1)]'::lseg`,
+`'((0,0),(2,0))'::line`) -- the common case for geometry queries
+(nearest-neighbor against a known reference point/shape). Because
+there is no constant folding, the Cast evaluator re-runs `geo_input`'s
+full parse-then-reformat on that *same* literal text on every single
+row of the scan/sort, even though its result never changes. This is
+the same class of waste `regex::compile_opts`'s `REGEX_CACHE`
+(`src/regex.rs`) already fixed for the regex engine: a thread-local
+cache keyed on the function's own arguments turns the repeat calls
+into a clone of the first call's result, with no change to the
+tree-walking evaluator and no risk to volatile-function semantics
+(there are none here -- `geo_input` is pure).
+
+### Change
+
+`src/exec/geometry.rs`: `geo_input` now checks a thread-local
+`GEO_INPUT_CACHE` (`HashMap<(u8, String), String>`, keyed by a small
+per-geo-type tag plus the input text) before doing any parsing, and
+populates it after a successful canonicalization -- same shape as
+`REGEX_CACHE`, bounded to 32 entries (cleared wholesale past that, so
+a connection that feeds it an unbounded stream of distinct literals
+doesn't grow it forever) and caching only `Ok` results, so an invalid
+literal still re-reports the same error on every call exactly as
+before. No other logic changed: the leading float-range-check loop and
+the `canonical_point`/`canonical_box`/.../`canonical_line` dispatch
+are untouched, just skipped entirely on a cache hit. Full suite (1684
+tests) passes unchanged.
+
+### Measurement
+
+Callgrind (`Ir`), `benches/profile_geometry.py --tool callgrind
+--queries 10`:
+
+| rows | base `Ir` | after `Ir` | delta |
+|---|---|---|---|
+| 500 | 898,507,088 | 659,845,379 | **-26.56%** |
+| 1000 | 1,798,211,718 | 1,321,176,694 | **-26.53%** |
+| 2000 | 3,595,439,942 | 2,641,315,543 | **-26.54%** |
+| 1000 (kept log) | 1,798,211,718 | 1,321,507,640 | -26.50% |
+
+`callgrind_annotate --inclusive=yes --auto=no` on the kept `rows=1000`
+after-log
+(`benches/profiles/callgrind.out.geometry-after-n1000q10-2026-12-09`):
+`canonical_lseg` drops from 12.52% to 1.77% of the (now smaller) total,
+`canonical_line` from 11.41% to 1.63%, and `geo_input` itself from
+35.49% to 12.21% -- the remainder is the still-necessary canonicalization
+of each row's own distinct column text on cache misses, plus the cache
+lookup itself. `eval_geo_user_op` and `parse_lseg`'s own *absolute* `Ir`
+are essentially unchanged (363,316,410 before vs. 363,274,818 after,
+302,... vs 302,556,369 for `parse_lseg`) -- confirming the fix removed
+only the wasted re-canonicalization of the constant literal operand,
+not the inherent per-row parsing of each row's own column value, which
+this architecture (geo values carried as canonical `Value::Text`, no
+dedicated `Value` variant) still has to do on every row.
+
+dhat (`benches/profiles/dhat.out.geometry-{base,after}-n1000q10-2026-12-09`,
+`rows=1000 --queries 10`, summed over all program points):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 24,040,862 | 22,158,643 | -7.83% |
+| total allocations (blocks) | 684,672 | 458,031 | **-33.10%** |
+
+The `Ir` delta alone clears the floor; the allocation-count delta
+clears its own floor too (bytes allocated does not, since most bytes
+in this workload are the per-row column text that's still allocated
+either way -- only allocation *count* drops sharply, from the now-cached
+literal operand no longer re-allocating a fresh canonical `String` plus
+intermediate `Vec<(f64,f64)>` buffers on every row).
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_geometry.py --tool callgrind --sizes --queries 10
+python3 benches/profile_geometry.py --tool callgrind --rows 1000 --queries 10 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "geo_input|canonical_lseg|canonical_line"
+python3 benches/profile_geometry.py --tool dhat --rows 1000 --queries 10
+```
