@@ -2833,6 +2833,45 @@ fn dedup_sort_nodes(mut nodes: Vec<XNode>) -> Vec<XNode> {
 
 /// Compile an XPath expression. PG errors: empty -> "empty XPath
 /// expression"; malformed -> "invalid XPath expression" (both 10608).
+/// v2.42: every `xpath()`/`xpath_exists()` call and every XMLTABLE
+/// row/column path is compiled from scratch on every call via
+/// `compile_xpath`, even though the path expression is, for the
+/// overwhelmingly common case, a literal string in the query text --
+/// identical across every row of a table scan or LATERAL join (only
+/// the PASSING document varies per row; see
+/// `benches/profile_xmltable.py`). This thread-local cache, keyed on
+/// the expression text alone (`compile_xpath` is a pure function of
+/// it), makes a repeat compile a pointer-clone of the first instead
+/// of a full re-lex + re-parse -- same shape as regex::REGEX_CACHE in
+/// src/regex.rs. Bounded like it (clear-on-overflow): only successful
+/// compiles are cached, so an invalid expression still re-reports the
+/// same error on every call.
+const XPATH_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static XPATH_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<XExpr>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Cached wrapper around `compile_xpath` -- use this at every call
+/// site that compiles a path expression per row/call; use
+/// `compile_xpath` directly only where a fresh, owned `XExpr` is
+/// actually needed (e.g. tests).
+pub(crate) fn compile_xpath_cached(expr: &str) -> Result<std::rc::Rc<XExpr>, ExecError> {
+    if let Some(hit) = XPATH_CACHE.with(|c| c.borrow().get(expr).cloned()) {
+        return Ok(hit);
+    }
+    let compiled = std::rc::Rc::new(compile_xpath(expr)?);
+    XPATH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= XPATH_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(expr.to_string(), compiled.clone());
+    });
+    Ok(compiled)
+}
+
 pub(crate) fn compile_xpath(expr: &str) -> Result<XExpr, ExecError> {
     if expr.is_empty() {
         return Err(ExecError {
@@ -3288,7 +3327,7 @@ pub(crate) fn eval_xpath_value(
     nsmap: &[(String, String)],
 ) -> Result<Value, ExecError> {
     let doc = parse_xml_strict_ns(doc_text, false).map_err(|e| e.to_exec())?;
-    let expr = compile_xpath(xpath_text)?;
+    let expr = compile_xpath_cached(xpath_text)?;
     let v = eval_xpath(&doc, &expr, nsmap)?;
     let strings = xpath_result_strings(&doc, &v, nsmap);
     let elems: Vec<Value> = strings.into_iter().map(Value::xml).collect();
@@ -3309,7 +3348,7 @@ pub(crate) fn eval_xpath_exists(
     nsmap: &[(String, String)],
 ) -> Result<bool, ExecError> {
     let doc = parse_xml_strict_ns(doc_text, false).map_err(|e| e.to_exec())?;
-    let expr = compile_xpath(xpath_text)?;
+    let expr = compile_xpath_cached(xpath_text)?;
     let v = eval_xpath(&doc, &expr, nsmap)?;
     Ok(match &v {
         XpValue::Nodes(ns) => !ns.is_empty(),

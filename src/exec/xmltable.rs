@@ -10,7 +10,8 @@ use crate::sql::{XmlTableSpec, XtColumn};
 use crate::storage::{ColType, Row, Value};
 
 use super::xml::{
-    Doc, Xp, XpValue, compile_xpath, eval_xpath_at_ns, parse_xml_strict_ns, xpath_number_text,
+    Doc, Xp, XpValue, compile_xpath_cached, eval_xpath_at_ns, parse_xml_strict_ns,
+    xpath_number_text,
 };
 
 /// Static output schema of an XMLTABLE item (Describe and execution
@@ -124,7 +125,7 @@ pub(crate) fn eval_xml_table(
             None => default_ns = Some(uri.clone()),
         }
     }
-    let row_expr = compile_xpath(&rowpath_text)?;
+    let row_expr = compile_xpath_cached(&rowpath_text)?;
     let xp = Xp {
         forest: &doc.nodes,
         nsmap: &nsmap,
@@ -146,7 +147,7 @@ pub(crate) fn eval_xml_table(
         }
     };
     // Pre-compile column paths.
-    let mut col_exprs: Vec<Option<crate::exec::xml::XExpr>> = Vec::new();
+    let mut col_exprs: Vec<Option<std::rc::Rc<crate::exec::xml::XExpr>>> = Vec::new();
     for c in &spec.columns {
         match c {
             XtColumn::Ordinality { .. } => col_exprs.push(None),
@@ -175,7 +176,7 @@ pub(crate) fn eval_xml_table(
                     }
                     None => name.clone(),
                 };
-                col_exprs.push(Some(compile_xpath(&ptext)?));
+                col_exprs.push(Some(compile_xpath_cached(&ptext)?));
             }
         }
     }
