@@ -3305,31 +3305,64 @@ pub(crate) fn compute_partition(
         // the frame's pre-evaluated argument tuples through the
         // aggregate's transition/final functions per row.
         WindowFunc::User(name) => {
-            if find_user_agg(&q.eng.db, name).is_none() {
-                return Err(exec_err(
-                    "42883",
-                    format!("function {}() does not exist", name),
-                ));
-            }
-            for j in 0..n {
-                let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
-                let mut tuples: Vec<Vec<Value>> = Vec::new();
-                if s <= e {
-                    for p in s..=e {
-                        if spec.filter.is_some()
-                            && !input.filter_vals.get(idxs[p]).copied().unwrap_or(true)
-                        {
-                            continue;
-                        }
-                        if !matches!(spec.exclusion, FrameExclusion::NoOthers)
-                            && frame_excluded(&spec.exclusion, &peer_id, j, p)
-                        {
-                            continue;
-                        }
-                        tuples.push(input.arg_vals.get(idxs[p]).cloned().unwrap_or_default());
+            let def = find_user_agg(&q.eng.db, name)
+                .ok_or_else(|| exec_err("42883", format!("function {}() does not exist", name)))?;
+            // Bolt: this engine never records MSFUNC/MINVFUNC for a
+            // user aggregate (AggDef has no such fields — PG's moving-
+            // aggregate clauses are validated and discarded at CREATE
+            // AGGREGATE), so a user aggregate's window result already
+            // depends only on a forward-only SFUNC replay over the
+            // frame's tuples in partition order — never an inverse.
+            // When the frame's start is pinned at 0 (the implicit
+            // default frame, and the most common real one) and
+            // neither FILTER nor frame exclusion is in play (both
+            // would make a tuple's inclusion depend on which output
+            // row j is currently being computed, not just its
+            // position — see the identical `has_exclusion`/`has_filter`
+            // gate on the built-in cumulative fast paths above), the
+            // frame only ever grows, so a single running `UserAggFold`
+            // can be fed just the newly-entered tuples each row
+            // instead of re-gathering and re-folding the whole prefix
+            // (including a fresh INITCOND parse) from scratch —
+            // O(n) rebuild+refold per row, O(n^2) per partition,
+            // down to amortized O(1) extra transition calls per row.
+            if frame_start_is_unbounded_preceding(spec)
+                && spec.filter.is_none()
+                && matches!(spec.exclusion, FrameExclusion::NoOthers)
+            {
+                let mut fold = UserAggFold::new(q, &def)?;
+                let mut next = 0usize;
+                for j in 0..n {
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
+                    debug_assert_eq!(s, 0);
+                    while next <= e {
+                        let vals = input.arg_vals.get(idxs[next]).cloned().unwrap_or_default();
+                        fold.step(q, &def, &vals)?;
+                        next += 1;
                     }
+                    out[j] = fold.finalize(q, &def)?;
                 }
-                out[j] = eval_user_agg_values(q, name, &tuples, spec.distinct)?;
+            } else {
+                for j in 0..n {
+                    let (s, e) = resolve_frame(spec, input, idxs, j, &peer_id, &mut range_cursor)?;
+                    let mut tuples: Vec<Vec<Value>> = Vec::new();
+                    if s <= e {
+                        for p in s..=e {
+                            if spec.filter.is_some()
+                                && !input.filter_vals.get(idxs[p]).copied().unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            if !matches!(spec.exclusion, FrameExclusion::NoOthers)
+                                && frame_excluded(&spec.exclusion, &peer_id, j, p)
+                            {
+                                continue;
+                            }
+                            tuples.push(input.arg_vals.get(idxs[p]).cloned().unwrap_or_default());
+                        }
+                    }
+                    out[j] = eval_user_agg_values(q, name, &tuples, spec.distinct)?;
+                }
             }
         }
     }

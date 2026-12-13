@@ -12085,3 +12085,158 @@ python3 benches/profile_geometry.py --tool callgrind --rows 1000 --queries 10 \
 callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "geo_input|canonical_lseg|canonical_line"
 python3 benches/profile_geometry.py --tool dhat --rows 1000 --queries 10
 ```
+
+## v2.59 AGGREGATES RESIDUE: a user aggregate under OVER re-folds its whole frame prefix every row (2026-12-13)
+
+### Workload
+
+v2.59 added CREATE AGGREGATE-as-window-function support
+(`src/exec/window.rs`'s `WindowFunc::User` arm, `src/exec/agg.rs`'s
+`eval_user_agg_values`) and it had never been profiled. New harness
+`benches/profile_window_user_agg.py` (self-contained callgrind/dhat
+driver, same pattern as `profile_window_range.py`): a `ledger` table
+(one row per transaction), queried with the textbook "custom running
+aggregate" shape --
+
+```sql
+CREATE FUNCTION run_total_sfunc(state numeric, val numeric) RETURNS numeric AS
+    $$ SELECT $1 + $2 $$ LANGUAGE SQL;
+CREATE AGGREGATE run_total(numeric) (SFUNC = run_total_sfunc, STYPE = numeric, INITCOND = '0');
+SELECT id, run_total(amt) OVER (ORDER BY id) FROM ledger;
+```
+
+-- a SQL-language SFUNC/STYPE/INITCOND aggregate, exactly PG's own
+CREATE AGGREGATE tutorial example, applied as a *running total*: the
+default frame (`RANGE UNBOUNDED PRECEDING AND CURRENT ROW`), the most
+common real shape for a window aggregate (running balance, running
+score, any cumulative custom metric). `--sizes` runs several
+partition sizes in one go so the `Ir` growth curve is visible directly
+from instruction counts.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_window_user_agg.py --tool callgrind --sizes --queries 3
+python3 benches/profile_window_user_agg.py --tool callgrind --rows 200 --queries 3 \
+    --keep-log /tmp/cg.out
+python3 benches/profile_window_user_agg.py --tool dhat --rows 150 --queries 3
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), baseline commit, `--sizes --queries 3`:
+
+| rows | Ir | ratio | n^2 predicts |
+|---|---|---|---|
+| 100 | 1,588,895,735 | — | — |
+| 150 | 3,545,045,242 | 2.231x | 2.25x |
+| 200 | 6,248,509,485 | 1.762x | 1.778x |
+
+The ratios track `n^2`, not `n`, confirming the quadratic shape before
+any source reading. `callgrind_annotate --inclusive=yes --auto=no` on
+the kept `rows=200 queries=3` baseline log
+(`benches/profiles/callgrind.out.winuagg-base-n200q3-2026-12-13`):
+`eval_user_agg_values` is **97.84%** of program totals -- far above
+the 5% floor -- with `agg_transition_multi` (97.42%) and
+`funcs::call_user_function` (78.95%, the SQL-language SFUNC's own
+parse+plan+execute machinery) inclusive beneath it.
+
+### Hypothesis
+
+`compute_partition`'s `WindowFunc::User` arm re-gathers the *entire*
+frame's argument tuples from position 0 on every output row (`for p
+in s..=e`, with `s` pinned at 0 for the default frame) and hands them
+to `eval_user_agg_values`, which re-parses the INITCOND literal and
+replays every prior row's SFUNC call from scratch every time -- an
+O(n) rebuild+refold per row, O(n^2) per partition. This is exactly the
+class of waste `window.rs`'s own `sum_int_cat` cumulative fast path
+and the RANGE-offset `RangeFrameCursor` fix (BASELINE.md, 2026-11-30)
+already avoid for *built-in* window aggregates over a growing frame --
+never extended to user aggregates when v2.59 added them. This engine
+has no MSFUNC/MINVFUNC support at all (`AggDef` carries no such
+fields; PG's moving-aggregate clauses are validated and discarded at
+CREATE AGGREGATE), so a user aggregate's window result already depends
+only on a forward-only SFUNC replay over the frame's tuples in
+partition order -- never an inverse -- which means the wasted work is
+purely re-doing rows already folded on an earlier output row, not some
+necessary moving-aggregate bookkeeping.
+
+### Change
+
+`src/exec/agg.rs`: split `eval_user_agg_values`'s inline fold into a
+reusable `UserAggFold` (INITCOND init as `new`, one transition step as
+`step`, FINALFUNC application as `finalize`) with identical semantics
+--  `eval_user_agg_values` itself now just drives one `UserAggFold`
+over its tuples and is behaviorally unchanged. `src/exec/window.rs`'s
+`WindowFunc::User` arm: when `frame_start_is_unbounded_preceding(spec)`
+holds *and* neither FILTER nor frame exclusion is active -- the exact
+same gate (`cumulative = frame_start_is_unbounded_preceding(spec) &&
+!has_filter && !has_exclusion`) the built-in cumulative fast paths
+already use just above it, for the same reason: FILTER/EXCLUDE make a
+tuple's inclusion depend on *which* output row is being computed, not
+just its position, which breaks a simple append-only accumulator --
+keep one `UserAggFold` per partition and a `next` cursor, feeding it
+only the tuples newly entering the frame since the previous row
+(mirroring the existing `sum_int_cat`/count cumulative loops'
+`while next <= e` shape) instead of re-building `tuples` and calling
+`eval_user_agg_values` fresh each row. Every other frame shape (sliding
+windows, GROUPS/RANGE with an offset end, FILTER, EXCLUDE) is
+untouched and still goes through the original full-rebuild path.
+
+Verified behaviorally identical to the unmodified branch on every
+case tried, byte-for-byte over the wire: ties/peer-group frames
+(`RANGE`/`GROUPS` with duplicate `ORDER BY` keys), a sliding `ROWS 1
+PRECEDING` frame, `PARTITION BY`, `FILTER`, and `EXCLUDE CURRENT ROW`
+(the last three take the unchanged fallback path, confirming the gate
+routes them away from the new code rather than needing new logic to
+handle them). All 1692 tests pass unchanged. `cargo clippy
+--all-targets --all-features -- -D warnings`: the same 1636 distinct
+pre-existing findings before and after (two `needless_range_loop`
+findings on the untouched fallback loop shifted one indent level when
+it became the `else` branch; same findings, same lines of code, no
+new category).
+
+### Measurement
+
+Callgrind (`Ir`), same harness/sizes as the baseline:
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 100 | 1,588,895,735 | 60,451,708 | **-96.19%** |
+| 150 | 3,545,045,242 | 87,038,006 | **-97.54%** |
+| 200 | 6,248,509,485 | 113,552,582 | **-98.18%** |
+| 200 (kept log) | 6,269,600,944 | 113,457,844 | -98.19% |
+
+The after-curve's ratios (100→150: 1.44x; 150→200: 1.305x) track `n`
+(1.5x / 1.333x), not `n^2` -- the asymptotic fix, not just a constant-
+factor win. `callgrind_annotate` on the kept after-log
+(`benches/profiles/callgrind.out.winuagg-after-n200q3-2026-12-13`):
+`UserAggFold::step` is 53.51% of the (now much smaller) total,
+`call_user_function` 43.59% -- the still-inherent per-row SFUNC
+transition this architecture has to pay once per row either way,
+confirming only the wasted re-fold was removed, not the real work.
+
+dhat (`benches/profiles/dhat.out.winuagg-{base,after}-n150q3-2026-12-13`,
+`rows=150 queries=3`, summed over all program points):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 147,325,914 | 3,503,871 | **-97.62%** |
+| total allocations (blocks) | 1,929,204 | 43,581 | **-97.74%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 97.84% of the
+profile), the dhat allocation-count delta (floor: >=10%), and the
+asymptotic argument (quadratic curve collapsing to linear) each clear
+the impact floor independently.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_window_user_agg.py --tool callgrind --sizes --queries 3
+python3 benches/profile_window_user_agg.py --tool callgrind --rows 200 --queries 3 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "eval_user_agg_values|UserAggFold|call_user_function"
+python3 benches/profile_window_user_agg.py --tool dhat --rows 150 --queries 3
+```
