@@ -2,6 +2,91 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `compile_xpath` re-lexes/re-parses the same literal XPath text on every row — fix — 2026-12-12
+
+### Hypothesis
+
+`xpath()`, `xpath_exists()`, and every XMLTABLE row/column path all
+funnel through `compile_xpath(expr: &str)` (`src/exec/xml.rs`), which
+runs the full XPath 1.0 lexer (`lex_xpath`) and recursive-descent
+parser (`XParser::parse_expr`) from scratch on every call. `xpath()`
+and `xpath_exists()` are typically called once per row of a table
+scan with a literal pattern string; XMLTABLE is implicitly LATERAL
+(PG19 gram.y), so `eval_xml_table` runs once per outer row too, and
+pre-compiles its row path plus every column path on each of those
+calls. In every one of these shapes the path text is the same
+`Expr::Literal` for every row (`benches/profile_xmltable.py`'s
+workload: `/root/item`, `@id`, `name`, `val`), so an N-row scan
+re-lexes and re-parses the same 4 XPath expressions N times instead
+of once.
+
+### Change
+
+`src/exec/xml.rs`: added `compile_xpath_cached(expr: &str) ->
+Result<Rc<XExpr>, ExecError>`, a thread-local cache keyed on the
+expression text alone (`compile_xpath` is a pure function of it) --
+same shape as `regex::REGEX_CACHE` in `src/regex.rs`. Bounded to 64
+entries (clear-on-overflow, same as `REGEX_CACHE`); only successful
+compiles are cached, so an invalid expression still re-reports the
+same error on every call. The original `compile_xpath` is untouched
+and still used directly by its unit tests and internally by the
+cached wrapper. Switched `eval_xpath_value`, `eval_xpath_exists`
+(both in `src/exec/xml.rs`), and XMLTABLE's row-path and column-path
+compiles (`src/exec/xmltable.rs`) to call `compile_xpath_cached`
+instead -- the only other change needed was widening
+`xmltable.rs`'s `col_exprs: Vec<Option<XExpr>>` to
+`Vec<Option<Rc<XExpr>>>`, since every downstream use (`eval_root`,
+`eval_xpath_at_ns`) takes `&XExpr` and gets it via `Deref` coercion
+from the `Rc`. All 1692 tests pass unchanged. `cargo clippy
+--all-targets --all-features -- -D warnings` reports the same 1866
+pre-existing findings before and after (verified against the
+unmodified branch), none in the touched lines.
+
+### Measurement
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `benches/profile_xmltable.py --tool callgrind
+--sizes --queries 10`:
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 500 | 1,877,033,440 | 1,725,438,944 | **-8.08%** |
+| 1000 | 3,748,550,883 | 3,444,877,527 | **-8.10%** |
+| 2000 | 7,543,617,411 | 6,932,737,252 | **-8.10%** |
+
+Kept logs at rows=1000 (`--rows 1000 --queries 10 --keep-log ...`):
+`benches/profiles/callgrind.out.xmltable-{base,after}-n1000q10-2026-12-12`.
+`callgrind_annotate --inclusive=yes` on the base log shows
+`compile_xpath` at 9.86% of program totals (above the 5% floor); on
+the after log, `compile_xpath_cached` (the new entry point) is down
+to 2.57%, and the raw `compile_xpath` parse itself is called exactly
+4 times for the whole 1000-row run (was 4000: row path + 3 column
+paths, once per row) at a combined cost of 37,120 instructions --
+confirming the fix removed the wasted re-parse, not any of the
+inherent per-row work (`parse_xml_strict_ns`, the per-row *document*
+parse, is unchanged at ~1,202,509,941 Ir either side, since the
+document text genuinely varies per row).
+
+dhat (rows=1000 queries=10, kept
+`benches/profiles/dhat.out.xmltable-{base,after}-n1000q10-2026-12-12`):
+
+| | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 210,461,691 | 191,164,227 | **-9.17%** |
+| total allocations (blocks) | 2,216,738 | 1,926,780 | **-13.08%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 9.86% of the
+profile) and the dhat allocation-count delta (floor: >=10%) clear the
+impact floor independently.
+
+### Reproduce
+
+```
+cargo build
+python3 benches/profile_xmltable.py --tool callgrind --sizes --queries 10
+python3 benches/profile_xmltable.py --tool dhat --rows 1000 --queries 10
+```
+
 ## Bolt: `pg_attribute_scan` rescans each parent's full column list per child column — fix — 2026-12-03
 
 Fixes the target identified in the baseline entry immediately below
