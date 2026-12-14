@@ -171,8 +171,15 @@ fn read_bounded(stream: &mut TcpStream, total: i64, cap: usize, what: &str) -> i
     let mut out = Vec::new();
     READ_CHUNK.with(|cell| {
         let mut chunk = cell.borrow_mut();
-        if chunk.len() < 64 * 1024 {
-            chunk.resize(64 * 1024, 0);
+        // Grow only to what this message actually needs (capped at 64 KiB,
+        // same ceiling as before): a thread's first message is almost
+        // always far smaller than 64 KiB (a startup packet, a SASL
+        // message, a short query), so there is no reason to zero-fill the
+        // full cap on it. Later, larger messages on the same thread still
+        // grow the buffer up to the cap and keep it, exactly as before.
+        let need = (total as usize).min(64 * 1024);
+        if chunk.len() < need {
+            chunk.resize(need, 0);
         }
         let mut remaining = total as usize;
         while remaining > 0 {
