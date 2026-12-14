@@ -2,6 +2,140 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `read_bounded`'s scratch chunk zero-fills the full 64 KiB cap on a thread's first (usually tiny) message — fix — 2026-12-14
+
+### Workload
+
+`benches/profile_scram_login.py` (new, committed separately with baseline
+numbers in its own commit): a connection-per-request client (no pooling —
+common with naive ORMs, serverless functions, health-check probes)
+authenticating over and over. Each cycle is a full wire-protocol
+SCRAM-SHA-256 handshake (RFC 7677, the mechanism every real libpq-based
+driver uses) followed by one trivial query and a clean disconnect —
+driven through the real public entry point (`src/server.rs::scram_auth`),
+not a microbenchmark of `src/crypto.rs` in isolation. This path had never
+been profiled before.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_scram_login.py --tool callgrind --sizes
+python3 benches/profile_scram_login.py --tool callgrind --conns 200 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes /tmp/cg.out | grep -E "read_bounded|scram_auth|resize"
+python3 benches/profile_scram_login.py --tool dhat --conns 200
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), baseline commit, `--sizes`:
+
+| conns | Ir |
+|---|---|
+| 100 | 376,745,351 |
+| 200 | 752,366,158 |
+| 400 | 1,503,228,975 |
+
+Linear in `conns`, as expected (no quadratic shape). `callgrind_annotate
+--inclusive=yes` on the kept `conns=200` baseline log
+(`benches/profiles/callgrind.out.scramlogin-base-n200-2026-12-14`): the
+*crypto itself* (`scram_auth` inclusive) is only 15.92% of the profile —
+small enough it would be tempting to stop there — but
+`src/protocol.rs::read_bounded` is **75.10%**, almost entirely
+`<Vec<u8>>::resize`/`extend_with` (74.9%, the zero-fill loop itself,
+inflated by this debug build's per-element overflow-check instrumentation
+but proportionally real).
+
+DHAT (`benches/profiles/dhat.out.scramlogin-base-n200-2026-12-14`),
+conns=200: `total_bytes=16,716,434 total_allocations=37,528`. One
+allocation site (`RawVecInner::grow_amortized` off the thread-local's
+`Vec::new()`) accounts for exactly `65536 * 200 = 13,107,200` bytes
+(78.4% of all bytes allocated) across exactly 200 blocks — one per
+connection thread.
+
+### Hypothesis
+
+`read_bounded`'s `READ_CHUNK` thread-local (`src/protocol.rs:146-154`)
+was added in the v0.15 fix (BASELINE.md, 2026-09-11) to stop
+re-allocating a fresh 64 KiB buffer *per message*: `if chunk.len() < 64 *
+1024 { chunk.resize(64 * 1024, 0); }` grows it once per thread and reuses
+it for every later message. That fix is still correct and still holds —
+but it jumps straight to the full 64 KiB cap on the very first call,
+whatever the actual message size is. In this thread-per-connection
+server (`src/main.rs`/`src/server.rs`), every new connection is a brand
+new thread with an empty thread-local, so the "once per thread" cost is
+really "once per connection". A startup packet, a SASL message, and a
+short `SELECT 1` are each tens to low hundreds of bytes — nowhere near
+64 KiB — so every connection was paying a 64 KiB zero-fill (65536 writes,
+each instrumented with an overflow-check in this debug build) to service
+a message a few dozen bytes long. Sizing the first growth to what the
+message actually needs, capped at the same 64 KiB ceiling as before,
+should remove that waste while leaving the reuse-across-messages
+behavior (and the cap itself, for genuinely large messages) unchanged.
+
+### Change
+
+`src/protocol.rs::read_bounded`: changed the unconditional `if
+chunk.len() < 64 * 1024 { chunk.resize(64 * 1024, 0); }` to `let need =
+(total as usize).min(64 * 1024); if chunk.len() < need { chunk.resize(need,
+0); }`. The buffer still only ever grows (never shrinks) across messages
+on the same thread, still caps at 64 KiB, and a message at or above 64
+KiB still resizes straight to the cap in one call, identically to before
+— only a thread's small first message (the overwhelmingly common case:
+startup packet, SASL exchange, short queries) now zero-fills just what it
+needs instead of the full cap. Behavior is unchanged: the existing
+`repeated_read_message_reuses_scratch_cleanly` test (tiny message → a
+message larger than one 64 KiB chunk → tiny messages again, on one
+thread, checked byte-exact for cross-reuse staleness) already exercises
+exactly this grow-then-cap path and passes unchanged, along with all
+1692 other tests. `cargo fmt --all` clean; `cargo clippy --all-targets
+--all-features -- -D warnings` reports the same 1866 pre-existing
+findings before and after, none in the touched lines.
+
+### Measurement
+
+Callgrind, `--sizes`, after:
+
+| conns | base Ir | after Ir | delta |
+|---|---|---|---|
+| 100 | 376,745,351 | 95,450,700 | **-74.66%** |
+| 200 | 752,366,158 | 189,753,313 | **-74.78%** |
+| 400 | 1,503,228,975 | 378,259,975 | **-74.84%** |
+
+Kept logs at conns=200
+(`benches/profiles/callgrind.out.scramlogin-{base,after}-n200-2026-12-14`).
+`callgrind_annotate --inclusive=yes` on the after log: `read_bounded`
+drops from 75.10% to **1.28%** of the (now much smaller) program total;
+`scram_auth`'s *absolute* instruction count is unchanged (~120M either
+side) — only its *share* of the total grew (15.92% -> 63.52%) because
+the denominator shrank, confirming the fix removed exactly the zero-fill
+waste and nothing else.
+
+DHAT, conns=200:
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 16,716,434 | 3,649,434 | **-78.17%** |
+| total allocations (blocks) | 37,528 | 37,928 | +1.07% (noise) |
+
+The `Ir` delta clears the floor on its own (target was 75.10% of the
+profile, reduction -74.78%, vastly over the 5%-of-profile / 5%-reduction
+bar); the dhat bytes-allocated delta clears its own floor too
+(allocation *count* is flat, as expected — same one-allocation-per-thread
+shape either way, just far fewer bytes per allocation).
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_scram_login.py --tool callgrind --sizes
+python3 benches/profile_scram_login.py --tool callgrind --conns 200 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes /tmp/cg.out | grep -E "read_bounded|scram_auth|resize"
+python3 benches/profile_scram_login.py --tool dhat --conns 200
+```
+
 ## Bolt: `compile_xpath` re-lexes/re-parses the same literal XPath text on every row — fix — 2026-12-12
 
 ### Hypothesis
