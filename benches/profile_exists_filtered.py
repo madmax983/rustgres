@@ -113,7 +113,7 @@ def run_one(tool, customers, total_orders, rounds, keep_log=None):
     port = free_port()
     data_dir = tempfile.mkdtemp(prefix="rgexistsprof_")
     log_dir = tempfile.mkdtemp(prefix="rgexistsprof_log_")
-    log = os.path.join(log_dir, f"{tool}.out")
+    log = os.path.join(log_dir, f"{tool}-vglog.out")
     args = [vg, f"--tool={tool}", f"--log-file={log}"]
     if tool == "callgrind":
         args += [
@@ -226,7 +226,7 @@ def main():
             print(f"customers={n} rounds={args.rounds} Ir={r.get('Ir')}")
         else:
             lines = [ln for ln in r["raw"].splitlines()
-                     if "total:" in ln or "At t-end" in ln or "guest_insns" in ln]
+                     if "Total:" in ln or "At t-end" in ln or "guest_insns" in ln]
             print(f"customers={n} rounds={args.rounds}")
             for ln in lines[:6]:
                 print(f"  {ln.strip()}")
