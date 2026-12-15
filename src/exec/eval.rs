@@ -7205,6 +7205,20 @@ pub(crate) fn enum_operand_type(q: &Q, scopes: &[Scope], e: &Expr) -> Option<Str
                     .iter()
                     .find(|c| c.name == *name && qual.as_ref().is_none_or(|qq| c.qual == *qq))
             })?;
+            // Perf: mirrors static_ty's hot-path guard just above --
+            // a column can only resolve to an enum type below via
+            // `t.enum_types[idx]` (declared directly as an enum) or
+            // `t.domain_types[idx]` (a domain over one, which
+            // ddl_types.rs's domain resolution always marks
+            // ColType::Composite, never a plain scalar). Every other
+            // ColType -- the common case for real schemas -- returns
+            // here without a catalog lookup at all.
+            if !matches!(
+                qc.ty,
+                ColType::Enum | ColType::Composite | ColType::Array(_)
+            ) {
+                return None;
+            }
             let t = q
                 .eng
                 .db
