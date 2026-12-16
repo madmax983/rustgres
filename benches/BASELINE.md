@@ -2,6 +2,117 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: hashing `is_generic_guc`/`guc_default` instead of matching them — negative result — 2026-12-16
+
+### Workload
+
+No prior Bolt round had profiled bench.py's `txn` workload (`BEGIN` +
+single-row `INSERT` + `COMMIT`, the MVCC commit path) under callgrind.
+New fixed-iteration harness, `benches/profile_txn.py` (same
+launch-under-valgrind pattern as `profile_insert.py`): an exact count
+of the same BEGIN/INSERT/COMMIT cycle bench.py's `txn` workload uses,
+over the real wire protocol, against a fresh table.
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), 200 iterations
+(`benches/profiles/callgrind.out.txn-base-n200-2026-12-16`):
+
+`install_statement_context` (`src/server.rs`) — called once per
+*statement*, so 3 times per iteration — is **47.23%** of total `Ir`
+(82,293,683 / 174,249,504). Inside it, `guc_value` is 15.21%,
+`HashMap<String,String>::insert` (building the `current_setting()`
+snapshot) is 17.42%, and two small dispatch helpers it calls
+repeatedly for the same handful of names — `is_generic_guc` (4.95%,
+a `matches!` over ~76 string-literal arms) and `guc_default` (3.54%,
+a `match` over ~56 arms) — are the next-largest named leaves, well
+over the 5%-of-profile relevance bar individually.
+
+### Hypothesis
+
+`is_generic_guc`/`guc_default` are called ~6 times per statement
+(for `datestyle`, `timezone`, `extra_float_digits`, `row_security`,
+`intervalstyle`, `session_replication_role`, each falling through to
+the generic-GUC arm of `guc_value`'s match since `session.gucs` is
+empty in this workload) and are re-walked from scratch every time.
+I believed replacing each linear `matches!`/`match` over ~56-76
+string-literal arms with an O(1) lookup into a `HashSet`/`HashMap`
+built once via `OnceLock` would remove the repeated linear string
+comparisons and reduce `Ir`.
+
+### Change tested
+
+```rust
+fn is_generic_guc(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| [ /* same 76 names */ ].into_iter().collect()).contains(name)
+}
+
+fn guc_default(name: &str) -> &'static str {
+    static DEFAULTS: std::sync::OnceLock<HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| [ /* same 56 (name, default) pairs */ ].into_iter().collect())
+        .get(name).copied().unwrap_or("on")
+}
+```
+
+Same name sets, same default strings, same `"on"` fallback — a
+behavior-preserving drop-in replacement, verified against the
+existing `guc_default` unit test (`src/server.rs`, the
+`client_min_messages`/`datestyle`/... assertions).
+
+### Measurement (change applied)
+
+Same harness, same machine, same session, 200 iterations:
+
+| counter | before | after | delta |
+|---|---|---|---|
+| `Ir` total | 174,249,504 | 187,967,401 | **+7.87%** (worse) |
+| `is_generic_guc` `Ir` | 8,618,834 | 14,143,538 | **+64.1%** (worse) |
+| `guc_default` `Ir` | 6,160,868 | 14,332,050 | **+132.6%** (worse) |
+| `install_statement_context` `Ir` (inclusive) | 82,293,683 | 95,938,439 | **+16.6%** (worse) |
+
+The hypothesis was backwards: std `HashSet`/`HashMap` key lookup
+hashes the full key through `SipHash` (`RandomState`'s default) on
+every call, which costs more instructions than LLVM's compiled chain
+of short string comparisons for a `matches!`/`match` over this many
+short literals, at this call frequency, with these few hot names
+landing early/mid-list. The `OnceLock::get_or_init` check itself adds
+a further fixed cost per call that a plain `match` doesn't pay. Every
+counter moved in the *wrong* direction, so the change was reverted —
+this commit carries only the new harness and this writeup; `git diff`
+against the parent commit touches no `.rs` file.
+
+Recording this so a future round doesn't re-spend a profiling cycle
+reaching for `OnceLock<HashSet/HashMap<&str, _>>` as a reflexive fix
+for a "long match over string literals" smell: for small sets of short
+keys at hot call sites, measure before assuming a hash table beats the
+compiler's own string-match codegen (the same lesson the `BASELINE.md`
+"Banned changes" list already states for swapping hasher
+implementations — it applies just as much to introducing a hash
+table where there was none).
+
+The *real* opportunity `install_statement_context`'s 47.23% share
+points at — rebuilding the entire `current_setting()` snapshot
+(`HashMap<String,String>` clone + ~14 `guc_value` calls) from scratch
+on every statement regardless of whether any GUC changed since the
+last one — is a caching/invalidation redesign (the snapshot is also
+mutated mid-statement by `set_config()`, so any cache needs correct
+invalidation on `SET`/`RESET`/`SET LOCAL`/transaction rollback/`SET
+ROLE`/`SET SESSION AUTHORIZATION`), not a same-shape local fix. Left
+as a finding for a human decision rather than attempted here.
+
+**Reproduce**:
+```bash
+cargo build
+valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out ./target/debug/rustgres &
+python3 benches/profile_txn.py --count 200
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "install_statement_context|guc_value|is_generic_guc|guc_default"
+```
+
+Baseline/after profiles committed:
+`benches/profiles/callgrind.out.txn-{base,after}-n200-2026-12-16`.
+
 ## Bolt: `compile_xpath` re-lexes/re-parses the same literal XPath text on every row — fix — 2026-12-12
 
 ### Hypothesis
