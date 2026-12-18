@@ -2675,7 +2675,10 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
 /// level in parsetext (they can consume following tokens); here a
 /// thesaurus in the chain sees only this token.
 /// Returns the lexemes for the token (empty = no lexeme).
-fn chain_lexize(chain: &[super::tsdict::TsDictRef], text: &str) -> Vec<Vec<(String, bool)>> {
+pub(crate) fn chain_lexize(
+    chain: &[super::tsdict::TsDictRef],
+    text: &str,
+) -> Vec<Vec<(String, bool)>> {
     for d in chain {
         if matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }) {
             continue;
@@ -2692,7 +2695,7 @@ fn chain_lexize(chain: &[super::tsdict::TsDictRef], text: &str) -> Vec<Vec<(Stri
 }
 
 /// v2.60: does this chain contain a thesaurus dictionary?
-fn chain_has_thesaurus(chain: &[super::tsdict::TsDictRef]) -> bool {
+pub(crate) fn chain_has_thesaurus(chain: &[super::tsdict::TsDictRef]) -> bool {
     chain
         .iter()
         .any(|d| matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }))
