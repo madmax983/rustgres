@@ -2,6 +2,99 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `ts_headline`'s per-word lexeme lookup re-tokenizes and re-sorts through `text_to_tsvector` — fix — 2026-12-18
+
+### Hypothesis
+
+`ts_headline()` (`src/exec/ts_headline.rs`, added in v2.60) runs its
+own headline tokenizer (`hl_tokenize`) over the document, classifying
+every token's type (plain word, number, email, URL, host, file
+path, ...) as it goes -- the same taxonomy `exec::tsearch::ts_tokenize`
+independently derives for the same text, by the file's own design
+(its header comment: "Lexemes for single tokens are obtained through
+... `text_to_tsvector` ... so stopword/stemmer behavior is identical
+to `to_tsvector` by construction"). For every dictionary-eligible
+token except the hyphenated-whole case, it then called
+`segment_lexeme(dict_text, cfg)`, which goes through the *general*
+`text_to_tsvector(dict_text, cfg)` -> `parsetext` path: this
+re-tokenizes the already-isolated single word from scratch via
+`ts_tokenize` (rediscovering the type `hl_tokenize` already knew),
+lexizes it through the dictionary chain, and wraps the result
+through `build_tsvector` (sort by `ts_cmp_str`, dedup-merge,
+length-limit checks, `TsVectorVal` wrapping) just to unwrap
+`entries[0]` one line later in `segment_lexeme`. The textbook
+"highlight matched terms in search results" query
+(`benches/profile_headline.py`'s workload: rank rows by
+`ts_rank`/`to_tsquery`, then call `ts_headline()` on the top 10) runs
+this per-token detour once per dictionary token of every highlighted
+document.
+
+### Change
+
+`src/exec/ts_headline.rs`: added `segment_lexeme_typed(dict_text,
+typ, cfg)`, which looks the dictionary chain up directly via
+`cfg.cfg.chain(typ)` -- reusing the type `hl_tokenize` already
+computed instead of re-deriving it -- and lexizes the token with
+`exec::tsearch::chain_lexize`, skipping `ts_tokenize`'s redundant
+re-lex and `build_tsvector`'s sort/merge machinery entirely. The
+result selection (collect candidate lexemes, sort by `ts_cmp_str`,
+dedup, take the first) replicates exactly what `build_tsvector` +
+`entries[0]` did, so behavior is unchanged for configs where a
+single token yields multiple lexeme candidates (e.g. Ispell
+compounds). Thesaurus dictionaries can consume *following* tokens
+(`thesaurus_match`), which isn't available from one isolated word,
+so `chain_has_thesaurus` detection falls back to the original
+`segment_lexeme` path for those chains -- unchanged behavior there.
+`chain_lexize` and `chain_has_thesaurus` (both previously private to
+`tsearch.rs`) are now `pub(crate)` for this cross-module call; no
+other visibility or API changes. All 1692 tests pass unchanged.
+`cargo clippy --all-targets --all-features -- -D warnings` reports
+the same 1867 pre-existing findings before and after (verified
+against the unmodified branch), none in the touched lines. A
+wire-protocol smoke test's `ts_headline` output (highlighted
+snippets over realistic article bodies) is byte-identical
+before/after.
+
+### Measurement
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `benches/profile_headline.py --tool callgrind
+--rows 1000 --queries 10`:
+
+| metric | before | after | delta |
+|---|---|---|---|
+| Ir | 25,615,665,024 | 23,992,086,028 | **-6.34%** |
+
+Kept logs:
+`benches/profiles/callgrind.out.headline-{base,after}-n1000q10-2026-12-18`.
+
+Within the profile, `ts_headline` (inclusive) drops from 31.11% to
+26.41% of total Ir; `segment_lexeme`/`segment_lexeme_typed` (the
+target) drops from 21.93% to 16.68% -- both comfortably above the
+5% floor either side of the fix.
+
+dhat (same size, kept
+`benches/profiles/dhat.out.headline-{base,after}-n1000q10-2026-12-18`):
+
+| | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 712,029,252 | 665,932,852 | -6.47% |
+| total allocations (blocks) | 11,142,505 | 10,265,775 | -7.87% |
+
+The Ir delta (floor: >=5%, on a target at 21.93% of the profile) is
+the clearing metric; dhat corroborates in the same direction but
+(at -7.87%) doesn't independently clear the dhat allocation floor
+(>=10%) on its own, so it's reported for context rather than as the
+gate.
+
+### Reproduce
+
+```
+cargo build
+python3 benches/profile_headline.py --tool callgrind --rows 1000 --queries 10
+python3 benches/profile_headline.py --tool dhat --rows 1000 --queries 10
+```
+
 ## Bolt: `compile_xpath` re-lexes/re-parses the same literal XPath text on every row — fix — 2026-12-12
 
 ### Hypothesis

@@ -765,6 +765,34 @@ fn segment_lexeme(dict_text: &str, cfg: TsConfig) -> Option<String> {
     }
 }
 
+/// Same result as `segment_lexeme`, without re-discovering the
+/// token's dictionary-chain type: the caller (`hl_tokenize`) already
+/// classified `dict_text` as `typ` (the same taxonomy `ts_tokenize`
+/// would independently reclassify it into), so this looks the chain
+/// up directly and lexizes the one known token -- skipping
+/// `text_to_tsvector`'s re-tokenize (`ts_tokenize`) and its
+/// `build_tsvector` sort/merge, both pointless on an already-split
+/// single word. Thesaurus chains can consume *following* tokens
+/// (`super::tsearch::thesaurus_match`), which isn't available from a
+/// lone word here, so those fall back to the general path.
+fn segment_lexeme_typed(dict_text: &str, typ: u8, cfg: &TsConfig) -> Option<String> {
+    let chain = cfg.cfg.chain(typ as i32);
+    if super::tsearch::chain_has_thesaurus(chain) {
+        return segment_lexeme(dict_text, cfg.clone());
+    }
+    let mut candidates: Vec<String> = super::tsearch::chain_lexize(chain, dict_text)
+        .into_iter()
+        .flatten()
+        .map(|(lex, _)| lex)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| ts_cmp_str(a.as_bytes(), b.as_bytes()));
+    candidates.dedup();
+    candidates.into_iter().next()
+}
+
 /// Classify a hyphen-free, symbol-free component the way
 /// tsearch.rs's `classify_component` + the wparser type taxonomy do:
 /// returns (token type, wordy).
@@ -1164,7 +1192,7 @@ fn hl_tokenize(doc: &str, cfg: TsConfig, operands: &[(u32, String, bool)]) -> Ve
                         Some(dict_text.to_lowercase())
                     }
                 } else {
-                    segment_lexeme(dict_text, cfg.clone())
+                    segment_lexeme_typed(dict_text, s.typ, &cfg)
                 };
                 if let Some(lex) = lexeme {
                     for (oid, otext, prefix) in operands.iter() {
