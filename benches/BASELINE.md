@@ -134,6 +134,97 @@ python3 benches/profile_scram_login.py --tool callgrind --conns 200 \
     --keep-log /tmp/cg.out
 callgrind_annotate --inclusive=yes /tmp/cg.out | grep -E "read_bounded|scram_auth|resize"
 python3 benches/profile_scram_login.py --tool dhat --conns 200
+## Bolt: `ts_headline`'s per-word lexeme lookup re-tokenizes and re-sorts through `text_to_tsvector` — fix — 2026-12-18
+
+### Hypothesis
+
+`ts_headline()` (`src/exec/ts_headline.rs`, added in v2.60) runs its
+own headline tokenizer (`hl_tokenize`) over the document, classifying
+every token's type (plain word, number, email, URL, host, file
+path, ...) as it goes -- the same taxonomy `exec::tsearch::ts_tokenize`
+independently derives for the same text, by the file's own design
+(its header comment: "Lexemes for single tokens are obtained through
+... `text_to_tsvector` ... so stopword/stemmer behavior is identical
+to `to_tsvector` by construction"). For every dictionary-eligible
+token except the hyphenated-whole case, it then called
+`segment_lexeme(dict_text, cfg)`, which goes through the *general*
+`text_to_tsvector(dict_text, cfg)` -> `parsetext` path: this
+re-tokenizes the already-isolated single word from scratch via
+`ts_tokenize` (rediscovering the type `hl_tokenize` already knew),
+lexizes it through the dictionary chain, and wraps the result
+through `build_tsvector` (sort by `ts_cmp_str`, dedup-merge,
+length-limit checks, `TsVectorVal` wrapping) just to unwrap
+`entries[0]` one line later in `segment_lexeme`. The textbook
+"highlight matched terms in search results" query
+(`benches/profile_headline.py`'s workload: rank rows by
+`ts_rank`/`to_tsquery`, then call `ts_headline()` on the top 10) runs
+this per-token detour once per dictionary token of every highlighted
+document.
+
+### Change
+
+`src/exec/ts_headline.rs`: added `segment_lexeme_typed(dict_text,
+typ, cfg)`, which looks the dictionary chain up directly via
+`cfg.cfg.chain(typ)` -- reusing the type `hl_tokenize` already
+computed instead of re-deriving it -- and lexizes the token with
+`exec::tsearch::chain_lexize`, skipping `ts_tokenize`'s redundant
+re-lex and `build_tsvector`'s sort/merge machinery entirely. The
+result selection (collect candidate lexemes, sort by `ts_cmp_str`,
+dedup, take the first) replicates exactly what `build_tsvector` +
+`entries[0]` did, so behavior is unchanged for configs where a
+single token yields multiple lexeme candidates (e.g. Ispell
+compounds). Thesaurus dictionaries can consume *following* tokens
+(`thesaurus_match`), which isn't available from one isolated word,
+so `chain_has_thesaurus` detection falls back to the original
+`segment_lexeme` path for those chains -- unchanged behavior there.
+`chain_lexize` and `chain_has_thesaurus` (both previously private to
+`tsearch.rs`) are now `pub(crate)` for this cross-module call; no
+other visibility or API changes. All 1692 tests pass unchanged.
+`cargo clippy --all-targets --all-features -- -D warnings` reports
+the same 1867 pre-existing findings before and after (verified
+against the unmodified branch), none in the touched lines. A
+wire-protocol smoke test's `ts_headline` output (highlighted
+snippets over realistic article bodies) is byte-identical
+before/after.
+
+### Measurement
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), `benches/profile_headline.py --tool callgrind
+--rows 1000 --queries 10`:
+
+| metric | before | after | delta |
+|---|---|---|---|
+| Ir | 25,615,665,024 | 23,992,086,028 | **-6.34%** |
+
+Kept logs:
+`benches/profiles/callgrind.out.headline-{base,after}-n1000q10-2026-12-18`.
+
+Within the profile, `ts_headline` (inclusive) drops from 31.11% to
+26.41% of total Ir; `segment_lexeme`/`segment_lexeme_typed` (the
+target) drops from 21.93% to 16.68% -- both comfortably above the
+5% floor either side of the fix.
+
+dhat (same size, kept
+`benches/profiles/dhat.out.headline-{base,after}-n1000q10-2026-12-18`):
+
+| | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 712,029,252 | 665,932,852 | -6.47% |
+| total allocations (blocks) | 11,142,505 | 10,265,775 | -7.87% |
+
+The Ir delta (floor: >=5%, on a target at 21.93% of the profile) is
+the clearing metric; dhat corroborates in the same direction but
+(at -7.87%) doesn't independently clear the dhat allocation floor
+(>=10%) on its own, so it's reported for context rather than as the
+gate.
+
+### Reproduce
+
+```
+cargo build
+python3 benches/profile_headline.py --tool callgrind --rows 1000 --queries 10
+python3 benches/profile_headline.py --tool dhat --rows 1000 --queries 10
 ```
 
 ## Bolt: `compile_xpath` re-lexes/re-parses the same literal XPath text on every row — fix — 2026-12-12
@@ -12458,4 +12549,133 @@ python3 benches/profile_window_user_agg.py --tool callgrind --rows 200 --queries
     --keep-log /tmp/cg.out
 callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "eval_user_agg_values|UserAggFold|call_user_function"
 python3 benches/profile_window_user_agg.py --tool dhat --rows 150 --queries 3
+```
+
+## v2.60 ts_stat(): deep-cloning tsvectors and lexeme keys (2026-12-19)
+
+### Workload
+
+`ts_stat()` (v2.60 TEXT-SEARCH DICTIONARY CLUSTER SRF, `src/exec/tsearch.rs`
+`"ts_stat"` match arm + `ts_stat_rows`) has never been profiled. It's
+PG's own documented way to get corpus-wide word-frequency statistics
+over a text-search column -- a real DBA/search-maintainer workload:
+
+```sql
+SELECT * FROM ts_stat('SELECT body_tsv FROM documents')
+```
+
+New harness `benches/profile_tsstat.py` (self-contained
+callgrind/dhat driver, same pattern as `profile_window_user_agg.py` /
+`profile_tsvector_ispell.py`): a `bench_tsstat` table of `--rows`
+tsvector documents with a realistic Zipfian-ish vocabulary -- each
+document draws 60 lexemes from a 120-word common pool shared across
+documents (how real natural-language text behaves, and exactly the
+shape that makes a word's HashMap entry recur across many documents)
+plus 20 long-tail words, each lexeme with 1-3 word positions (plain
+`to_tsvector` shape, no weight letters) -- queried with the PG-docs
+textbook `ts_stat()` usage above.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_tsstat.py --tool callgrind --sizes --queries 3
+python3 benches/profile_tsstat.py --tool callgrind --rows 400 --queries 5 \
+    --keep-log /tmp/cg.out
+python3 benches/profile_tsstat.py --tool dhat --rows 400 --queries 5
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), baseline commit, rows=400 queries=5:
+Ir=1,670,100,413. `--sizes` sweep (queries=3): rows=200
+Ir=697,407,878; rows=400 Ir=1,272,769,682; rows=800
+Ir=2,394,805,056 -- near-linear in rows, as expected (`ts_stat` does
+one HashMap pass over all document entries, no quadratic shape to
+chase here).
+
+`callgrind_annotate --inclusive=yes --auto=no` on the kept rows=400
+queries=5 baseline log: `eval_ts_srf` (the `"ts_stat"` dispatch arm)
+is **49.95%** of program totals -- far above the 5% floor.
+
+dhat (rows=400 queries=5): total_bytes=58,085,252,
+total_allocations=736,003. Two call-site allocations dominate:
+`tsearch.rs:5509` (`vectors.push((**v).clone())`, deep-cloning every
+document's `TsVectorVal` out of its `Arc` just to hand it to
+`ts_stat_rows` by value) + `tsearch.rs:5325`
+(`counts.entry(lexeme.clone())` in `ts_stat_rows`, cloning the
+lexeme `String` on every entry including the common-word case where
+the key is already in the map) together account for 482,095 of
+736,003 total allocations (**65.5%**) and 12,526,840 of 58,085,252
+total bytes (**21.6%**).
+
+### Hypothesis
+
+`ts_stat_rows` only ever reads a document's entries through a shared
+reference (`for v in vectors { for (lexeme, positions) in &v.entries
+{ ... } }`), so the `"ts_stat"` call site's `(**v).clone()` -- a full
+deep copy of `Vec<(String, Vec<(u16,u8)>)>` -- is unnecessary: handing
+it the already-shared `Arc<TsVectorVal>` the row's `Value::TsVector`
+holds, and letting `ts_stat_rows` take `&[Arc<TsVectorVal>]` instead
+of `&[TsVectorVal]`, replaces one deep clone per document with a
+cheap refcount bump. Separately, `ts_stat_rows`'s
+`counts.entry(lexeme.clone()).or_insert(...)` clones the lexeme key
+unconditionally through the `Entry` API, even on the hit path; a
+`get_mut` check first, cloning only when the lexeme is seen for the
+first time and must be inserted, removes that clone for every repeat
+occurrence -- the common case, since real text reuses most of its
+vocabulary across documents.
+
+### Change
+
+`src/exec/tsearch.rs`: `ts_stat_rows`'s parameter changes from
+`&[TsVectorVal]` to `&[std::sync::Arc<TsVectorVal>]` (the loop body
+is unchanged -- `Arc` derefs transparently); its entry-counting loop
+replaces the unconditional `counts.entry(lexeme.clone())` with a
+`get_mut`-first check that only clones the lexeme on `insert`. The
+`"ts_stat"` arm's vector-gathering loop pushes `Arc::clone(v)` for the
+`Value::TsVector` case (instead of `(**v).clone()`) and
+`Arc::new(parse_tsvector(t)?)` for the `Text`/`BpChar` case (instead
+of pushing the bare `TsVectorVal`), to keep the element type uniform.
+Output rows are identical either way -- this only changes how the
+same data gets from the query result into the `HashMap`.
+
+All 1692 tests pass unchanged. `cargo clippy --all-targets
+--all-features -- -D warnings`: identical 1867 pre-existing findings
+before and after (verified via `git stash`), none in the changed
+lines.
+
+### Measurement
+
+Callgrind (`Ir`), same harness as the baseline:
+
+| rows | queries | base Ir | after Ir | delta |
+|---|---|---|---|---|
+| 400 | 5 | 1,670,100,413 | 1,410,695,514 | **-15.53%** |
+| 200 | 3 | 697,407,878 | 625,344,084 | **-10.33%** |
+| 400 | 3 | 1,272,769,682 | 1,117,628,443 | **-12.19%** |
+| 800 | 3 | 2,394,805,056 | 2,064,846,200 | **-13.78%** |
+
+`callgrind_annotate --inclusive=yes --auto=no` on the after log:
+`eval_ts_srf`'s inclusive share drops from 49.95% to **42.09%** of
+program totals -- the removed clones, not just run-to-run noise.
+
+dhat (rows=400 queries=5):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 58,085,252 | 47,398,112 | **-18.40%** |
+| total allocations (blocks) | 736,003 | 271,243 | **-63.15%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 49.95% of the
+profile) and the dhat allocation-count delta (floor: >=10%) clear the
+impact floor independently.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_tsstat.py --tool callgrind --rows 400 --queries 5
+python3 benches/profile_tsstat.py --tool callgrind --sizes --queries 3
+python3 benches/profile_tsstat.py --tool dhat --rows 400 --queries 5
 ```

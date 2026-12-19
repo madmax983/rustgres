@@ -2675,7 +2675,10 @@ fn ts_tokenize(text: &str) -> Vec<RawToken> {
 /// level in parsetext (they can consume following tokens); here a
 /// thesaurus in the chain sees only this token.
 /// Returns the lexemes for the token (empty = no lexeme).
-fn chain_lexize(chain: &[super::tsdict::TsDictRef], text: &str) -> Vec<Vec<(String, bool)>> {
+pub(crate) fn chain_lexize(
+    chain: &[super::tsdict::TsDictRef],
+    text: &str,
+) -> Vec<Vec<(String, bool)>> {
     for d in chain {
         if matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }) {
             continue;
@@ -2692,7 +2695,7 @@ fn chain_lexize(chain: &[super::tsdict::TsDictRef], text: &str) -> Vec<Vec<(Stri
 }
 
 /// v2.60: does this chain contain a thesaurus dictionary?
-fn chain_has_thesaurus(chain: &[super::tsdict::TsDictRef]) -> bool {
+pub(crate) fn chain_has_thesaurus(chain: &[super::tsdict::TsDictRef]) -> bool {
     chain
         .iter()
         .any(|d| matches!(d.kind, super::tsdict::DictKind::Thesaurus { .. }))
@@ -5278,7 +5281,7 @@ pub(crate) fn ts_debug_rows(
 /// which weighted positions count; entries with NO positions —
 /// stripped — always count).
 pub(crate) fn ts_stat_rows(
-    vectors: &[TsVectorVal],
+    vectors: &[std::sync::Arc<TsVectorVal>],
     weights: Option<&str>,
 ) -> Vec<(String, i64, i64)> {
     let mask: u8 = match weights {
@@ -5322,9 +5325,16 @@ pub(crate) fn ts_stat_rows(
             if n == 0 && mask != 0 {
                 continue;
             }
-            let ent = counts.entry(lexeme.clone()).or_insert((0, 0));
-            ent.0 += 1;
-            ent.1 += n;
+            // Borrow the key for the (common) already-present case --
+            // most lexemes recur across many documents in real text,
+            // so cloning only on first sight (not on every hit) avoids
+            // a String allocation per repeat occurrence.
+            if let Some(ent) = counts.get_mut(lexeme.as_str()) {
+                ent.0 += 1;
+                ent.1 += n;
+            } else {
+                counts.insert(lexeme.clone(), (1, n));
+            }
         }
     }
     let mut rows: Vec<(String, i64, i64)> =
@@ -5506,9 +5516,9 @@ pub(crate) fn eval_ts_srf(
             let mut vectors = Vec::new();
             for row in &rows_in {
                 match row.first() {
-                    Some(Value::TsVector(v)) => vectors.push((**v).clone()),
+                    Some(Value::TsVector(v)) => vectors.push(std::sync::Arc::clone(v)),
                     Some(Value::Text(t)) | Some(Value::BpChar(t)) => {
-                        vectors.push(parse_tsvector(t)?);
+                        vectors.push(std::sync::Arc::new(parse_tsvector(t)?));
                     }
                     _ => {
                         return Err(exec_err(
