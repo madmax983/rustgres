@@ -12679,3 +12679,126 @@ python3 benches/profile_tsstat.py --tool callgrind --rows 400 --queries 5
 python3 benches/profile_tsstat.py --tool callgrind --sizes --queries 3
 python3 benches/profile_tsstat.py --tool dhat --rows 400 --queries 5
 ```
+
+## has_table_privilege(): re-resolving the same table by name 2-4x per call (2026-12-21)
+
+### Workload
+
+`benches/profile_has_table_privilege.py` (new, committed separately
+with baseline numbers in its own commit): `has_table_privilege(table,
+priv)` is PG's documented way to gate per-row visibility ("only show
+rows the caller may read") or annotate an audit/access-control
+column — the arguments (role, literal table name, literal privilege
+string) never change across rows in one statement, but the engine
+re-evaluates the call, including its catalog lookups, once per row.
+Never profiled before. Driver:
+
+```sql
+SELECT id FROM bench_priv WHERE has_table_privilege('bench_priv', 'SELECT')
+```
+
+over a `bench_priv` table of `--rows` rows, through the real wire
+protocol.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_has_table_privilege.py --tool callgrind --rows 4000 --queries 10
+python3 benches/profile_has_table_privilege.py --tool callgrind --sizes --queries 10
+python3 benches/profile_has_table_privilege.py --tool dhat --rows 4000 --queries 10
+```
+
+### Profile
+
+Callgrind, baseline commit, rows=4000 queries=10: Ir=3,098,669,369.
+`--sizes` sweep: rows=1000 Ir=772,452,831; rows=4000
+Ir=3,098,669,369; rows=16000 Ir=12,480,515,477 — linear in rows, as
+expected (one call per row).
+
+`callgrind_annotate --inclusive=yes --auto=no` on the rows=4000
+baseline log: `has_table_privilege` is **54.53%** of the whole
+workload's instructions — far above the 5% floor. Within it,
+`Database::find_table` is 28.03% (called twice per invocation: once
+inside `resolve_table_arg` just to confirm the table exists, again
+inside `table_privs_for` to actually fetch it — each call re-running
+`table_key_candidates`'s search-path scan and `String` allocations)
+and `role_closure` is 5.95% (rebuilt from scratch every row even
+though the role is constant for the whole statement).
+
+dhat (rows=4000 queries=10): total_bytes=89,030,038,
+total_allocations=1,746,962.
+
+### Hypothesis
+
+`resolve_table_arg` already calls `find_table` internally to confirm
+a text/OID argument names a real table, but it only returns a
+`TableRef::Real(name)` — a bare `String` — discarding the `&Table` it
+just found. Every caller (`has_table_privilege`,
+`has_any_column_privilege`, `has_column_privilege`) then looks the
+table up again by that same name to get the ACL/columns it actually
+needs, and `has_table_privilege` does so up to three more times in
+its column-grant-fallback and grant-option branches. Since the name
+is a literal/variable fixed for the whole statement, the repeat
+lookups are pure waste: returning the already-resolved `&Table`
+alongside the `TableRef` removes them without changing which table,
+snapshot, or visibility rule is used.
+
+### Change
+
+`src/exec/privfuncs.rs`: `resolve_table_arg`'s return type changes
+from `Result<Option<TableRef>, ExecError>` to `Result<Option<(TableRef,
+Option<&Table>)>, ExecError>` (its two internal `find_table` calls on
+the text-argument path already captured `&Table` as `t`; they now
+return it instead of only `.is_some()`). `table_privs_for` takes a
+`real_table: Option<&Table>` parameter and uses it directly instead
+of re-running `find_table` for the `TableRef::Real` case. All three
+callers thread the table reference returned by `resolve_table_arg`
+into `table_privs_for` and their own follow-up column/grant-option
+checks, replacing their own `find_table` (one of them via
+`find_table(...).cloned()`, a full `Table` deep-clone) calls with the
+already-resolved reference. Only `resolve_table_arg` and `pub(crate)`
+callers inside this one file touch either signature, confirmed by
+grep before editing.
+
+All 1692 tests pass unchanged. `cargo fmt --all` clean; `cargo
+clippy --all-targets --all-features -- -D warnings`: 1865 findings
+after vs. 1867 before (verified via `git stash`) — two of the removed
+`find_table(...).cloned()` calls were themselves flagged.
+
+### Measurement
+
+Callgrind (`Ir`), same harness as the baseline:
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 1,000 | 772,452,831 | 667,338,868 | **-13.61%** |
+| 4,000 | 3,098,669,369 | 2,680,024,749 | **-13.51%** |
+| 16,000 | 12,480,515,477 | 10,798,974,719 | **-13.47%** |
+
+`callgrind_annotate --inclusive=yes --auto=no` on the after log (same
+rows=4000 shape): `has_table_privilege`'s inclusive share drops from
+54.53% to **47.45%**; `Database::find_table`'s inclusive share nearly
+halves, from 28.03% to **16.66%** (one of its two per-call
+invocations is gone; the other, inside `resolve_table_arg` itself,
+remains — which is why the drop is roughly half of `find_table`'s
+weight rather than all of it).
+
+dhat (rows=4000 queries=10):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 89,030,038 | 78,150,038 | **-12.22%** |
+| total allocations (blocks) | 1,746,962 | 1,426,962 | **-18.32%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 54.53% of the
+profile) and the dhat allocation-count delta (floor: >=10%) clear the
+impact floor independently.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_has_table_privilege.py --tool callgrind --rows 4000 --queries 10
+python3 benches/profile_has_table_privilege.py --tool callgrind --sizes --queries 10
+python3 benches/profile_has_table_privilege.py --tool dhat --rows 4000 --queries 10
+```
