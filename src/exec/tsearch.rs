@@ -904,6 +904,47 @@ pub(crate) fn parse_tsquery(input: &str) -> Result<TsQueryVal, ExecError> {
     TsqParser::new(input, OperandMode::Plain).parse_query()
 }
 
+/// `'...'::tsquery` / `text::tsquery` is, for the overwhelmingly
+/// common case, a literal in the query text -- identical across
+/// every row of a table scan that filters or compares against it
+/// (only the other operand, e.g. a stored tsquery column, varies
+/// per row; see benches/profile_tsquery_contains.py). But
+/// `eval_cast`'s `ColType::TsQuery` arm called bare `parse_tsquery`,
+/// re-tokenizing and rebuilding the whole operand tree from scratch
+/// on every row. This thread-local cache, keyed on the input text
+/// alone (`parse_tsquery` is a pure function of it), makes a repeat
+/// parse an `Arc` refcount bump instead of a full re-lex + re-parse
+/// -- same shape as xml::XPATH_CACHE / regex::REGEX_CACHE. Bounded
+/// like them (clear-on-overflow): only successful parses are
+/// cached, so an invalid tsquery still re-reports the same error on
+/// every call.
+const TSQUERY_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static TSQUERY_CACHE: std::cell::RefCell<std::collections::HashMap<String, std::sync::Arc<TsQueryVal>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Cached wrapper around `parse_tsquery` -- use this at every call
+/// site that parses a tsquery literal per row/call; use
+/// `parse_tsquery` directly only where a fresh, owned `TsQueryVal`
+/// is actually needed (e.g. tests, or a result that is later
+/// mutated in place).
+pub(crate) fn parse_tsquery_cached(input: &str) -> Result<std::sync::Arc<TsQueryVal>, ExecError> {
+    if let Some(hit) = TSQUERY_CACHE.with(|c| c.borrow().get(input).cloned()) {
+        return Ok(hit);
+    }
+    let parsed = std::sync::Arc::new(parse_tsquery(input)?);
+    TSQUERY_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= TSQUERY_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(input.to_string(), parsed.clone());
+    });
+    Ok(parsed)
+}
+
 /// PG's `tsqueryout`: the canonical infix form (see tsquery.c
 /// `infix`): operands `'lex'` + optional `:*AB...`; binary operators
 /// ` | `, ` & `, ` <-> `, ` <N> `; parentheses `( ... )` when a child's
@@ -3921,10 +3962,15 @@ pub(crate) fn eval_ts_op(op: JsonOp, left: &Value, right: &Value) -> Result<Valu
         // among the container's operand strings; operators and
         // weights are ignored.
         JsonOp::Contains | JsonOp::ContainedBy => {
-            let coerce = |v: &Value| -> Result<Option<TsQueryVal>, ExecError> {
+            // Both operands are only ever read through a shared
+            // reference below (tsquery_mcontains just walks the
+            // tree), so an already-Arc'd `Value::TsQuery` only needs
+            // its refcount bumped, not its whole tree deep-cloned
+            // out of the Arc on every row.
+            let coerce = |v: &Value| -> Result<Option<std::sync::Arc<TsQueryVal>>, ExecError> {
                 match v {
-                    Value::TsQuery(q) => Ok(Some((**q).clone())),
-                    Value::Text(t) | Value::BpChar(t) => Ok(Some(parse_tsquery(t)?)),
+                    Value::TsQuery(q) => Ok(Some(std::sync::Arc::clone(q))),
+                    Value::Text(t) | Value::BpChar(t) => Ok(Some(parse_tsquery_cached(t)?)),
                     _ => Ok(None),
                 }
             };
