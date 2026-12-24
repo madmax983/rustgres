@@ -724,7 +724,11 @@ pub(crate) fn execute_inner(
             if_exists,
             opts,
         } => exec_alter_sequence(eng, ctx, name, *if_exists, opts),
-        Stmt::DropSequence { names, if_exists } => exec_drop_sequence(eng, ctx, names, *if_exists),
+        Stmt::DropSequence {
+            names,
+            if_exists,
+            cascade,
+        } => exec_drop_sequence(eng, ctx, names, *if_exists, *cascade),
         // v2.17: CREATE STATISTICS (extended statistics, modeled).
         Stmt::CreateStatistics { schema, name, auto_name, if_not_exists, kinds, items, table } =>
             extstats::exec_create_statistics(eng, ctx, schema, name, *auto_name, *if_not_exists, kinds, items, table),

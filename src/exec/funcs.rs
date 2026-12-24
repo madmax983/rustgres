@@ -7647,6 +7647,14 @@ pub(crate) fn eval_func(
         let Some(d) = hit else {
             return Ok(Value::Null);
         };
+        // v2.62: the indexed table's column types, for identity-cast
+        // elision in the ruleutils deparse.
+        let coltypes: Vec<(String, ColType)> = q
+            .eng
+            .db
+            .find_table(&d.table, q.snap, &q.all_xids, q.session)
+            .map(|t| t.columns.clone())
+            .unwrap_or_default();
         if args.len() >= 3 {
             let cn = eval_expr(q, scopes, &args[1])?;
             let Value::Int(colno) = cn else {
@@ -7658,9 +7666,10 @@ pub(crate) fn eval_func(
                 if !(1..=d.cols.len() as i64).contains(&colno) {
                     return Ok(Value::Null);
                 }
-                return Ok(Value::text(crate::exec::catalog::index_elem_text(
+                return Ok(Value::text(crate::exec::catalog::index_elem_text_typed(
                     d,
                     (colno - 1) as usize,
+                    &coltypes,
                 )));
             }
         }
@@ -7669,7 +7678,7 @@ pub(crate) fn eval_func(
             .db
             .find_table(&d.table, q.snap, &q.all_xids, q.session)
             .is_some_and(|t| t.partition.as_ref().is_some_and(|p| p.is_partitioned));
-        let mut text = crate::exec::catalog::indexdef_text(d, partitioned);
+        let mut text = crate::exec::catalog::indexdef_text_typed(d, partitioned, &coltypes);
         // v2.31: the pretty form (3rd arg true) renders the table
         // name unqualified when it sits in the search path (PG19
         // ruleutils generate_relation_name); public qualifies in
@@ -7864,7 +7873,31 @@ pub(crate) fn eval_func(
                 });
             }
             if cat.as_ref() == "pg_class" {
-                if let Value::Int(oid) = &v0 {
+                // v2.62: a regclass first argument arrives as its
+                // display TEXT (relation name), not a bare OID —
+                // resolve it through tables/indexes/views/sequences
+                // to the relation OID before the comment lookup.
+                let oid_resolved: Option<i64> = match &v0 {
+                    Value::Int(oid) => Some(*oid),
+                    Value::Text(s) | Value::BpChar(s) => {
+                        let bare = s.rsplit('.').next().unwrap_or(s);
+                        if let Some(t) = q.eng.db.find_table(s, q.snap, &q.all_xids, q.session) {
+                            Some(t.oid as i64)
+                        } else if let Some((_, o)) =
+                            crate::exec::catalog::index_oid_map(&q.eng.db, q.snap, q.own, q.session)
+                                .iter()
+                                .find(|(n, _)| {
+                                    n.as_str() == s.as_ref() || n.rsplit('.').next() == Some(bare)
+                                })
+                        {
+                            Some(*o)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(oid) = oid_resolved {
                     // v2.54: COMMENT ON TABLE / INDEX text, stored
                     // by relation OID (Database::obj_comments).
                     if let Some(c) = q.eng.db.obj_comments.get(&format!("rel:{}", oid)) {
@@ -7872,7 +7905,7 @@ pub(crate) fn eval_func(
                     }
                     for (k, meta) in &q.eng.db.foreign_tables {
                         if let Some(t) = q.eng.db.find_table(k, q.snap, &q.all_xids, q.session) {
-                            if t.oid as i64 == *oid {
+                            if t.oid as i64 == oid {
                                 return Ok(match &meta.comment {
                                     Some(c) => Value::text(c.clone()),
                                     None => Value::Null,
@@ -9860,7 +9893,7 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         "pg_sleep" => n == 1,
         "coalesce" | "greatest" | "least" => n >= 1,
         // v0.14: PostgreSQL internal operator-function aliases (pg_regress).
-        "booleq" | "boolne" | "int4eq" | "texteq" => n == 2,
+        "booleq" | "boolne" | "int4eq" | "texteq" | "textcat" => n == 2,
         // v0.9: sequence functions.
         "nextval" | "currval" => n == 1,
         "lastval" => n == 0,
@@ -10625,6 +10658,18 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         // conformance): booleq(x,y) ≡ x = y, boolne(x,y) ≡ x <> y, etc.
         "booleq" | "int4eq" | "texteq" => eval_cmp_vals(CmpOp::Eq, &vals[0], &vals[1]),
         "boolne" => eval_cmp_vals(CmpOp::Ne, &vals[0], &vals[1]),
+        // v2.62: textcat(text, text) — PG19's || implementation
+        // function, callable by name (index expressions store it in
+        // this form). STRICT: any NULL input gives NULL.
+        "textcat" => {
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                Ok(Value::Null)
+            } else {
+                let a = vals[0].to_text().unwrap_or_default();
+                let b = vals[1].to_text().unwrap_or_default();
+                Ok(Value::text(format!("{}{}", a, b)))
+            }
+        }
         // v0.73: row_to_json(record) -> json (json.c). The JSON document
         // is carried as text typed `ColType::Json`.
         // v2.10: make_tuple_indirect(record) -> record (PG converts
@@ -14487,6 +14532,17 @@ pub(crate) fn eval_str_func(name: &str, vals: &[Value]) -> Result<Value, ExecErr
             })))
         }
         // --- v0.16: missing built-ins (pg_regress 42883 cluster) -----------
+        // v2.62: textcat(text, text) — PG19's || implementation
+        // function, callable by name (index expressions store it in
+        // this form). STRICT: any NULL input gives NULL.
+        "textcat" if vals.len() == 2 => {
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let a = str_arg(name, &vals[0])?.unwrap_or_default();
+            let b = str_arg(name, &vals[1])?.unwrap_or_default();
+            Ok(Value::text(format!("{}{}", a, b)))
+        }
         "concat" => {
             // NULL arguments are ignored; every other type is coerced via
             // its text output, like Postgres.
@@ -19999,6 +20055,8 @@ pub(crate) fn func_result_type(
         "current_schemas" => Ok(ColType::Array(ArrayElem::Text)),
         // v0.14: PostgreSQL internal operator-function aliases return boolean.
         "booleq" | "boolne" | "int4eq" | "texteq" => Ok(ColType::Bool),
+        // v2.62: textcat returns text.
+        "textcat" => Ok(ColType::Text),
         // v0.45: format() returns text.
         "format" => Ok(ColType::Text),
         // v0.47: SELECT-list SRF typing mirrors the FROM-clause table

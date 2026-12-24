@@ -322,7 +322,12 @@ pub(crate) struct StatRel {
 
 /// Resolve the ColStats entries of one stats-map entry into a
 /// StatRel, or None when the relation no longer exists.
-fn resolve_stat_rel(db: &Database, name: &str, ts: &TableStats) -> Option<StatRel> {
+fn resolve_stat_rel(
+    db: &Database,
+    name: &str,
+    ts: &TableStats,
+    index_oids: Option<&std::collections::HashMap<String, i64>>,
+) -> Option<StatRel> {
     // Table path: latest live version in db.tables (or a temp table
     // is not visible here — scans are session-agnostic like the
     // existing pg_stats_scan).
@@ -395,19 +400,31 @@ fn resolve_stat_rel(db: &Database, name: &str, ts: &TableStats) -> Option<StatRe
             // keys are table-qualified, so pg_statistic.starelid no
             // longer joined to the index's pg_class oid and
             // restored index statistics vanished from the join.
-            let mut names: Vec<&str> = db
-                .indexes
-                .values()
-                .filter(|i| i.def.dropped_xmax == 0)
-                .map(|i| i.def.name.as_str())
-                .collect();
-            names.sort();
-            let gen_n = db.index_oid_gen.get(&def.name).copied().unwrap_or(0);
-            let oid = names
-                .iter()
-                .position(|n| *n == def.name.as_str())
-                .map(|p| 40000 + p as i64 + gen_n * 100000)
-                .unwrap_or(0);
+            // v2.62: prefer the caller's pg_class-consistent map
+            // (visible_index_defs + index_oid_map_from): the local
+            // recomputation below diverges from pg_class whenever a
+            // dropped-but-snapshot-visible index sorts into the
+            // name list, which silently mis-joins starelid (found
+            // via create_index's concur_exprs_index_expr, off by
+            // one position after earlier-suite REINDEXes).
+            let oid = match index_oids.and_then(|m| m.get(&def.name).copied()) {
+                Some(o) => o,
+                None => {
+                    let mut names: Vec<&str> = db
+                        .indexes
+                        .values()
+                        .filter(|i| i.def.dropped_xmax == 0)
+                        .map(|i| i.def.name.as_str())
+                        .collect();
+                    names.sort();
+                    let gen_n = db.index_oid_gen.get(&def.name).copied().unwrap_or(0);
+                    names
+                        .iter()
+                        .position(|n| *n == def.name.as_str())
+                        .map(|p| 40000 + p as i64 + gen_n * 100000)
+                        .unwrap_or(0)
+                }
+            };
             let schema = db
                 .obj_schema
                 .get(&def.table)
@@ -452,12 +469,20 @@ fn resolve_stat_rel(db: &Database, name: &str, ts: &TableStats) -> Option<StatRe
 }
 
 /// All (StatRel, inherited) pairs with at least one live column.
+#[allow(dead_code)]
 pub(crate) fn stat_rels(db: &Database) -> Vec<(StatRel, bool)> {
+    stat_rels_with_oids(db, None)
+}
+
+pub(crate) fn stat_rels_with_oids(
+    db: &Database,
+    index_oids: Option<&std::collections::HashMap<String, i64>>,
+) -> Vec<(StatRel, bool)> {
     let mut out = Vec::new();
     let mut names: Vec<&String> = db.stats.keys().collect();
     names.sort();
     for n in names {
-        if let Some(rel) = resolve_stat_rel(db, n, &db.stats[n]) {
+        if let Some(rel) = resolve_stat_rel(db, n, &db.stats[n], index_oids) {
             if !rel.cols.is_empty() {
                 out.push((rel, false));
             }
@@ -466,7 +491,7 @@ pub(crate) fn stat_rels(db: &Database) -> Vec<(StatRel, bool)> {
     let mut names: Vec<&String> = db.stats_inh.keys().collect();
     names.sort();
     for n in names {
-        if let Some(rel) = resolve_stat_rel(db, n, &db.stats_inh[n]) {
+        if let Some(rel) = resolve_stat_rel(db, n, &db.stats_inh[n], index_oids) {
             if !rel.cols.is_empty() {
                 out.push((rel, true));
             }
@@ -561,10 +586,18 @@ pub(crate) fn pg_statistic_schema() -> Vec<QCol> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn pg_statistic_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
+    pg_statistic_scan_with_oids(db, None)
+}
+
+pub(crate) fn pg_statistic_scan_with_oids(
+    db: &Database,
+    index_oids: Option<&std::collections::HashMap<String, i64>>,
+) -> (Vec<QCol>, Vec<QRow>) {
     let schema = pg_statistic_schema();
     let mut rows = Vec::new();
-    for (rel, inh) in stat_rels(db) {
+    for (rel, inh) in stat_rels_with_oids(db, index_oids) {
         for (attnum, _attname, ty, cs) in &rel.cols {
             let slots = att_slots(cs, ty);
             let mut cells: Vec<Value> = vec![
@@ -658,10 +691,18 @@ pub(crate) fn pg_stats_schema_v233() -> Vec<QCol> {
     .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn pg_stats_scan_v233(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
+    pg_stats_scan_v233_with_oids(db, None)
+}
+
+pub(crate) fn pg_stats_scan_v233_with_oids(
+    db: &Database,
+    index_oids: Option<&std::collections::HashMap<String, i64>>,
+) -> (Vec<QCol>, Vec<QRow>) {
     let schema = pg_stats_schema_v233();
     let mut rows = Vec::new();
-    for (rel, inh) in stat_rels(db) {
+    for (rel, inh) in stat_rels_with_oids(db, index_oids) {
         for (attnum, attname, ty, cs) in &rel.cols {
             let slots = att_slots(cs, ty);
             let vals_of = |kind: i16, ety: &ColType| -> Value {

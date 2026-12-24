@@ -2610,10 +2610,15 @@ pub(crate) fn eval_cast(v: &Value, to: ColType) -> Result<Value, ExecError> {
                 ),
             )),
         },
-        // v1.94: cast to tsquery (PG tsqueryin on text).
+        // v1.94: cast to tsquery (PG tsqueryin on text). The source
+        // text is, overwhelmingly, a literal in the query -- cached
+        // so a cast repeated over many rows (e.g. a stored tsquery
+        // column compared against a `'...'::tsquery` literal) is a
+        // cache hit instead of a full re-parse; see
+        // tsearch::parse_tsquery_cached.
         ColType::TsQuery => match v {
             Value::Text(t) | Value::BpChar(t) => {
-                super::tsearch::parse_tsquery(t).map(Value::tsquery)
+                super::tsearch::parse_tsquery_cached(t).map(Value::TsQuery)
             }
             Value::TsQuery(_) => Ok(v.clone()),
             other => Err(exec_err(

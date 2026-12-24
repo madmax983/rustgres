@@ -14122,6 +14122,10 @@ impl Parser {
                         | "?-|"
                         | "?-"
                         | "~="
+                        | "~<~"
+                        | "~<=~"
+                        | "~>~"
+                        | "~>=~"
                         | "<<|"
                         | "&<|"
                         | "|>>"
@@ -14572,11 +14576,21 @@ impl Parser {
             Token::Minus => {
                 self.next();
                 let inner = self.parse_unary()?;
+                // v2.61: PG19 indirection binds TIGHTER than UMINUS
+                // (`-b[2]` is `-(b[2])`, and `-(r).f` negates the
+                // field). parse_cast applies postfix subscripts to
+                // the whole unary result, which used to build
+                // Subscript(Neg(b)) and fail 42883 "- integer[]".
+                // Consume the postfix chain here, on the operand;
+                // parse_cast's own pass then finds nothing left.
+                let inner = self.parse_postfix_subscripts(inner)?;
                 Ok(Expr::Neg(Box::new(inner)))
             }
             Token::Plus => {
                 self.next();
-                self.parse_unary()
+                let inner = self.parse_unary()?;
+                let inner = self.parse_postfix_subscripts(inner)?;
+                Ok(inner)
             }
             Token::Tilde => {
                 self.next();
@@ -18325,6 +18339,13 @@ impl Parser {
     pub(crate) fn parse_merge(&mut self) -> Result<Stmt, SqlError> {
         use crate::sql::{MergeAction, MergeMatchKind, MergeWhen};
         self.expect_keyword("into")?;
+        // v2.61: PG19 gram.y MergeStmt takes relation_expr_opt_alias,
+        // whose relation_expr admits `ONLY name` (and the legacy
+        // `name *`): accept ONLY before the target name. ONLY is a
+        // no-op for the engine's MERGE either way (it does not
+        // expand inheritance children of the target), matching the
+        // UPDATE/DELETE handling of plain targets.
+        let _only = self.eat_keyword("only");
         let table = self.parse_table_name()?;
         let alias = self.parse_alias_opt()?;
         self.expect_keyword("using")?;
@@ -22029,10 +22050,15 @@ impl Parser {
                 }
                 self.next();
             }
-            // RESTRICT/CASCADE accepted but sequences have no dependents
-            // tracked in v0.9 (documented).
-            self.parse_cascade_opt()?;
-            return Ok(Stmt::DropSequence { names, if_exists });
+            // v2.61: CASCADE is honored for dependent views (a view
+            // over the sequence); RESTRICT keeps the historical
+            // lenient behavior for other dependent kinds.
+            let cascade = self.parse_cascade_opt()?;
+            return Ok(Stmt::DropSequence {
+                names,
+                if_exists,
+                cascade,
+            });
         }
         // v0.22: DROP TYPE [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
         // CASCADE/RESTRICT are accepted; dependents are not tracked
@@ -23946,6 +23972,30 @@ pub fn collect_table_refs(sel: &SelectStmt, out: &mut Vec<String>) {
     for fi in &sel.from {
         from_item(fi, out);
     }
+    // v2.61: set-operation branches and CTE bodies reference
+    // relations too — a UNION or WITH view over a table depends on
+    // that table, and DROP ... CASCADE must find it (PG19 records
+    // the dependency from the whole rewritten query tree). Before
+    // this, `CREATE VIEW v AS SELECT ... UNION SELECT ...` and
+    // `... AS WITH t AS (SELECT ... FROM tbl) SELECT * FROM t`
+    // recorded no dependency on tbl and survived its CASCADE drop,
+    // lingering in information_schema scans.
+    if let Some(so) = &sel.set_op {
+        collect_table_refs(&so.left, out);
+        for br in &so.chain {
+            collect_table_refs(&br.right, out);
+        }
+    }
+    for cte in &sel.with {
+        match &cte.body {
+            CteBody::Simple(s) => collect_table_refs(s, out),
+            CteBody::Union { left, right, .. } => {
+                collect_table_refs(left, out);
+                collect_table_refs(right, out);
+            }
+            CteBody::Dml(_) => {}
+        }
+    }
 }
 
 /// v2.10: parse an expression from a token slice (used for FOR-loop
@@ -25585,6 +25635,10 @@ pub(crate) fn coltype_by_name(name: &str) -> Result<ColType, String> {
         "lseg" => ColType::Lseg,       // v2.58
         "path" => ColType::PathGeo,    // v2.58
         "line" => ColType::Line,       // v2.58
+        // v2.62: `name` (pg_type oid 19) in signature positions —
+        // RETURNS TABLE (relname name, ...) hit 42704 at call time
+        // when rows actually flowed through the coercion.
+        "name" => ColType::Name,
         o => return Err(format!("bad column type {}", o)),
     })
 }

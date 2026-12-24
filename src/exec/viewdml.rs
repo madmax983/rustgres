@@ -55,6 +55,11 @@ impl VCol {
 /// The analysis of one auto-updatable view.
 #[derive(Clone, Debug)]
 pub(crate) struct AutoView {
+    /// The view's own name as classified (v2.61: expressions in a
+    /// view chain may qualify columns with the view's own name —
+    /// e.g. a correlated `v1.c` inside the next view's EXISTS qual
+    /// — and the rename must treat that qualifier like the base).
+    pub name: String,
     /// Base relation name exactly as written in the view's FROM
     /// (the string the executor resolves and uses as the DML target).
     pub base: String,
@@ -181,6 +186,177 @@ pub(crate) fn view_columns_of_db(
     Ok(cols)
 }
 
+/// v2.61: does view `v` actually reference column `col` of
+/// `table`? PG19 records view dependencies per column (pg_depend
+/// attnum), so ALTER TABLE ... DROP COLUMN is blocked only by
+/// views using THAT column. The engine's `deps` are
+/// relation-level; refine with (a) the view's output column names
+/// (star expansions land there) and (b) an AST scan for column
+/// references qualified by the table / one of its aliases, or
+/// unqualified. Parse failure stays conservative (dependent).
+/// This matters now that CREATE VIEW records deps from set-op
+/// branches and CTE bodies too: vv4 (create_view.sql) reads tt7
+/// through a UNION ALL branch but never references the
+/// later-added zz, so `DROP COLUMN zz` must still succeed.
+pub(crate) fn view_depends_on_column(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    vname: &str,
+    v: &crate::storage::ViewDef,
+    table: &str,
+    col: &str,
+) -> bool {
+    if let Ok(cols) = view_columns_of_db(eng, snap, own, session, vname) {
+        if cols.iter().any(|(n, _)| n == col) {
+            return true;
+        }
+    }
+    let stmt = match parse_statement(&v.query) {
+        Ok(s) => s,
+        Err(_) => return true,
+    };
+    let sel = match stmt {
+        Stmt::Select(s) => s,
+        _ => return true,
+    };
+    let leaf = table.rsplit('.').next().unwrap_or(table).to_string();
+    let mut quals: Vec<String> = vec![table.to_string(), leaf.clone()];
+    collect_view_table_aliases(&sel, table, &leaf, &mut quals);
+    select_refs_column(&sel, &quals, col)
+}
+
+fn collect_view_table_aliases(sel: &SelectStmt, table: &str, leaf: &str, out: &mut Vec<String>) {
+    fn from_aliases(item: &FromItem, table: &str, leaf: &str, out: &mut Vec<String>) {
+        match item {
+            FromItem::Table { name, alias, .. } => {
+                if name == table || name == leaf {
+                    if let Some(a) = alias {
+                        out.push(a.clone());
+                    }
+                }
+            }
+            FromItem::Join { left, right, .. } => {
+                from_aliases(left, table, leaf, out);
+                from_aliases(right, table, leaf, out);
+            }
+            FromItem::Derived { sub, .. } => collect_view_table_aliases(sub, table, leaf, out),
+            _ => {}
+        }
+    }
+    for f in &sel.from {
+        from_aliases(f, table, leaf, out);
+    }
+    for c in &sel.with {
+        match &c.body {
+            CteBody::Simple(s) => collect_view_table_aliases(s, table, leaf, out),
+            CteBody::Union { left, right, .. } => {
+                collect_view_table_aliases(left, table, leaf, out);
+                collect_view_table_aliases(right, table, leaf, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(so) = &sel.set_op {
+        collect_view_table_aliases(&so.left, table, leaf, out);
+        for br in &so.chain {
+            collect_view_table_aliases(&br.right, table, leaf, out);
+        }
+    }
+}
+
+fn select_refs_column(sel: &SelectStmt, quals: &[String], col: &str) -> bool {
+    let er = |e: &Expr| expr_refs_column(e, quals, col);
+    if sel
+        .items
+        .iter()
+        .any(|it| matches!(it, SelectItem::Expr { expr, .. } if er(expr)))
+        || sel.where_.as_ref().is_some_and(|w| er(w))
+        || sel.having.as_ref().is_some_and(|h| er(h))
+        || sel.distinct_on.iter().any(er)
+        || sel.group_by.iter().any(|s| s.iter().any(er))
+        || sel.order_by.iter().any(|t| er(&t.expr))
+        || sel.from.iter().any(|f| from_refs_column(f, quals, col))
+    {
+        return true;
+    }
+    for c in &sel.with {
+        let h = match &c.body {
+            CteBody::Simple(s) => select_refs_column(s, quals, col),
+            CteBody::Union { left, right, .. } => {
+                select_refs_column(left, quals, col) || select_refs_column(right, quals, col)
+            }
+            _ => false,
+        };
+        if h {
+            return true;
+        }
+    }
+    if let Some(so) = &sel.set_op {
+        if select_refs_column(&so.left, quals, col)
+            || so
+                .chain
+                .iter()
+                .any(|br| select_refs_column(&br.right, quals, col))
+            || so.order_by.iter().any(|t| er(&t.expr))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn from_refs_column(item: &FromItem, quals: &[String], col: &str) -> bool {
+    match item {
+        FromItem::Join {
+            left, right, on, ..
+        } => {
+            from_refs_column(left, quals, col)
+                || from_refs_column(right, quals, col)
+                || on.as_ref().is_some_and(|e| expr_refs_column(e, quals, col))
+        }
+        FromItem::Derived { sub, .. } => select_refs_column(sub, quals, col),
+        FromItem::Values { rows, .. } => rows
+            .iter()
+            .any(|r| r.iter().any(|e| expr_refs_column(e, quals, col))),
+        FromItem::Function { args, .. } => args.iter().any(|e| expr_refs_column(e, quals, col)),
+        _ => false,
+    }
+}
+
+fn expr_refs_column(e: &Expr, quals: &[String], col: &str) -> bool {
+    match e {
+        Expr::Column { table, name } => {
+            name == col
+                && match table {
+                    None => true,
+                    Some(q) => quals.iter().any(|x| x == q),
+                }
+        }
+        Expr::WholeRow { qual } => quals.iter().any(|x| x == qual),
+        Expr::ScalarSub(s) | Expr::ArraySubquery(s) => select_refs_column(s, quals, col),
+        Expr::JsonArraySubq { query, .. } => select_refs_column(query, quals, col),
+        Expr::Exists { sub, .. } => select_refs_column(sub, quals, col),
+        Expr::InSub { expr, sub, .. } => {
+            expr_refs_column(expr, quals, col) || select_refs_column(sub, quals, col)
+        }
+        Expr::Quantified { left, sub, .. } => {
+            expr_refs_column(left, quals, col) || select_refs_column(sub, quals, col)
+        }
+        _ => {
+            let mut hit = false;
+            let _ = map_children(e, &mut |c| {
+                if expr_refs_column(c, quals, col) {
+                    hit = true;
+                }
+                Ok(c.clone())
+            });
+            hit
+        }
+    }
+}
+
 /// Analyze a view for auto-updatability (PG19
 /// view_query_is_auto_updatable + view_cols_are_auto_updatable).
 /// The view must exist (the caller has already established that).
@@ -299,15 +475,38 @@ fn classify_view_xd(
     // checks the expanded query tree).
     let base_is_view = eng.db.find_table(&base, snap, all_xids, session).is_none()
         && eng.db.find_view(&base, snap, own).is_some();
+    // v2.61: INSTEAD rules route inner DML just like INSTEAD OF
+    // triggers (PG19 RewriteQuery: a view with an INSTEAD rule for
+    // the event is never sent through rewriteTargetView). When the
+    // inner view carries either, the outer view's columns keep the
+    // LOCAL PG semantics (a Var of the inner view is updatable at
+    // this hop); the inner dispatch decides per event, and a column
+    // the inner auto rewrite would reject errors there, naming the
+    // inner view — exactly PG's recursion.
+    let inner_has_instead = if base_is_view {
+        let inner_v = eng.db.find_view(&base, snap, own).unwrap().clone();
+        !inner_v.triggers.is_empty()
+            || [
+                crate::sql::rule_event::INSERT,
+                crate::sql::rule_event::UPDATE,
+                crate::sql::rule_event::DELETE,
+            ]
+            .iter()
+            .any(|ev| {
+                crate::exec::rules::firing_rules(eng, &crate::exec::rules::rule_rel_key(&base), *ev)
+                    .iter()
+                    .any(|rule| rule.instead)
+            })
+    } else {
+        false
+    };
     let inner_kinds: Option<Vec<VCol>> = if base_is_view {
-        match classify_view_xd(eng, snap, own, session, all_xids, &base, depth + 1)? {
-            ViewClass::Auto(inner_av) => Some(inner_av.cols),
-            ViewClass::NotAuto(r) => {
-                let inner_v = eng.db.find_view(&base, snap, own).unwrap().clone();
-                if inner_v.triggers.is_empty() {
-                    return Ok(ViewClass::NotAuto(r));
-                }
-                None
+        if inner_has_instead {
+            None
+        } else {
+            match classify_view_xd(eng, snap, own, session, all_xids, &base, depth + 1)? {
+                ViewClass::Auto(inner_av) => Some(inner_av.cols),
+                ViewClass::NotAuto(r) => return Ok(ViewClass::NotAuto(r)),
             }
         }
     } else {
@@ -401,6 +600,7 @@ fn classify_view_xd(
         return Ok(ViewClass::NotAuto(R_SINGLE.to_string()));
     }
     Ok(ViewClass::Auto(AutoView {
+        name: view.to_string(),
         base,
         base_alias,
         qual: sel.where_.clone(),
@@ -481,9 +681,42 @@ fn view_events_inner(
     if depth > 16 {
         return (false, false, false);
     }
+    // PG19 relation_is_updatable, step 1: unconditional DO INSTEAD
+    // rules on THIS relation contribute their events regardless of
+    // the view's shape, and they are NOT restricted by include_cols
+    // (a rule-backed view reports every column updatable once the
+    // UPDATE+DELETE bits are set — see pg_column_is_updatable).
+    let mut events = (false, false, false);
+    for (slot, ev) in [
+        crate::sql::rule_event::INSERT,
+        crate::sql::rule_event::UPDATE,
+        crate::sql::rule_event::DELETE,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let has =
+            crate::exec::rules::firing_rules(eng, &crate::exec::rules::rule_rel_key(view), *ev)
+                .iter()
+                .any(|r| r.instead && r.condition.is_none());
+        match slot {
+            0 => events.0 = has,
+            1 => events.1 = has,
+            _ => events.2 = has,
+        }
+    }
+    if events == (true, true, true) {
+        return events;
+    }
+    // Step 2: the automatically-updatable part. PG computes it from
+    // the view's LOCAL structure and ANDs it with the base
+    // relation's events (recursively), so an inner view's INSTEAD
+    // rules make an outer auto-shaped view updatable for exactly
+    // the ruled events even though the inner view itself is not
+    // auto-updatable.
     let av = match classify_view_x(eng, snap, own, session, &[own], view) {
         Ok(ViewClass::Auto(av)) => av,
-        _ => return (false, false, false),
+        _ => return events,
     };
     // Locally updatable columns, restricted to `cols` when given.
     let local: Vec<String> = av
@@ -494,8 +727,16 @@ fn view_events_inner(
         .map(|(_, (n, _))| n.clone())
         .filter(|n| cols.map(|cs| cs.iter().any(|c| c == n)).unwrap_or(true))
         .collect();
+    // PG: no updatable columns in the considered set -> the auto
+    // part may still support DELETE; otherwise it supports all
+    // events, subject to the base relation supporting them too.
+    let auto = if local.is_empty() {
+        (false, false, true)
+    } else {
+        (true, true, true)
+    };
     if eng.db.find_table(&av.base, snap, &[own], session).is_some() {
-        return (!local.is_empty(), !local.is_empty(), true);
+        return (events.0 || auto.0, events.1 || auto.1, events.2 || auto.2);
     }
     if eng.db.find_view(&av.base, snap, own).is_some() {
         // Map the surviving local columns to inner view column names.
@@ -509,14 +750,23 @@ fn view_events_inner(
                 _ => None,
             })
             .collect();
-        return view_events_inner(eng, snap, own, session, &av.base, Some(&mapped), depth + 1);
+        let inner = view_events_inner(eng, snap, own, session, &av.base, Some(&mapped), depth + 1);
+        return (
+            events.0 || (auto.0 && inner.0),
+            events.1 || (auto.1 && inner.1),
+            events.2 || (auto.2 && inner.2),
+        );
     }
-    (false, false, false)
+    events
 }
 
-/// PG19 pg_column_is_updatable (include_triggers = false): a view
-/// column is updatable iff it is a simple Var of the base at every
-/// hop down to a table.
+/// PG19 pg_column_is_updatable (include_triggers = false):
+/// relation_is_updatable with include_cols = {col}, requiring the
+/// UPDATE and DELETE bits. The rule-event part is not column
+/// restricted, so a view backed by unconditional INSTEAD rules for
+/// all events reports every column updatable; the auto part
+/// requires the column to be a simple Var of the base at every hop
+/// (classify_view_x's propagated kinds encode exactly that).
 pub(crate) fn view_col_updatable(
     eng: &Engine,
     snap: &Snapshot,
@@ -525,39 +775,9 @@ pub(crate) fn view_col_updatable(
     view: &str,
     col: &str,
 ) -> bool {
-    fn inner(
-        eng: &Engine,
-        snap: &Snapshot,
-        own: u64,
-        session: u64,
-        view: &str,
-        col: &str,
-        depth: u32,
-    ) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        let av = match classify_view_x(eng, snap, own, session, &[own], view) {
-            Ok(ViewClass::Auto(av)) => av,
-            _ => return false,
-        };
-        let Some(pos) = av.view_cols.iter().position(|(n, _)| n == col) else {
-            return false;
-        };
-        match &av.cols[pos] {
-            VCol::Base(b) => {
-                if eng.db.find_table(&av.base, snap, &[own], session).is_some() {
-                    true
-                } else if eng.db.find_view(&av.base, snap, own).is_some() {
-                    inner(eng, snap, own, session, &av.base, b, depth + 1)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-    inner(eng, snap, own, session, view, col, 0)
+    let cols = [col.to_string()];
+    let (_ins, upd, del) = view_events_inner(eng, snap, own, session, view, Some(&cols), 0);
+    upd && del
 }
 
 // ===========================================================================
@@ -837,6 +1057,283 @@ fn map_children(
     })
 }
 
+/// v2.61: range names a SELECT level binds (FROM items + CTE
+/// names), for the subquery deep rename's shadow check.
+fn select_bound_quals(sel: &SelectStmt, out: &mut Vec<String>) {
+    fn from_quals(item: &FromItem, out: &mut Vec<String>) {
+        match item {
+            FromItem::Table { name, alias, .. } => {
+                out.push(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()),
+                );
+                out.push(name.rsplit('.').next().unwrap_or(name).to_string());
+            }
+            FromItem::Derived { alias, .. } => out.push(alias.clone()),
+            FromItem::Values { alias, .. } => out.push(alias.clone()),
+            FromItem::Function { name, alias, .. } => {
+                out.push(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()),
+                );
+            }
+            FromItem::Join { left, right, .. } => {
+                from_quals(left, out);
+                from_quals(right, out);
+            }
+        }
+    }
+    for item in &sel.from {
+        from_quals(item, out);
+    }
+    for cte in &sel.with {
+        out.push(cte.name.clone());
+    }
+}
+
+/// v2.61: deep-rename a subquery body in BASE space. Correlated
+/// references to the view's base relation (by its name or FROM
+/// alias) are renamed like top-level ones — pre-v2.61
+/// rename_base_expr left subquery bodies untouched, so a view
+/// qual like `EXISTS (SELECT 1 FROM ref_tbl r WHERE r.a = b.a)`
+/// (FROM alias `b`) failed 42703 when the check-option machinery
+/// evaluated it over the base scope, and target-list scalar
+/// subqueries lost their correlation the same way. A level that
+/// itself binds the base name/alias shadows the outer reference:
+/// its subtree is left alone. When a level has NO FROM items, an
+/// unqualified column reference can only be a correlated one, so
+/// it is qualified with the effective target qualifier.
+/// v2.61: rename within ONE nesting level of a subquery body.
+/// Like rename_base_expr, but at a level with NO FROM items an
+/// unqualified column can only be a correlated reference to the
+/// row the whole expression is evaluated against, so it is
+/// qualified with the effective target qualifier — the plain
+/// rename leaves it unqualified, and the subquery runner
+/// evaluates a FROM-less SELECT's items without consulting the
+/// outer scopes, yielding NULL (seen on a view target-list
+/// scalar subquery in MERGE ... RETURNING t.*).
+fn rename_level_expr(
+    e: &Expr,
+    av: &AutoView,
+    target_qual: &str,
+    oldnew: Option<&str>,
+    no_from: bool,
+) -> Expr {
+    match e {
+        Expr::Column { table: None, name } if no_from => Expr::Column {
+            table: Some(oldnew.unwrap_or(target_qual).to_string()),
+            name: name.clone(),
+        },
+        Expr::ScalarSub(s) => {
+            Expr::ScalarSub(Box::new(rename_select_deep(s, av, target_qual, oldnew)))
+        }
+        Expr::ArraySubquery(s) => {
+            Expr::ArraySubquery(Box::new(rename_select_deep(s, av, target_qual, oldnew)))
+        }
+        Expr::JsonArraySubq {
+            query,
+            format_json,
+            ret,
+            ret_ty,
+        } => Expr::JsonArraySubq {
+            query: Box::new(rename_select_deep(query, av, target_qual, oldnew)),
+            format_json: *format_json,
+            ret: ret.clone(),
+            ret_ty: *ret_ty,
+        },
+        Expr::Exists { sub, neg } => Expr::Exists {
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+            neg: *neg,
+        },
+        Expr::InSub { expr, sub, neg } => Expr::InSub {
+            expr: Box::new(rename_level_expr(expr, av, target_qual, oldnew, no_from)),
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+            neg: *neg,
+        },
+        Expr::Quantified {
+            left,
+            op,
+            quant,
+            sub,
+        } => Expr::Quantified {
+            left: Box::new(rename_level_expr(left, av, target_qual, oldnew, no_from)),
+            op: op.clone(),
+            quant: *quant,
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+        },
+        Expr::Column { .. } | Expr::WholeRow { .. } => rename_base_expr(e, av, target_qual, oldnew),
+        _ => map_children(e, &mut |c| {
+            Ok(rename_level_expr(c, av, target_qual, oldnew, no_from))
+        })
+        .unwrap_or_else(|_| e.clone()),
+    }
+}
+
+fn rename_select_deep(
+    sel: &SelectStmt,
+    av: &AutoView,
+    target_qual: &str,
+    oldnew: Option<&str>,
+) -> SelectStmt {
+    let mut bound = Vec::new();
+    select_bound_quals(sel, &mut bound);
+    let base_short = av.base.rsplit('.').next().unwrap_or(&av.base);
+    let shadowed = bound
+        .iter()
+        .any(|b| b == &av.base || b == base_short || Some(b.as_str()) == av.base_alias.as_deref());
+    if shadowed {
+        return sel.clone();
+    }
+    let no_from = sel.from.is_empty() && sel.set_op.is_none();
+    let ren = |e: &Expr| -> Expr { rename_level_expr(e, av, target_qual, oldnew, no_from) };
+    let mut out = sel.clone();
+    out.items = sel
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                expr: ren(expr),
+                alias: alias.clone(),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    out.where_ = sel.where_.as_ref().map(|w| ren(w));
+    out.having = sel.having.as_ref().map(|h| ren(h));
+    out.distinct_on = sel.distinct_on.iter().map(|d| ren(d)).collect();
+    out.group_by = sel
+        .group_by
+        .iter()
+        .map(|set| set.iter().map(|g| ren(g)).collect())
+        .collect();
+    out.order_by = sel
+        .order_by
+        .iter()
+        .map(|t| OrderTerm {
+            expr: ren(&t.expr),
+            desc: t.desc,
+            nulls_first: t.nulls_first,
+        })
+        .collect();
+    out.from = sel
+        .from
+        .iter()
+        .map(|f| rename_from_deep(f, av, target_qual, oldnew))
+        .collect();
+    out.with = sel
+        .with
+        .iter()
+        .map(|c| {
+            let mut c2 = c.clone();
+            c2.body = match &c.body {
+                CteBody::Simple(s) => {
+                    CteBody::Simple(rename_select_deep(s, av, target_qual, oldnew))
+                }
+                CteBody::Union { left, right, all } => CteBody::Union {
+                    left: Box::new(rename_select_deep(left, av, target_qual, oldnew)),
+                    right: Box::new(rename_select_deep(right, av, target_qual, oldnew)),
+                    all: *all,
+                },
+                other => other.clone(),
+            };
+            c2
+        })
+        .collect();
+    if let Some(so) = &sel.set_op {
+        let mut so2 = (**so).clone();
+        so2.left = Box::new(rename_select_deep(&so.left, av, target_qual, oldnew));
+        for br in so2.chain.iter_mut() {
+            br.right = Box::new(rename_select_deep(&br.right, av, target_qual, oldnew));
+        }
+        so2.order_by = so
+            .order_by
+            .iter()
+            .map(|t| OrderTerm {
+                expr: ren(&t.expr),
+                desc: t.desc,
+                nulls_first: t.nulls_first,
+            })
+            .collect();
+        out.set_op = Some(Box::new(so2));
+    }
+    out
+}
+
+fn rename_from_deep(
+    item: &FromItem,
+    av: &AutoView,
+    target_qual: &str,
+    oldnew: Option<&str>,
+) -> FromItem {
+    match item {
+        FromItem::Join {
+            left,
+            kind,
+            right,
+            on,
+            using,
+            natural,
+            using_alias,
+            alias,
+            col_aliases,
+        } => FromItem::Join {
+            left: Box::new(rename_from_deep(left, av, target_qual, oldnew)),
+            kind: *kind,
+            right: Box::new(rename_from_deep(right, av, target_qual, oldnew)),
+            on: on
+                .as_ref()
+                .map(|e| rename_base_expr(e, av, target_qual, oldnew)),
+            using: using.clone(),
+            natural: *natural,
+            using_alias: using_alias.clone(),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+        },
+        FromItem::Derived {
+            sub,
+            alias,
+            col_aliases,
+            lateral,
+        } => FromItem::Derived {
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+            lateral: *lateral,
+        },
+        FromItem::Values {
+            rows,
+            alias,
+            col_aliases,
+            lateral,
+        } => FromItem::Values {
+            rows: rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| rename_base_expr(e, av, target_qual, oldnew))
+                        .collect()
+                })
+                .collect(),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+            lateral: *lateral,
+        },
+        FromItem::Function { args, .. } => {
+            let mut f2 = item.clone();
+            if let FromItem::Function { args: a2, .. } = &mut f2 {
+                *a2 = args
+                    .iter()
+                    .map(|e| rename_base_expr(e, av, target_qual, oldnew))
+                    .collect();
+            }
+            f2
+        }
+        other => other.clone(),
+    }
+}
+
 /// Rename an expression written in BASE space (a Subst target-list
 /// entry, or the view qual): only qualifier normalization — base
 /// alias / base name become `target_qual`; with `oldnew` set (inside
@@ -853,7 +1350,15 @@ fn rename_base_expr(e: &Expr, av: &AutoView, target_qual: &str, oldnew: Option<&
                     Some(q)
                         if q == &av.base
                             || Some(q.as_str()) == av.base_alias.as_deref()
-                            || q == av.base.rsplit('.').next().unwrap_or(&av.base) =>
+                            || q == av.base.rsplit('.').next().unwrap_or(&av.base)
+                            // v2.61: a qualifier naming the VIEW
+                            // itself (correlated refs from the next
+                            // view out, e.g. `v1.c` in v2's EXISTS
+                            // qual, surviving into v1's own hop)
+                            // denotes this view's rows, i.e. the
+                            // base rows in this space.
+                            || q == &av.name
+                            || q == av.name.rsplit('.').next().unwrap_or(&av.name) =>
                     {
                         Some(target_qual.to_string())
                     }
@@ -873,6 +1378,8 @@ fn rename_base_expr(e: &Expr, av: &AutoView, target_qual: &str, oldnew: Option<&
             } else if qual == &av.base
                 || Some(qual.as_str()) == av.base_alias.as_deref()
                 || qual == av.base.rsplit('.').next().unwrap_or(&av.base)
+                || qual == &av.name
+                || qual == av.name.rsplit('.').next().unwrap_or(&av.name)
             {
                 Expr::WholeRow {
                     qual: target_qual.to_string(),
@@ -881,6 +1388,45 @@ fn rename_base_expr(e: &Expr, av: &AutoView, target_qual: &str, oldnew: Option<&
                 e.clone()
             }
         }
+        // v2.61: subquery bodies carry correlated references to
+        // the base relation — rename them too (shadow-checked).
+        Expr::ScalarSub(s) => {
+            Expr::ScalarSub(Box::new(rename_select_deep(s, av, target_qual, oldnew)))
+        }
+        Expr::ArraySubquery(s) => {
+            Expr::ArraySubquery(Box::new(rename_select_deep(s, av, target_qual, oldnew)))
+        }
+        Expr::JsonArraySubq {
+            query,
+            format_json,
+            ret,
+            ret_ty,
+        } => Expr::JsonArraySubq {
+            query: Box::new(rename_select_deep(query, av, target_qual, oldnew)),
+            format_json: *format_json,
+            ret: ret.clone(),
+            ret_ty: *ret_ty,
+        },
+        Expr::Exists { sub, neg } => Expr::Exists {
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+            neg: *neg,
+        },
+        Expr::InSub { expr, sub, neg } => Expr::InSub {
+            expr: Box::new(rename_base_expr(expr, av, target_qual, oldnew)),
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+            neg: *neg,
+        },
+        Expr::Quantified {
+            left,
+            op,
+            quant,
+            sub,
+        } => Expr::Quantified {
+            left: Box::new(rename_base_expr(left, av, target_qual, oldnew)),
+            op: op.clone(),
+            quant: *quant,
+            sub: Box::new(rename_select_deep(sub, av, target_qual, oldnew)),
+        },
         _ => map_children(e, &mut |c| Ok(rename_base_expr(c, av, target_qual, oldnew)))
             .unwrap_or_else(|_| e.clone()),
     }
@@ -1017,7 +1563,282 @@ impl Ren<'_> {
                     Ok(e.clone())
                 }
             }
+            // v2.61: subquery bodies are a nested scope, but
+            // CORRELATED references qualified by the view name /
+            // alias still denote this view's columns and must be
+            // renamed into base space — map_children treats
+            // subqueries as leaves, which used to strand a
+            // `v1.c` inside v2's EXISTS qual all the way into the
+            // UPDATE on t1 (42703 "column c does not exist").
+            Expr::ScalarSub(s) => Ok(Expr::ScalarSub(Box::new(self.select_deep(s, &[])?))),
+            Expr::ArraySubquery(s) => Ok(Expr::ArraySubquery(Box::new(self.select_deep(s, &[])?))),
+            Expr::JsonArraySubq {
+                query,
+                format_json,
+                ret,
+                ret_ty,
+            } => Ok(Expr::JsonArraySubq {
+                query: Box::new(self.select_deep(query, &[])?),
+                format_json: *format_json,
+                ret: ret.clone(),
+                ret_ty: *ret_ty,
+            }),
+            Expr::Exists { sub, neg } => Ok(Expr::Exists {
+                sub: Box::new(self.select_deep(sub, &[])?),
+                neg: *neg,
+            }),
+            Expr::InSub { expr, sub, neg } => Ok(Expr::InSub {
+                expr: Box::new(self.expr(expr)?),
+                sub: Box::new(self.select_deep(sub, &[])?),
+                neg: *neg,
+            }),
+            Expr::Quantified {
+                left,
+                op,
+                quant,
+                sub,
+            } => Ok(Expr::Quantified {
+                left: Box::new(self.expr(left)?),
+                op: op.clone(),
+                quant: *quant,
+                sub: Box::new(self.select_deep(sub, &[])?),
+            }),
             _ => map_children(e, &mut |c| self.expr(c)),
+        }
+    }
+
+    /// Deep-rename one subquery level in view space (see the
+    /// subquery arms of `expr`). `outer_bound` carries the
+    /// qualifiers bound by enclosing subquery levels.
+    fn select_deep(
+        &self,
+        sel: &SelectStmt,
+        outer_bound: &[String],
+    ) -> Result<SelectStmt, ExecError> {
+        // Shadowing: a level that binds the view's own name/alias
+        // as a FROM item makes refs to that name denote the inner
+        // binding — leave the whole level untouched.
+        let mut own: Vec<String> = Vec::new();
+        select_bound_quals(sel, &mut own);
+        if own.iter().any(|q| self.is_view_qual(q)) {
+            return Ok(sel.clone());
+        }
+        let mut bound: Vec<String> = outer_bound.to_vec();
+        bound.extend(own);
+        let no_from = sel.from.is_empty() && sel.set_op.is_none();
+        let lvl = |e: &Expr| self.level_deep(e, &bound, no_from);
+        let mut out = sel.clone();
+        out.items = sel
+            .items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Expr { expr, alias } => Ok(SelectItem::Expr {
+                    expr: lvl(expr)?,
+                    alias: alias.clone(),
+                }),
+                other => Ok(other.clone()),
+            })
+            .collect::<Result<_, ExecError>>()?;
+        out.where_ = sel.where_.as_ref().map(|w| lvl(w)).transpose()?;
+        out.having = sel.having.as_ref().map(|h| lvl(h)).transpose()?;
+        out.distinct_on = sel
+            .distinct_on
+            .iter()
+            .map(|d| lvl(d))
+            .collect::<Result<_, ExecError>>()?;
+        out.group_by = sel
+            .group_by
+            .iter()
+            .map(|set| set.iter().map(|g| lvl(g)).collect::<Result<_, ExecError>>())
+            .collect::<Result<_, ExecError>>()?;
+        out.order_by = sel
+            .order_by
+            .iter()
+            .map(|t| {
+                Ok(OrderTerm {
+                    expr: lvl(&t.expr)?,
+                    desc: t.desc,
+                    nulls_first: t.nulls_first,
+                })
+            })
+            .collect::<Result<_, ExecError>>()?;
+        out.from = sel
+            .from
+            .iter()
+            .map(|f| self.from_deep(f, &bound))
+            .collect::<Result<_, ExecError>>()?;
+        out.with = sel
+            .with
+            .iter()
+            .map(|c| {
+                let mut c2 = c.clone();
+                c2.body = match &c.body {
+                    CteBody::Simple(s) => CteBody::Simple(self.select_deep(s, &bound)?),
+                    CteBody::Union { left, right, all } => CteBody::Union {
+                        left: Box::new(self.select_deep(left, &bound)?),
+                        right: Box::new(self.select_deep(right, &bound)?),
+                        all: *all,
+                    },
+                    other => other.clone(),
+                };
+                Ok(c2)
+            })
+            .collect::<Result<_, ExecError>>()?;
+        if let Some(so) = &sel.set_op {
+            let mut so2 = (**so).clone();
+            so2.left = Box::new(self.select_deep(&so.left, &bound)?);
+            for br in so2.chain.iter_mut() {
+                br.right = Box::new(self.select_deep(&br.right, &bound)?);
+            }
+            so2.order_by = so
+                .order_by
+                .iter()
+                .map(|t| {
+                    Ok(OrderTerm {
+                        expr: lvl(&t.expr)?,
+                        desc: t.desc,
+                        nulls_first: t.nulls_first,
+                    })
+                })
+                .collect::<Result<_, ExecError>>()?;
+            out.set_op = Some(Box::new(so2));
+        }
+        Ok(out)
+    }
+
+    /// Rename correlated references at one subquery level.
+    fn level_deep(&self, e: &Expr, bound: &[String], no_from: bool) -> Result<Expr, ExecError> {
+        match e {
+            Expr::Column { table, name } => match table {
+                Some(q) if self.is_view_qual(q) => self.col(table, name),
+                Some(q) if bound.iter().any(|b| b == q) => Ok(e.clone()),
+                Some(_) => Ok(e.clone()),
+                None => {
+                    // At a FROM-less level an unqualified ref can
+                    // only be correlated; at a level with a FROM it
+                    // may bind locally, so leave it for the runner's
+                    // own scope resolution.
+                    if no_from && self.view_col(name).is_some() {
+                        self.col(table, name)
+                    } else {
+                        Ok(e.clone())
+                    }
+                }
+            },
+            Expr::WholeRow { qual } => {
+                if self.is_view_qual(qual) {
+                    Ok(Expr::WholeRow {
+                        qual: self.target_qual.clone(),
+                    })
+                } else {
+                    Ok(e.clone())
+                }
+            }
+            Expr::ScalarSub(s) => Ok(Expr::ScalarSub(Box::new(self.select_deep(s, bound)?))),
+            Expr::ArraySubquery(s) => {
+                Ok(Expr::ArraySubquery(Box::new(self.select_deep(s, bound)?)))
+            }
+            Expr::JsonArraySubq {
+                query,
+                format_json,
+                ret,
+                ret_ty,
+            } => Ok(Expr::JsonArraySubq {
+                query: Box::new(self.select_deep(query, bound)?),
+                format_json: *format_json,
+                ret: ret.clone(),
+                ret_ty: *ret_ty,
+            }),
+            Expr::Exists { sub, neg } => Ok(Expr::Exists {
+                sub: Box::new(self.select_deep(sub, bound)?),
+                neg: *neg,
+            }),
+            Expr::InSub { expr, sub, neg } => Ok(Expr::InSub {
+                expr: Box::new(self.level_deep(expr, bound, no_from)?),
+                sub: Box::new(self.select_deep(sub, bound)?),
+                neg: *neg,
+            }),
+            Expr::Quantified {
+                left,
+                op,
+                quant,
+                sub,
+            } => Ok(Expr::Quantified {
+                left: Box::new(self.level_deep(left, bound, no_from)?),
+                op: op.clone(),
+                quant: *quant,
+                sub: Box::new(self.select_deep(sub, bound)?),
+            }),
+            _ => map_children(e, &mut |c| self.level_deep(c, bound, no_from)),
+        }
+    }
+
+    fn from_deep(&self, item: &FromItem, bound: &[String]) -> Result<FromItem, ExecError> {
+        match item {
+            FromItem::Join {
+                left,
+                kind,
+                right,
+                on,
+                using,
+                natural,
+                using_alias,
+                alias,
+                col_aliases,
+            } => Ok(FromItem::Join {
+                left: Box::new(self.from_deep(left, bound)?),
+                kind: *kind,
+                right: Box::new(self.from_deep(right, bound)?),
+                on: on
+                    .as_ref()
+                    .map(|e| self.level_deep(e, bound, false))
+                    .transpose()?,
+                using: using.clone(),
+                natural: *natural,
+                using_alias: using_alias.clone(),
+                alias: alias.clone(),
+                col_aliases: col_aliases.clone(),
+            }),
+            FromItem::Derived {
+                sub,
+                alias,
+                col_aliases,
+                lateral,
+            } => Ok(FromItem::Derived {
+                sub: Box::new(self.select_deep(sub, bound)?),
+                alias: alias.clone(),
+                col_aliases: col_aliases.clone(),
+                lateral: *lateral,
+            }),
+            FromItem::Values {
+                rows,
+                alias,
+                col_aliases,
+                lateral,
+            } => Ok(FromItem::Values {
+                rows: rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|e| self.level_deep(e, bound, false))
+                            .collect::<Result<_, ExecError>>()
+                    })
+                    .collect::<Result<_, ExecError>>()?,
+                alias: alias.clone(),
+                col_aliases: col_aliases.clone(),
+                lateral: *lateral,
+            }),
+            FromItem::Function { args, .. } => {
+                let mut out = item.clone();
+                if let FromItem::Function { args: a2, .. } = &mut out {
+                    *a2 = args
+                        .iter()
+                        .map(|e| self.level_deep(e, bound, false))
+                        .collect::<Result<_, ExecError>>()?;
+                }
+                Ok(out)
+            }
+            other => Ok(other.clone()),
         }
     }
 }
@@ -1665,6 +2486,55 @@ fn check_view_dml_privs(
     )
 }
 
+/// v2.61: PG19 locking-clause privileges for a view named in a
+/// SELECT ... FOR UPDATE / FOR SHARE: the rowmark makes the
+/// executor require UPDATE privilege on the locked relation, and
+/// through a view that requirement walks the same definer chain
+/// as an UPDATE with no SET columns (invoker vs the view, each
+/// owner vs the next object, final owner vs the base table). The
+/// plain SELECT privileges are checked separately by the scan
+/// path; this is only the additional UPDATE requirement. Views
+/// that are not auto-updatable are left to the scan path (PG
+/// rejects locking clauses on some of them for other reasons).
+pub(crate) fn check_view_lock_privs(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    all_xids: &[u64],
+    role: &str,
+    view_name: &str,
+) -> Result<(), ExecError> {
+    let av = match classify_view_x(eng, snap, own, session, all_xids, view_name) {
+        Ok(ViewClass::Auto(av)) => av,
+        _ => return Ok(()),
+    };
+    let mut writes: Vec<crate::storage::WriteOp> = Vec::new();
+    let ctx = StmtCtx {
+        snap,
+        own,
+        write_xid: own,
+        all_xids: all_xids.to_vec(),
+        level: crate::sql::IsolationLevel::ReadCommitted,
+        writes: &mut writes,
+        session,
+        role,
+        privs_suppressed: false,
+        read_only: true,
+        default_toast_compression: crate::storage::ToastCompression::default(),
+        notices: Vec::new(),
+    };
+    check_view_dml_privs(
+        eng,
+        &ctx,
+        view_name,
+        &av,
+        crate::storage::PRIV_UPDATE,
+        &[],
+        &[],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_view_dml_privs_x(
     eng: &Engine,
@@ -2220,22 +3090,14 @@ fn apply_view_defaults_insert(
         None => {
             let positional = sel_o.is_some() || rows_o.iter().any(|r| !r.is_empty());
             if positional {
-                // Positional values address the UPDATABLE columns
-                // in view order.
-                let base_idx: Vec<usize> = av
-                    .cols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| matches!(c, VCol::Base(_)))
-                    .map(|(i, _)| i)
-                    .collect();
+                // v2.61: positional values address the FIRST N
+                // view columns in view order (PG19 transformInsertRow),
+                // so position i reads view column i's default.
                 for r in rows_o.iter_mut() {
                     for (i, v) in r.iter_mut().enumerate() {
                         if matches!(v, InsertValue::Default) {
-                            if let Some(&vi) = base_idx.get(i) {
-                                if let Some(Some(d)) = vdefs.get(vi) {
-                                    *v = InsertValue::Expr(default_to_expr(d));
-                                }
+                            if let Some(Some(d)) = vdefs.get(i) {
+                                *v = InsertValue::Expr(default_to_expr(d));
                             }
                         }
                     }
@@ -2399,28 +3261,63 @@ pub(crate) fn exec_insert_auto_view(
             Some(out)
         }
         None => {
-            // Positional assignment touches every view column
-            // (except the DEFAULT VALUES shape: one empty row).
+            // Positional assignment (except the DEFAULT VALUES
+            // shape: one empty row).
             let positional = select.is_some() || rows.iter().any(|r| !r.is_empty());
             if positional {
-                // PG19: with no explicit column list, the target
-                // columns are the view's UPDATABLE columns only,
-                // in view order (expression/system columns are
-                // simply not part of the target list). The values
-                // may be in a different order than the base's:
-                // name every target explicitly.
-                Some(
-                    av.cols
-                        .iter()
-                        .filter_map(|c| match c {
-                            VCol::Base(b) => Some(InsertTarget {
-                                name: b.clone(),
+                // v2.61: PG19 analyze.c transformInsertStmt /
+                // transformInsertRow — with no explicit column
+                // list, VALUES (or SELECT) expressions map onto
+                // the FIRST N columns of the view, in view order;
+                // trailing view columns simply get defaults. Each
+                // addressed column must be updatable (modified_cols
+                // check in rewriteTargetView); more expressions
+                // than view columns is 42601. (The pre-v2.61 code
+                // mapped onto the updatable columns only, which
+                // misaligned values whenever a non-updatable
+                // column preceded an updatable one and dropped
+                // values the base view's INSTEAD rule/trigger
+                // expected to see in NEW.)
+                let arity = match select {
+                    Some(sel) => {
+                        match describe_select(eng, ctx.snap, ctx.own, ctx.session, sel, &[], &[]) {
+                            Ok(cols) => Some(cols.len()),
+                            Err(_) => None,
+                        }
+                    }
+                    None => Some(rows.iter().map(|r| r.len()).max().unwrap_or(0)),
+                };
+                match arity {
+                    Some(n) => {
+                        if n > av.view_cols.len() {
+                            return Err(exec_err(
+                                "42601",
+                                "INSERT has more expressions than target columns".to_string(),
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let b = updatable_target(&av, view, "INSERT", i)?;
+                            out.push(InsertTarget {
+                                name: b,
                                 indirection: Vec::new(),
-                            }),
-                            _ => None,
-                        })
-                        .collect(),
-                )
+                            });
+                        }
+                        Some(out)
+                    }
+                    None => Some(
+                        av.cols
+                            .iter()
+                            .filter_map(|c| match c {
+                                VCol::Base(b) => Some(InsertTarget {
+                                    name: b.clone(),
+                                    indirection: Vec::new(),
+                                }),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                }
             } else {
                 None
             }
@@ -2993,6 +3890,29 @@ fn merge_qualify_unqualified(
     map_children(&root, &mut |c| Ok(one(c)))
 }
 
+/// v2.61: the view qual translated for MERGE: it is written in
+/// BASE space, so rename_base_expr applies (base name / base
+/// alias -> target qualifier), and every remaining unqualified
+/// column reference is force-qualified with the target qualifier
+/// (a view qual can only reference the target relation; leaving
+/// the references unqualified lets them collide with MERGE
+/// source columns of the same name).
+fn merge_view_qual(av: &AutoView, target_qual: &str) -> Option<Expr> {
+    let q = av.qual.as_ref()?;
+    let renamed = rename_base_expr(q, av, target_qual, None);
+    fn qualify(e: &Expr, qual: &str) -> Expr {
+        match e {
+            Expr::Column { table: None, name } => Expr::Column {
+                table: Some(qual.to_string()),
+                name: name.clone(),
+            },
+            Expr::WholeRow { qual: wq } => Expr::WholeRow { qual: wq.clone() },
+            _ => map_children(e, &mut |c| Ok(qualify(c, qual))).unwrap_or_else(|_| e.clone()),
+        }
+    }
+    Some(qualify(&renamed, target_qual))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_merge_auto_view(
     eng: &mut Engine,
@@ -3100,18 +4020,18 @@ pub(crate) fn exec_merge_auto_view(
     let on_q = merge_qualify_unqualified(on, &av, &qual_name, &src_cols)?;
     let t_on = ren_q.expr(&on_q)?;
     // The target row set is the VIEW's rows: AND the view qual
-    // (renamed to base space) into the join condition so a WHEN
-    // clause can never match a base row outside the view.
-    let t_on = match &av.qual {
-        Some(q) => {
-            // The view qual references target columns only (it is
-            // part of the view definition), so qualify its refs
-            // with an empty source-column set: no source collision
-            // is possible.
-            let qual_q =
-                merge_qualify_unqualified(q, &av, &qual_name, &std::collections::HashSet::new())?;
-            Expr::And(Box::new(t_on), Box::new(ren_q.expr(&qual_q)?))
-        }
+    // into the join condition so a WHEN clause can never match a
+    // base row outside the view. v2.61: the qual lives in BASE
+    // space (it is part of the view definition), so it goes
+    // through rename_base_expr — NOT the view-space Ren, which
+    // left base column names unqualified and let them collide
+    // with source columns of the same name (42702/42703) — and
+    // every still-unqualified reference is force-qualified with
+    // the target qualifier, since a view qual can only reference
+    // the target.
+    let qual_t = merge_view_qual(&av, &target_qual);
+    let t_on = match &qual_t {
+        Some(q) => Expr::And(Box::new(t_on), Box::new(q.clone())),
         None => t_on,
     };
     let mut t_whens = Vec::with_capacity(whens.len());
@@ -3122,6 +4042,18 @@ pub(crate) fn exec_merge_auto_view(
                 Some(ren_q.expr(&cq)?)
             }
             None => None,
+        };
+        // v2.61: NOT MATCHED BY SOURCE candidates are the VIEW's
+        // rows, not the base relation's: the qual ANDed into ON
+        // makes out-of-view rows merely "unmatched", so the qual
+        // must also gate every BY SOURCE condition, or those rows
+        // would be updated/deleted through the view.
+        let t_cond = match (&qual_t, w.kind) {
+            (Some(q), crate::sql::MergeMatchKind::NotMatchedBySource) => Some(match t_cond {
+                Some(c) => Expr::And(Box::new(q.clone()), Box::new(c)),
+                None => q.clone(),
+            }),
+            _ => t_cond,
         };
         let t_action = match &w.action {
             MergeAction::Update { sets } => {
@@ -3205,17 +4137,28 @@ pub(crate) fn exec_merge_auto_view(
                         Some(out)
                     }
                     None => {
-                        // Positional MERGE insert targets the
-                        // view's updatable columns only (PG19).
-                        Some(
-                            av.cols
-                                .iter()
-                                .filter_map(|c| match c {
-                                    VCol::Base(b) => Some(b.clone()),
-                                    _ => None,
-                                })
-                                .collect(),
-                        )
+                        // v2.61: positional MERGE insert maps the
+                        // values onto the FIRST N view columns
+                        // (PG19 parse_merge.c checkInsertTargets +
+                        // transformInsertRow), each of which must
+                        // be updatable at this hop.
+                        match values {
+                            Some(vals) => {
+                                if vals.len() > av.view_cols.len() {
+                                    return Err(exec_err(
+                                        "42601",
+                                        "INSERT has more expressions than target columns"
+                                            .to_string(),
+                                    ));
+                                }
+                                let mut out = Vec::with_capacity(vals.len());
+                                for i in 0..vals.len() {
+                                    out.push(updatable_target(&av, view, "MERGE", i)?);
+                                }
+                                Some(out)
+                            }
+                            None => None,
+                        }
                     }
                 };
                 MergeAction::Insert {
@@ -3433,4 +4376,453 @@ pub(crate) fn exec_merge_auto_view(
         columns: Vec::new(),
         rows: Vec::new(),
     })
+}
+
+// ===========================================================================
+// v2.61: EXPLAIN of view DML. PG19 plans the REWRITTEN statement
+// (rewriteTargetView runs before planning), so EXPLAIN (and its
+// validation pass) must translate a DML statement whose target is
+// an auto-updatable view onto the base relation, hop by hop, with
+// the same translations the executors apply — otherwise every
+// EXPLAIN of view DML failed 42P01 (the validators resolved the
+// target as a table only). When the chain reaches a view that is
+// not auto-updatable but carries INSTEAD OF triggers or INSTEAD
+// rules, PG plans the statement against that view itself; the
+// rewrite stops there and reports InsteadView so the caller can
+// validate/plan against the view's own columns.
+// ===========================================================================
+
+pub(crate) enum ExplainRewrite {
+    /// Fully rewritten: the target is now a table (or a name that
+    /// is not a view at all — the caller's normal error paths
+    /// apply).
+    Rewritten(Stmt),
+    /// Stopped at a view handled by INSTEAD triggers/rules.
+    InsteadView(Stmt),
+}
+
+/// Does `view` carry an INSTEAD OF trigger or an INSTEAD rule for
+/// `event` (rule_event::*; MERGE passes INSERT and accepts any)?
+fn view_has_instead(eng: &Engine, ctx: &StmtCtx, view: &str, event: u8) -> bool {
+    // `event` is a rule_event::* byte; trigger event masks use the
+    // trig_event::* bit numbering — translate.
+    let trig_bit = match event {
+        crate::sql::rule_event::INSERT => crate::sql::trig_event::INSERT,
+        crate::sql::rule_event::UPDATE => crate::sql::trig_event::UPDATE,
+        _ => crate::sql::trig_event::DELETE,
+    };
+    if let Some(v) = eng.db.find_view(view, ctx.snap, ctx.own) {
+        if v.triggers
+            .iter()
+            .any(|t| t.timing == crate::sql::TriggerTiming::InsteadOf && (t.events & trig_bit) != 0)
+        {
+            return true;
+        }
+    }
+    crate::exec::rules::firing_rules(
+        eng,
+        &crate::exec::rules::rule_key_for(eng, ctx, view),
+        event,
+    )
+    .iter()
+    .any(|r| r.instead)
+}
+
+/// RETURNING translation for the EXPLAIN rewrite: expression
+/// items rename like the executors'; star forms expand over the
+/// view's columns in base space (the validators only need the
+/// expressions to resolve).
+fn translate_returning_explain(
+    ren: &Ren,
+    av: &AutoView,
+    returning: &[SelectItem],
+) -> Result<Vec<SelectItem>, ExecError> {
+    fn expand(av: &AutoView, target_qual: &str, oldnew: Option<&str>) -> Vec<SelectItem> {
+        let mut out = Vec::with_capacity(av.view_cols.len());
+        for (i, (vn, _)) in av.view_cols.iter().enumerate() {
+            let expr = match &av.cols[i] {
+                VCol::Base(b) => Expr::Column {
+                    table: Some(oldnew.unwrap_or(target_qual).to_string()),
+                    name: b.clone(),
+                },
+                VCol::Subst(se) => rename_base_expr(se, av, target_qual, oldnew),
+                VCol::Blocked(Some(bn), _) => Expr::Column {
+                    table: Some(oldnew.unwrap_or(target_qual).to_string()),
+                    name: bn.clone(),
+                },
+                VCol::Blocked(None, _) => Expr::Literal(Literal::Null),
+            };
+            out.push(SelectItem::Expr {
+                expr,
+                alias: Some(vn.clone()),
+            });
+        }
+        out
+    }
+    let mut out = Vec::with_capacity(returning.len());
+    for item in returning {
+        match item {
+            SelectItem::Expr { expr, alias } => out.push(SelectItem::Expr {
+                expr: ren.expr(expr)?,
+                alias: pin_col_name(expr, alias),
+            }),
+            SelectItem::All => out.extend(expand(av, &ren.target_qual, None)),
+            SelectItem::AllOf(q) if ren.is_view_qual(q) => {
+                out.extend(expand(av, &ren.target_qual, None))
+            }
+            SelectItem::AllOf(q) if q == "old" || q == "new" => {
+                out.extend(expand(av, &ren.target_qual, Some(q)))
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(out)
+}
+
+/// Translate one DML statement hop from `view` onto `av.base`.
+/// Mirrors the exec_*_auto_view translations minus privileges,
+/// check options and defaults (EXPLAIN validates/plans the
+/// rewritten shape; defaults do not change its validity).
+#[allow(clippy::too_many_arguments)]
+fn translate_explain_hop(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    stmt: &Stmt,
+    view: &str,
+    av: &AutoView,
+) -> Result<Stmt, ExecError> {
+    match stmt {
+        Stmt::Insert {
+            alias,
+            overriding,
+            columns,
+            rows,
+            select,
+            with,
+            on_conflict,
+            returning,
+            ..
+        } => {
+            let t_columns: Option<Vec<InsertTarget>> = match columns {
+                Some(targets) => {
+                    let mut out = Vec::with_capacity(targets.len());
+                    for t in targets {
+                        let idx = target_col(av, view, &t.name)?;
+                        let b = updatable_target(av, view, "INSERT", idx)?;
+                        out.push(InsertTarget {
+                            name: b,
+                            indirection: t.indirection.clone(),
+                        });
+                    }
+                    Some(out)
+                }
+                None => {
+                    let positional = select.is_some() || rows.iter().any(|r| !r.is_empty());
+                    if positional {
+                        let arity = match select {
+                            Some(sel) => {
+                                describe_select(eng, ctx.snap, ctx.own, ctx.session, sel, &[], &[])
+                                    .map(|c| c.len())
+                                    .unwrap_or(0)
+                            }
+                            None => rows.iter().map(|r| r.len()).max().unwrap_or(0),
+                        };
+                        if arity > av.view_cols.len() {
+                            return Err(exec_err(
+                                "42601",
+                                "INSERT has more expressions than target columns".to_string(),
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(arity);
+                        for i in 0..arity {
+                            out.push(InsertTarget {
+                                name: updatable_target(av, view, "INSERT", i)?,
+                                indirection: Vec::new(),
+                            });
+                        }
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let ren = Ren {
+                view,
+                alias: alias.as_deref(),
+                av,
+                target_qual: av.base.clone(),
+                unqualified: true,
+            };
+            let t_oc = match on_conflict {
+                None => None,
+                Some(oc) => Some(translate_on_conflict(&ren, view, oc)?),
+            };
+            Ok(Stmt::Insert {
+                table: av.base.clone(),
+                alias: alias.clone(),
+                overriding: *overriding,
+                columns: t_columns,
+                rows: rows.clone(),
+                select: select.clone(),
+                with: with.clone(),
+                on_conflict: t_oc,
+                returning: translate_returning_explain(&ren, av, returning)?,
+            })
+        }
+        Stmt::Update {
+            only,
+            alias,
+            sets,
+            from,
+            where_,
+            with,
+            returning,
+            ..
+        } => {
+            let target_qual = alias.clone().unwrap_or_else(|| av.base.clone());
+            let ren = Ren {
+                view,
+                alias: alias.as_deref(),
+                av,
+                target_qual: target_qual.clone(),
+                unqualified: true,
+            };
+            let mut t_sets = Vec::with_capacity(sets.len());
+            for (n, e) in sets {
+                let idx = target_col(av, view, n)?;
+                let b = updatable_target(av, view, "UPDATE", idx)?;
+                t_sets.push((b, ren.expr(e)?));
+            }
+            let where_t0 = match where_ {
+                Some(w) => Some(ren.expr(w)?),
+                None => None,
+            };
+            let where_t = and_qual(where_t0, av, &target_qual);
+            Ok(Stmt::Update {
+                table: av.base.clone(),
+                only: *only,
+                alias: alias.clone(),
+                sets: t_sets,
+                from: from.clone(),
+                where_: where_t,
+                with: with.clone(),
+                returning: translate_returning_explain(&ren, av, returning)?,
+            })
+        }
+        Stmt::Delete {
+            only,
+            alias,
+            using,
+            where_,
+            with,
+            returning,
+            ..
+        } => {
+            let target_qual = alias.clone().unwrap_or_else(|| av.base.clone());
+            let ren = Ren {
+                view,
+                alias: alias.as_deref(),
+                av,
+                target_qual: target_qual.clone(),
+                unqualified: true,
+            };
+            let where_t0 = match where_ {
+                Some(w) => Some(ren.expr(w)?),
+                None => None,
+            };
+            let where_t = and_qual(where_t0, av, &target_qual);
+            Ok(Stmt::Delete {
+                table: av.base.clone(),
+                only: *only,
+                alias: alias.clone(),
+                using: using.clone(),
+                where_: where_t,
+                with: with.clone(),
+                returning: translate_returning_explain(&ren, av, returning)?,
+            })
+        }
+        Stmt::Merge {
+            alias,
+            source,
+            on,
+            whens,
+            returning,
+            with,
+            ..
+        } => {
+            let target_qual = alias.clone().unwrap_or_else(|| av.base.clone());
+            let ren_q = Ren {
+                view,
+                alias: alias.as_deref(),
+                av,
+                target_qual: target_qual.clone(),
+                unqualified: false,
+            };
+            let src_cols = merge_src_cols(eng, ctx, source);
+            let qual_name = alias.clone().unwrap_or_else(|| view.to_string());
+            let on_q = merge_qualify_unqualified(on, av, &qual_name, &src_cols)?;
+            let mut t_on = ren_q.expr(&on_q)?;
+            let qual_t = merge_view_qual(av, &target_qual);
+            if let Some(q) = &qual_t {
+                t_on = Expr::And(Box::new(t_on), Box::new(q.clone()));
+            }
+            let mut t_whens = Vec::with_capacity(whens.len());
+            for w in whens {
+                let t_cond = match &w.condition {
+                    Some(c) => {
+                        let cq = merge_qualify_unqualified(c, av, &qual_name, &src_cols)?;
+                        Some(ren_q.expr(&cq)?)
+                    }
+                    None => None,
+                };
+                let t_cond = match (&qual_t, w.kind) {
+                    (Some(q), crate::sql::MergeMatchKind::NotMatchedBySource) => {
+                        Some(match t_cond {
+                            Some(c) => Expr::And(Box::new(q.clone()), Box::new(c)),
+                            None => q.clone(),
+                        })
+                    }
+                    _ => t_cond,
+                };
+                let t_action = match &w.action {
+                    MergeAction::Update { sets } => {
+                        let mut t_sets = Vec::with_capacity(sets.len());
+                        for (n, e) in sets {
+                            let idx = target_col(av, view, n)?;
+                            let b = updatable_target(av, view, "UPDATE", idx)?;
+                            let eq = merge_qualify_unqualified(e, av, &qual_name, &src_cols)?;
+                            t_sets.push((b, ren_q.expr(&eq)?));
+                        }
+                        MergeAction::Update { sets: t_sets }
+                    }
+                    MergeAction::Insert {
+                        columns,
+                        values,
+                        overriding,
+                    } => {
+                        let t_cols = match columns {
+                            Some(names) => {
+                                let mut out = Vec::with_capacity(names.len());
+                                for n in names {
+                                    let idx = target_col(av, view, n)?;
+                                    out.push(updatable_target(av, view, "MERGE", idx)?);
+                                }
+                                Some(out)
+                            }
+                            None => match values {
+                                Some(vals) => {
+                                    if vals.len() > av.view_cols.len() {
+                                        return Err(exec_err(
+                                            "42601",
+                                            "INSERT has more expressions than target columns"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    let mut out = Vec::with_capacity(vals.len());
+                                    for i in 0..vals.len() {
+                                        out.push(updatable_target(av, view, "MERGE", i)?);
+                                    }
+                                    Some(out)
+                                }
+                                None => None,
+                            },
+                        };
+                        MergeAction::Insert {
+                            columns: t_cols,
+                            values: values.clone(),
+                            overriding: *overriding,
+                        }
+                    }
+                    other => other.clone(),
+                };
+                t_whens.push(MergeWhen {
+                    kind: w.kind,
+                    condition: t_cond,
+                    action: t_action,
+                });
+            }
+            let ren_r = Ren {
+                view,
+                alias: alias.as_deref(),
+                av,
+                target_qual,
+                unqualified: true,
+            };
+            Ok(Stmt::Merge {
+                table: av.base.clone(),
+                alias: alias.clone(),
+                source: source.clone(),
+                on: t_on,
+                whens: t_whens,
+                returning: translate_returning_explain(&ren_r, av, returning)?,
+                with: with.clone(),
+            })
+        }
+        _ => Ok(stmt.clone()),
+    }
+}
+
+/// The DML target name + event of an explainable statement.
+fn explain_target(stmt: &Stmt) -> Option<(&str, u8)> {
+    match stmt {
+        Stmt::Insert { table, .. } => Some((table, crate::sql::rule_event::INSERT)),
+        Stmt::Update { table, .. } => Some((table, crate::sql::rule_event::UPDATE)),
+        Stmt::Delete { table, .. } => Some((table, crate::sql::rule_event::DELETE)),
+        Stmt::Merge { table, .. } => Some((table, crate::sql::rule_event::INSERT)),
+        _ => None,
+    }
+}
+
+/// Rewrite a DML statement for EXPLAIN: translate view targets
+/// onto their base relations until the target is a table, a
+/// missing name, or an INSTEAD-handled view. A statement whose
+/// target is not a plain view is returned unchanged (Rewritten).
+pub(crate) fn rewrite_explain_stmt(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    stmt: &Stmt,
+) -> Result<ExplainRewrite, ExecError> {
+    let mut cur = stmt.clone();
+    for _ in 0..32 {
+        let Some((table, event)) = explain_target(&cur) else {
+            return Ok(ExplainRewrite::Rewritten(cur));
+        };
+        let table = table.to_string();
+        if eng
+            .db
+            .find_table(&table, ctx.snap, &ctx.all_xids, ctx.session)
+            .is_some()
+            || !is_plain_view(eng, ctx, &table)
+        {
+            return Ok(ExplainRewrite::Rewritten(cur));
+        }
+        // A MERGE whose every action is DO NOTHING is legal on
+        // any view (PG19): plan it against the view itself.
+        if let Stmt::Merge { whens, .. } = &cur {
+            if whens
+                .iter()
+                .all(|w| matches!(w.action, MergeAction::DoNothing))
+            {
+                return Ok(ExplainRewrite::InsteadView(cur));
+            }
+        }
+        match classify_view(eng, ctx, &table)? {
+            ViewClass::Auto(av) => {
+                cur = translate_explain_hop(eng, ctx, &cur, &table, &av)?;
+            }
+            ViewClass::NotAuto(r) => {
+                if view_has_instead(eng, ctx, &table, event) {
+                    return Ok(ExplainRewrite::InsteadView(cur));
+                }
+                let ev = match &cur {
+                    Stmt::Insert { .. } => "INSERT",
+                    Stmt::Update { .. } => "UPDATE",
+                    Stmt::Delete { .. } => "DELETE",
+                    _ => "MERGE",
+                };
+                return Err(err_view_not_updatable(&table, ev, &r));
+            }
+        }
+    }
+    Ok(ExplainRewrite::Rewritten(cur))
 }

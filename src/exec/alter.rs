@@ -4484,13 +4484,25 @@ pub(crate) fn alter_drop_column_ext(
             }
         }
     }
-    // Views reading the table.
+    // Views reading the table. v2.61: PG19's view dependencies
+    // are per-column — only views that actually reference THIS
+    // column block (or cascade-drop with) the DROP COLUMN.
     let mut dep_views: Vec<String> = Vec::new();
     if !is_temp {
         for (vname, vs) in &eng.db.views {
             if vs.iter().any(|v| {
                 crate::storage::view_visible(v, ctx.snap, ctx.own)
                     && v.deps.iter().any(|d| d == name)
+                    && crate::exec::viewdml::view_depends_on_column(
+                        eng,
+                        ctx.snap,
+                        ctx.own,
+                        ctx.session,
+                        vname,
+                        v,
+                        name,
+                        col,
+                    )
             }) {
                 dep_views.push(vname.clone());
             }
@@ -7990,10 +8002,12 @@ pub(crate) fn alter_rename_constraint(
 /// COMMENT ON CONSTRAINT dispatch arm.
 pub(crate) fn set_obj_comment(db: &mut Database, key: String, comment: Option<&str>) {
     match comment {
-        Some(c) => {
+        // v2.62: PG19 CommentObject: an empty-string comment is
+        // stored as NO comment (obj_description reads NULL).
+        Some(c) if !c.is_empty() => {
             db.obj_comments.insert(key, c.to_string());
         }
-        None => {
+        _ => {
             db.obj_comments.remove(&key);
         }
     }

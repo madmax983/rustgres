@@ -5201,6 +5201,15 @@ fn run_statement(
                     "DROP INDEX CONCURRENTLY cannot run inside a transaction block",
                 ));
             }
+            // v2.62: REINDEX CONCURRENTLY likewise (PG19
+            // PreventInTransactionBlock).
+            Stmt::Reindex {
+                concurrently: true, ..
+            } => {
+                return Err(err_25001(
+                    "REINDEX CONCURRENTLY cannot run inside a transaction block",
+                ));
+            }
             // v2.54: ALTER TABLE ... DETACH PARTITION CONCURRENTLY
             // is likewise barred from transaction blocks (PG19
             // PreventInTransactionBlock, 25001).

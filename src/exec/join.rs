@@ -1480,6 +1480,59 @@ pub(crate) fn eval_srf_call(
             _ => None,
         };
         if let Some(root) = root_name {
+            // v2.62: the argument may name a partitioned INDEX
+            // (PG19 partitionfuncs.c accepts any partitioned
+            // relation): emit the index tree that mirrors the
+            // underlying table tree, keyed by the shared synthetic
+            // index OIDs. A non-partitioned index yields just its
+            // own row, like a leaf relation.
+            let is_table = q
+                .eng
+                .db
+                .find_table(&root, q.snap, &q.all_xids, q.session)
+                .is_some();
+            if !is_table {
+                let defs =
+                    crate::exec::catalog::visible_index_defs(&q.eng.db, q.snap, q.own, q.session);
+                if let Some(root_def) = defs.iter().find(|d| d.name == root) {
+                    let oids = crate::exec::catalog::index_oid_map_from(&q.eng.db, &defs);
+                    fn walk_ix(
+                        defs: &[IndexDef],
+                        oids: &std::collections::HashMap<String, i64>,
+                        name: &str,
+                        parent: Option<i64>,
+                        level: i64,
+                        rows: &mut Vec<Row>,
+                    ) {
+                        let Some(&oid) = oids.get(name) else { return };
+                        let children: Vec<String> = defs
+                            .iter()
+                            .filter(|d| d.parent_index.as_deref() == Some(name))
+                            .map(|d| d.name.clone())
+                            .collect();
+                        rows.push(Row::new(vec![
+                            Value::Int(oid),
+                            parent.map(Value::Int).unwrap_or(Value::Null),
+                            Value::Bool(children.is_empty()),
+                            Value::Int(level),
+                        ]));
+                        for c in &children {
+                            walk_ix(defs, oids, c, Some(oid), level + 1, rows);
+                        }
+                    }
+                    let _ = root_def;
+                    walk_ix(&defs, &oids, &root, None, 0, &mut rows);
+                    let (names, types) = if col_defs.is_empty() {
+                        (names, types)
+                    } else {
+                        (
+                            col_defs.iter().map(|(n, _, _)| n.clone()).collect(),
+                            col_defs.iter().map(|(_, t, _)| *t).collect(),
+                        )
+                    };
+                    return Ok((names, types, rows, true));
+                }
+            }
             fn walk(q: &Q, name: &str, parent: Option<i64>, level: i64, rows: &mut Vec<Row>) {
                 let Some(t) = q.eng.db.find_table(name, q.snap, &q.all_xids, q.session) else {
                     return;
@@ -4345,7 +4398,13 @@ pub(crate) fn build_source(
                         c
                     })
                     .collect();
-                let (_, rows) = pg_stats_scan(&q.eng.db);
+                let (_, rows) = {
+                    let defs = crate::exec::catalog::visible_index_defs(
+                        &q.eng.db, q.snap, q.own, q.session,
+                    );
+                    let oids = crate::exec::catalog::index_oid_map_from(&q.eng.db, &defs);
+                    pg_stats_scan_with_oids(&q.eng.db, &oids)
+                };
                 return Ok((apply_aliases(schema)?, rows));
             }
             // v2.17: extended-statistics catalogs are virtual.
@@ -4364,8 +4423,20 @@ pub(crate) fn build_source(
                 .find_table(name, q.snap, &q.all_xids, q.session)
                 .is_none()
             {
+                // v2.62: pg_statistic starelid must agree with
+                // pg_class's index OIDs — build the shared map from
+                // the visible defs, exactly as pg_class_scan does.
+                let stat_index_oids = {
+                    let defs = crate::exec::catalog::visible_index_defs(
+                        &q.eng.db, q.snap, q.own, q.session,
+                    );
+                    crate::exec::catalog::index_oid_map_from(&q.eng.db, &defs)
+                };
                 let (raw_schema, rows) = match virt_catalog_name(&name) {
-                    "pg_statistic" => pg_statistic_scan(&q.eng.db),
+                    "pg_statistic" => crate::exec::statistic::pg_statistic_scan_with_oids(
+                        &q.eng.db,
+                        Some(&stat_index_oids),
+                    ),
                     "pg_statistic_ext" => {
                         pg_statistic_ext_scan(&q.eng.db, q.snap, q.own, q.session)
                     }

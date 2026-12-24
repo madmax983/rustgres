@@ -458,8 +458,46 @@ pub(crate) fn exec_drop_sequence(
     ctx: &mut StmtCtx,
     names: &[String],
     if_exists: bool,
+    cascade: bool,
 ) -> Result<ExecResult, ExecError> {
     for name in names {
+        // v2.61: a view over the sequence is a dependency (PG19
+        // pg_depend). CASCADE drops such views (transitively, like
+        // the DROP TABLE path); without CASCADE they are left in
+        // place, matching this function's historical leniency for
+        // non-column dependents.
+        if cascade {
+            let mut stack: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (vname, vs) in &eng.db.views {
+                if vs.iter().any(|v| {
+                    crate::storage::view_visible(v, ctx.snap, ctx.own)
+                        && v.deps.iter().any(|d| d == name)
+                }) {
+                    seen.insert(vname.clone());
+                    stack.push(vname.clone());
+                }
+            }
+            let mut ordered: Vec<String> = Vec::new();
+            while let Some(v) = stack.pop() {
+                ordered.push(v.clone());
+                for (vname, vs) in &eng.db.views {
+                    if seen.contains(vname) {
+                        continue;
+                    }
+                    if vs.iter().any(|vd| {
+                        crate::storage::view_visible(vd, ctx.snap, ctx.own)
+                            && vd.deps.iter().any(|d| d == &v)
+                    }) {
+                        seen.insert(vname.clone());
+                        stack.push(vname.clone());
+                    }
+                }
+            }
+            for v in &ordered {
+                crate::exec::views::drop_view_internal(eng, ctx, v)?;
+            }
+        }
         // v0.11: only the owner (or a superuser) may drop a sequence.
         require_seq_owner(eng, ctx, name)?;
         let live = eng.db.find_sequence(name, ctx.snap, ctx.own);
