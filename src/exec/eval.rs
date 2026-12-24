@@ -3332,27 +3332,71 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
         Expr::ArrayCtor { elems, nested } => eval_array_ctor(q, scopes, elems, *nested),
         Expr::Subscript { array, indices } => {
             // v2.58: point subscript read (point[0]=x, point[1]=y)
-            if matches!(static_ty(q, scopes, array), Some(StaticTy::Geo("point"))) {
-                let va = eval_expr(q, scopes, array)?;
-                if matches!(va, Value::Null) {
-                    return Ok(Value::Null);
-                }
-                let idx = eval_expr(q, scopes, &indices[0])?;
-                let i = match idx {
-                    Value::Int(i) | Value::BigInt(i) => i,
-                    Value::SmallInt(i) => i as i64,
-                    _ => return Err(exec_err("42804", "array subscript must have type integer")),
-                };
-                if let Value::Text(s) | Value::BpChar(s) = &va {
-                    if let Some(p) = super::geometry::parse_point(s) {
-                        return Ok(match i {
-                            0 => Value::Float(p.0),
-                            1 => Value::Float(p.1),
-                            _ => Value::Null,
-                        });
+            // v2.62: box/lseg subscript read (box[0]=high point,
+            // box[1]=low point; lseg[0]/[1]=endpoints) — PG19 treats
+            // these fixed-size geo types as subscriptable containers.
+            if let Some(StaticTy::Geo(kind)) = static_ty(q, scopes, array) {
+                if matches!(kind, "point" | "box" | "lseg") {
+                    let va = eval_expr(q, scopes, array)?;
+                    if matches!(va, Value::Null) {
+                        return Ok(Value::Null);
                     }
+                    let idx = eval_expr(q, scopes, &indices[0])?;
+                    let i = match idx {
+                        Value::Int(i) | Value::BigInt(i) => i,
+                        Value::SmallInt(i) => i as i64,
+                        _ => {
+                            return Err(exec_err(
+                                "42804",
+                                "array subscript must have type integer",
+                            ));
+                        }
+                    };
+                    if let Value::Text(s) | Value::BpChar(s) = &va {
+                        match kind {
+                            "point" => {
+                                if let Some(p) = super::geometry::parse_point(s) {
+                                    return Ok(match i {
+                                        0 => Value::Float(p.0),
+                                        1 => Value::Float(p.1),
+                                        _ => Value::Null,
+                                    });
+                                }
+                            }
+                            "box" => {
+                                if let Some(b) = super::geometry::parse_box(s) {
+                                    let pt = match i {
+                                        0 => (b.hx, b.hy),
+                                        1 => (b.lx, b.ly),
+                                        _ => return Ok(Value::Null),
+                                    };
+                                    return Ok(Value::text(super::geometry::point_to_text(
+                                        pt.0, pt.1,
+                                    )));
+                                }
+                            }
+                            _ => {
+                                // lseg text form: [(x1,y1),(x2,y2)]
+                                let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+                                let pts: Vec<&str> = inner.split("),(").collect();
+                                if pts.len() == 2 && (0..=1).contains(&i) {
+                                    let ptxt = pts[i as usize]
+                                        .trim_start_matches('(')
+                                        .trim_end_matches(')');
+                                    if let Some(p) =
+                                        super::geometry::parse_point(&format!("({ptxt})"))
+                                    {
+                                        return Ok(Value::text(super::geometry::point_to_text(
+                                            p.0, p.1,
+                                        )));
+                                    }
+                                }
+                                return Ok(Value::Null);
+                            }
+                        }
+                    }
+                    return Ok(va);
                 }
-                return Ok(va);
             }
             let va = eval_expr(q, scopes, array)?;
             let idx_vals = indices
@@ -6007,6 +6051,29 @@ pub(crate) fn eval_user_op(
             return r;
         }
     }
+    // v2.62: PG19 text/bpchar pattern comparisons (~<~ etc.,
+    // varlena.c internal_text_pattern_compare): raw memcmp order,
+    // shorter-is-less on a common prefix; STRICT (NULL -> NULL).
+    if matches!(name, "~<~" | "~<=~" | "~>~" | "~>=~") {
+        if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let pair: Option<(&[u8], &[u8])> = match (&lv, &rv) {
+            (Value::Text(a) | Value::BpChar(a), Value::Text(b) | Value::BpChar(b)) => {
+                Some((a.as_bytes(), b.as_bytes()))
+            }
+            _ => None,
+        };
+        if let Some((a, b)) = pair {
+            let ord = a.cmp(b);
+            return Ok(Value::Bool(match name {
+                "~<~" => ord == std::cmp::Ordering::Less,
+                "~<=~" => ord != std::cmp::Ordering::Greater,
+                "~>~" => ord == std::cmp::Ordering::Greater,
+                _ => ord != std::cmp::Ordering::Less,
+            }));
+        }
+    }
     let lty = value_op_type_name(&lv).unwrap_or("");
     let rty = value_op_type_name(&rv).unwrap_or("");
     let (_odef, fdef) = resolve_user_operator(q.eng, name, lty, rty)
@@ -7171,6 +7238,15 @@ pub(crate) fn static_ty(q: &Q, scopes: &[Scope], e: &Expr) -> Option<StaticTy> {
             }
         }
         Expr::Row(_) | Expr::WholeRow { .. } => Some(StaticTy::Record),
+        // v2.62: a subscript of a box/lseg is a point; a subscript of
+        // a point is a float8 (handled by callers that only need the
+        // container kind, this arm feeds the nested-subscript case).
+        Expr::Subscript { array, .. } => match static_ty(q, scopes, array) {
+            Some(StaticTy::Geo("box")) | Some(StaticTy::Geo("lseg")) => {
+                Some(StaticTy::Geo("point"))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

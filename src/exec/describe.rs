@@ -2122,6 +2122,14 @@ pub(crate) fn expr_type(
                     _ => ColType::Bool,
                 });
             }
+            // v2.62: PG19 text/bpchar pattern comparisons
+            // (~<~, ~<=~, ~>~, ~>=~) are builtin bool operators.
+            if matches!(op.as_str(), "~<~" | "~<=~" | "~>~" | "~>=~")
+                && matches!(lt, ColType::Text | ColType::Char(_))
+                && matches!(rt, ColType::Text | ColType::Char(_))
+            {
+                return Ok(ColType::Bool);
+            }
             let (_, fdef) =
                 resolve_user_operator(eng, op, &coltype_op_name(&lt), &coltype_op_name(&rt))
                     .ok_or_else(|| exec_err("42883", format!("operator does not exist: {}", op)))?;
@@ -2343,6 +2351,10 @@ pub(crate) fn expr_type(
                 // value (`'{a,b}'::e[]` — CastNamed loses the `[]`),
                 // so enum-typed bases subscript as their element.
                 ColType::Enum => Ok(ColType::Enum),
+                // v2.62: geo subscripts (PG19: point[i] is float8,
+                // box[i]/lseg[i] are points).
+                ColType::Point => Ok(ColType::Float),
+                ColType::BoxGeo | ColType::Lseg => Ok(ColType::Point),
                 other => Err(exec_err(
                     "42804",
                     format!("cannot subscript type {}", other.sql_name()),

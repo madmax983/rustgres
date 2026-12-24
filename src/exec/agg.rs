@@ -2055,6 +2055,22 @@ pub(crate) fn eval_grouped(
             let v = eval_grouped(
                 q, outer, gscope, schema, rows, idxs, key_vals, group_by, expr,
             )?;
+            // v2.62: catalog-dependent casts (regclass & friends)
+            // need the catalog, exactly like eval_expr's Cast arm —
+            // the context-free eval_cast 42846s them, which broke
+            // e.g. GROUP BY starelid with starelid::regclass in the
+            // select list.
+            match to {
+                ColType::Regclass => return eval_regclass_cast(q, &v),
+                ColType::Regproc => return eval_regproc_cast(q, &v),
+                ColType::Regprocedure => {
+                    return eval_cast_named(q, &v, "regprocedure");
+                }
+                ColType::Regnamespace => {
+                    return eval_cast_named(q, &v, "regnamespace");
+                }
+                _ => {}
+            }
             eval_cast(&v, *to)
         }
         // v1.86: AT TIME ZONE in grouped evaluation.

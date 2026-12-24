@@ -25,7 +25,7 @@ pub(crate) fn unique_violation_err(index: &str) -> ExecError {
 /// caller passes the Engine so the deferred machinery can see them);
 /// violations on immediate constraints still error at the statement.
 pub(crate) fn check_insert_unique(
-    eng: &Engine,
+    eng: &mut Engine,
     table: &str,
     rows: &[Row],
     snap: &Snapshot,
@@ -110,6 +110,152 @@ pub(crate) fn check_insert_unique(
     {
         let batch: Vec<Vec<Value>> = rows.iter().map(|r| r[..].to_vec()).collect();
         check_without_overlaps_batch(eng, table, &batch, &[], snap, owns, session)?;
+    }
+    // v2.62: UNIQUE enforcement for expression indexes. These are
+    // planner_usable=false (no tree is built), so the checks above
+    // never see them and colliding expression keys inserted freely
+    // (create_index func_index_heap: textcat(f1,f2) / (f1||f2)
+    // collisions must 23505). Scan-based, like WITHOUT OVERLAPS.
+    check_expr_unique_indexes(eng, table, rows, snap, owns, session)?;
+    Ok(())
+}
+
+/// v2.62: scan-based UNIQUE check over the unique indexes on
+/// `table` that carry at least one expression key. Keys are
+/// evaluated per row (plain key columns read directly); a partial
+/// index's predicate gates participation; NULL key parts exempt
+/// the row unless NULLS NOT DISTINCT. Candidate rows are checked
+/// against visible existing rows and against earlier candidates.
+pub(crate) fn check_expr_unique_indexes(
+    eng: &mut Engine,
+    table: &str,
+    rows: &[Row],
+    snap: &Snapshot,
+    owns: &[u64],
+    session: u64,
+) -> Result<(), ExecError> {
+    let defs: Vec<IndexDef> = eng
+        .db
+        .visible_indexes_for(table, snap, owns, session)
+        .into_iter()
+        .filter(|ix| ix.def.unique && ix.def.exprs.iter().any(|e| e.is_some()))
+        .map(|ix| ix.def.clone())
+        .collect();
+    if defs.is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    let Some(tbl) = eng.db.find_table(table, snap, owns, session).cloned() else {
+        return Ok(());
+    };
+    let schema: Vec<QCol> = tbl
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, (cn, ty))| QCol {
+            qual: String::new(),
+            name: cn.clone(),
+            ty: ty.clone(),
+            hidden: false,
+            src_ord: i as u32,
+        })
+        .collect();
+    let existing: Vec<Vec<Value>> = tbl
+        .rows
+        .iter()
+        .filter(|r| {
+            !owns.contains(&r.xmax) && (owns.contains(&r.xmin) || row_visible(r, snap, owns))
+        })
+        .map(|r| r.values[..].to_vec())
+        .collect();
+    for def in &defs {
+        let exprs: Vec<Option<Expr>> = def
+            .exprs
+            .iter()
+            .map(|e| e.as_ref().and_then(|s| crate::sql::parse_expr_str(s).ok()))
+            .collect();
+        if exprs
+            .iter()
+            .zip(def.exprs.iter())
+            .any(|(p, s)| s.is_some() && p.is_none())
+        {
+            continue; // unparseable key expression: cannot enforce
+        }
+        let pred: Option<Expr> = def
+            .predicate
+            .as_ref()
+            .and_then(|s| crate::sql::parse_expr_str(s).ok());
+        if def.predicate.is_some() && pred.is_none() {
+            continue;
+        }
+        let eval_row = |eng: &mut Engine, vals: &[Value]| -> Result<Option<IndexKey>, ExecError> {
+            let mut lock_ids: Vec<(String, u64)> = Vec::new();
+            let mut q = Q {
+                eng,
+                snap,
+                own: owns.first().copied().unwrap_or(0),
+                all_xids: owns.to_vec(),
+                session,
+                role: "postgres",
+                read_only: true,
+                depth: 0,
+                lock_ids: &mut lock_ids,
+                ctes: Vec::new(),
+                wctx: None,
+                srf_vals: Vec::new(),
+                priv_scopes: Vec::new(),
+                priv_role_override: None,
+                hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+                immutable_fn_cache: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+                plan_fold_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+                hashed_in: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                pending_updates: None,
+                write: None,
+            };
+            let frame = Scope {
+                schema: &schema,
+                row: vals,
+                prov: None,
+            };
+            let scopes = std::slice::from_ref(&frame);
+            if let Some(p) = &pred {
+                match eval_expr(&mut q, scopes, p)? {
+                    Value::Bool(true) => {}
+                    _ => return Ok(None),
+                }
+            }
+            let mut key = Vec::with_capacity(def.cols.len());
+            for (i, e) in exprs.iter().enumerate() {
+                match e {
+                    Some(x) => key.push(eval_expr(&mut q, scopes, x)?),
+                    None => key.push(vals[def.cols[i]].clone()),
+                }
+            }
+            Ok(Some(IndexKey(key)))
+        };
+        let mut existing_keys: Vec<IndexKey> = Vec::with_capacity(existing.len());
+        for vals in &existing {
+            if let Ok(Some(k)) = eval_row(eng, vals) {
+                existing_keys.push(k);
+            }
+        }
+        let mut batch_keys: Vec<IndexKey> = Vec::new();
+        for row in rows {
+            let Some(key) = eval_row(eng, row)? else {
+                continue;
+            };
+            if !def.nulls_not_distinct && key.0.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            if existing_keys.contains(&key) || batch_keys.contains(&key) {
+                match unique_verdict(eng, snap, owns, session, table, &def.name) {
+                    UniqueVerdict::Queued => continue,
+                    UniqueVerdict::Immediate(name) => {
+                        return Err(unique_violation_err(&name));
+                    }
+                }
+            }
+            batch_keys.push(key);
+        }
     }
     Ok(())
 }
@@ -2855,6 +3001,18 @@ pub(crate) fn exec_alter_index(
                     ),
                 ));
             }
+            // v2.62: record the target (previously validated and
+            // discarded) so pg_attribute.attstattarget and ANALYZE's
+            // index-expression statistics can consult it.
+            let targets = eng
+                .db
+                .index_stattargets
+                .entry(name.to_string())
+                .or_default();
+            if targets.len() <= ci {
+                targets.resize(ci + 1, -1);
+            }
+            targets[ci] = *target;
         }
         AlterIndexAction::SetOptions { options } => {
             validate_index_reloptions(options)?;

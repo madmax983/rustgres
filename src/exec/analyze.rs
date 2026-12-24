@@ -1292,6 +1292,25 @@ fn analyze_index_exprs(eng: &mut Engine, snap: &Snapshot, own: u64, session: u64
         let mut cols: HashMap<String, ColStats> = HashMap::new();
         for (ai, esrc) in def.exprs.iter().enumerate() {
             let Some(src) = esrc else { continue };
+            // v2.62 (corrected): PG19 analyze.c examine_attribute
+            // collects expression statistics unless the index
+            // column's attstattarget is 0 (NULL means the default
+            // target). The create_index.out case that suggested a
+            // targeting rule is actually predicate exclusion: the
+            // untargeted (1/c1) index there is partial with a
+            // predicate no row satisfies, and compute_index_stats
+            // stores nothing when numindexrows == 0. The predicate
+            // gate below reproduces that; stats_import's is_odd
+            // (untargeted, non-partial) keeps its row.
+            let target_zero = eng
+                .db
+                .index_stattargets
+                .get(&def.name)
+                .and_then(|v| v.get(ai).copied())
+                .is_some_and(|t| t == 0);
+            if target_zero {
+                continue;
+            }
             let Ok(expr) = crate::sql::parse_expr_str(src) else {
                 continue;
             };
@@ -1318,6 +1337,14 @@ fn analyze_index_exprs(eng: &mut Engine, snap: &Snapshot, own: u64, session: u64
                 pending_updates: None,
                 write: None,
             };
+            // v2.62: a partial index's statistics cover only the
+            // rows satisfying its predicate (PG19
+            // compute_index_stats); when no row qualifies, PG
+            // stores no pg_statistic row for the expression.
+            let pred_expr = def
+                .predicate
+                .as_deref()
+                .and_then(|p| crate::sql::parse_expr_str(p).ok());
             let mut vals: Vec<Value> = Vec::with_capacity(vis.len());
             let mut ok = true;
             for r in &vis {
@@ -1326,6 +1353,16 @@ fn analyze_index_exprs(eng: &mut Engine, snap: &Snapshot, own: u64, session: u64
                     row: &r.values,
                     prov: None,
                 };
+                if let Some(pe) = &pred_expr {
+                    match eval_expr(&mut q, std::slice::from_ref(&frame), pe) {
+                        Ok(Value::Bool(true)) => {}
+                        Ok(_) => continue,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
                 match eval_expr(&mut q, std::slice::from_ref(&frame), &expr) {
                     Ok(v) => vals.push(v),
                     Err(_) => {
@@ -1335,12 +1372,13 @@ fn analyze_index_exprs(eng: &mut Engine, snap: &Snapshot, own: u64, session: u64
                 }
             }
             drop(q);
-            if !ok || vals.is_empty() && vis.is_empty() {
-                // Keep parity with table columns: an empty index
-                // still records a pristine entry (filtered at scan).
-                if !ok {
-                    continue;
-                }
+            if !ok {
+                continue;
+            }
+            if vals.is_empty() && !vis.is_empty() {
+                // Predicate excluded every row (or every expression
+                // errored to exclusion): PG stores nothing.
+                continue;
             }
             let ty = vals
                 .iter()
@@ -1350,7 +1388,13 @@ fn analyze_index_exprs(eng: &mut Engine, snap: &Snapshot, own: u64, session: u64
             let cs = col_stats_from_values(&ty, &vals);
             cols.insert(format!("expr:{}", ai + 1), cs);
         }
-        if !cols.is_empty() {
+        if cols.is_empty() {
+            // v2.62: PG19 vac_update_relstats replaces the index's
+            // pg_statistic rows wholesale at ANALYZE — a column set
+            // that became empty (predicate excludes all rows, or
+            // SET STATISTICS 0) deletes the previous entry.
+            eng.db.stats.remove(&def.name);
+        } else {
             eng.db.stats.insert(
                 def.name.clone(),
                 TableStats {
@@ -1419,6 +1463,14 @@ pub(crate) fn pg_stats_schema() -> Vec<QCol> {
     pg_stats_schema_v233()
 }
 
+#[allow(dead_code)]
 pub(crate) fn pg_stats_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
     pg_stats_scan_v233(db)
+}
+
+pub(crate) fn pg_stats_scan_with_oids(
+    db: &Database,
+    index_oids: &std::collections::HashMap<String, i64>,
+) -> (Vec<QCol>, Vec<QRow>) {
+    crate::exec::statistic::pg_stats_scan_v233_with_oids(db, Some(index_oids))
 }

@@ -609,6 +609,28 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                 i += 2;
                 continue;
             }
+            // v2.62: `~<~`, `~<=~`, `~>~`, `~>=~` (PG19 text/bpchar
+            // pattern comparisons, gram.y `Op`) lex as single generic
+            // Op tokens; without this `~<~` split into `~` + `<`.
+            if i + 2 < chars.len()
+                && (chars[i + 1] == '<' || chars[i + 1] == '>')
+                && chars[i + 2] == '~'
+            {
+                let op: String = chars[i..i + 3].iter().collect();
+                toks.push(Token::Op(op));
+                i += 3;
+                continue;
+            }
+            if i + 3 < chars.len()
+                && (chars[i + 1] == '<' || chars[i + 1] == '>')
+                && chars[i + 2] == '='
+                && chars[i + 3] == '~'
+            {
+                let op: String = chars[i..i + 4].iter().collect();
+                toks.push(Token::Op(op));
+                i += 4;
+                continue;
+            }
             // v0.68: `~*` lexes as one operator token (PG lexes the
             // multi-char regex operators as single Op tokens); a lone
             // `~` stays the unary bitwise NOT.

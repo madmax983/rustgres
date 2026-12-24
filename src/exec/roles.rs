@@ -3643,7 +3643,17 @@ pub(crate) fn exec_reindex(
                 .db
                 .indexes
                 .get(n)
-                .filter(|i| crate::storage::index_visible(&i.def, ctx.snap, &[ctx.own]));
+                .filter(|i| crate::storage::index_visible(&i.def, ctx.snap, &[ctx.own]))
+                .or_else(|| {
+                    // v2.62: temp indexes live in the per-session
+                    // map (REINDEX INDEX CONCURRENTLY on a temp
+                    // index 42704'd despite the index existing).
+                    eng.db
+                        .temp_indexes
+                        .get(&ctx.session)
+                        .and_then(|m| m.get(n))
+                        .filter(|i| crate::storage::index_visible(&i.def, ctx.snap, &[ctx.own]))
+                });
             let Some(idx) = idx else {
                 return Err(exec_err("42704", format!("index \"{}\" does not exist", n)));
             };
@@ -3715,30 +3725,109 @@ pub(crate) fn exec_reindex(
     // v2.34: PG assigns fresh OIDs to reindexed indexes; bump the
     // per-index generation so catalog::index_oid_map (and every
     // regclass / pg_stat consumer of it) sees new OIDs.
+    // v2.62: comments are keyed by relation OID (obj_comments
+    // "rel:<oid>"); PG keeps the comment across a REINDEX (the
+    // pg_class row persists), so remap the entry to the fresh OID.
+    let bump_with_comment_remap = |eng: &mut Engine, n: &str| {
+        let before = crate::exec::catalog::index_oid_map(&eng.db, ctx.snap, ctx.own, ctx.session);
+        let old = before.get(n).copied();
+        *eng.db.index_oid_gen.entry(n.to_string()).or_insert(0) += 1;
+        if let Some(old) = old {
+            let after =
+                crate::exec::catalog::index_oid_map(&eng.db, ctx.snap, ctx.own, ctx.session);
+            if let Some(new) = after.get(n).copied() {
+                if new != old {
+                    if let Some(c) = eng.db.obj_comments.remove(&format!("rel:{}", old)) {
+                        eng.db.obj_comments.insert(format!("rel:{}", new), c);
+                    }
+                }
+            }
+        }
+    };
     match kind {
         'i' => {
             if let Some(n) = name.as_deref() {
-                *eng.db.index_oid_gen.entry(n.to_string()).or_insert(0) += 1;
+                // v2.62: REINDEX INDEX on a partitioned index
+                // rebuilds its leaf indexes only (PG19 recurses to
+                // the partitions; the partitioned index itself has
+                // no storage and keeps its identity) — bump the
+                // transitive leaf descendants instead.
+                let has_children = eng
+                    .db
+                    .indexes
+                    .values()
+                    .any(|ix| ix.def.parent_index.as_deref() == Some(n));
+                if has_children {
+                    let mut leaves: Vec<String> = Vec::new();
+                    let mut frontier = vec![n.to_string()];
+                    while let Some(p) = frontier.pop() {
+                        let kids: Vec<String> = eng
+                            .db
+                            .indexes
+                            .values()
+                            .filter(|ix| ix.def.parent_index.as_deref() == Some(p.as_str()))
+                            .map(|ix| ix.def.name.clone())
+                            .collect();
+                        if kids.is_empty() {
+                            leaves.push(p);
+                        } else {
+                            frontier.extend(kids);
+                        }
+                    }
+                    for leaf in leaves {
+                        if leaf != n {
+                            bump_with_comment_remap(eng, &leaf);
+                        }
+                    }
+                } else {
+                    bump_with_comment_remap(eng, n);
+                }
             }
         }
         't' => {
             if let Some(n) = name.as_deref() {
+                // v2.62: for a partitioned table, PG19 rebuilds the
+                // indexes of every partition in the tree (the leaf
+                // indexes); the partitioned indexes themselves keep
+                // their identity. Collect the tree's tables, then
+                // bump every index on a non-partitioned member.
+                let mut tree: Vec<String> = vec![n.to_string()];
+                let mut frontier = vec![n.to_string()];
+                while let Some(p) = frontier.pop() {
+                    if let Some(t) = eng.db.find_table(&p, ctx.snap, &ctx.all_xids, ctx.session) {
+                        if let Some(pi) = &t.partition {
+                            for ch in &pi.children {
+                                if !tree.contains(ch) {
+                                    tree.push(ch.clone());
+                                    frontier.push(ch.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 let names: Vec<String> = eng
                     .db
                     .indexes
                     .values()
-                    .filter(|ix| ix.def.table == n)
+                    .filter(|ix| tree.contains(&ix.def.table))
+                    .filter(|ix| {
+                        eng.db
+                            .find_table(&ix.def.table, ctx.snap, &ctx.all_xids, ctx.session)
+                            .is_some_and(|t| {
+                                !t.partition.as_ref().is_some_and(|p| p.is_partitioned)
+                            })
+                    })
                     .map(|ix| ix.def.name.clone())
                     .collect();
                 for n2 in names {
-                    *eng.db.index_oid_gen.entry(n2).or_insert(0) += 1;
+                    bump_with_comment_remap(eng, &n2);
                 }
             }
         }
         'd' => {
             let names: Vec<String> = eng.db.indexes.keys().cloned().collect();
             for n2 in names {
-                *eng.db.index_oid_gen.entry(n2).or_insert(0) += 1;
+                bump_with_comment_remap(eng, &n2);
             }
         }
         _ => {}

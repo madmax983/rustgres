@@ -8002,10 +8002,12 @@ pub(crate) fn alter_rename_constraint(
 /// COMMENT ON CONSTRAINT dispatch arm.
 pub(crate) fn set_obj_comment(db: &mut Database, key: String, comment: Option<&str>) {
     match comment {
-        Some(c) => {
+        // v2.62: PG19 CommentObject: an empty-string comment is
+        // stored as NO comment (obj_description reads NULL).
+        Some(c) if !c.is_empty() => {
             db.obj_comments.insert(key, c.to_string());
         }
-        None => {
+        _ => {
             db.obj_comments.remove(&key);
         }
     }

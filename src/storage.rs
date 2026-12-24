@@ -6588,6 +6588,12 @@ pub struct Database {
     /// (constraint OIDs are positional in this engine's pg_constraint
     /// scan, so they cannot key the store directly).
     pub obj_comments: std::collections::HashMap<String, String>,
+    /// v2.62: per-index-column statistics targets set by
+    /// `ALTER INDEX .. ALTER COLUMN n SET STATISTICS k`, keyed by
+    /// index name (parallel-vec semantics like Table::col_stattarget:
+    /// -1 / absent = default, displayed as NULL attstattarget).
+    /// Runtime-only like obj_comments.
+    pub index_stattargets: std::collections::HashMap<String, Vec<i32>>,
     /// v2.34: CREATE TABLESPACE registry (names only; tablespace
     /// placement is not modeled — SET TABLESPACE validates against
     /// this set plus the built-in pg_default / pg_global).
@@ -7193,6 +7199,7 @@ impl Database {
             pgstat_func: HashMap::default(),
             db_comment: None,
             obj_comments: std::collections::HashMap::new(),
+            index_stattargets: std::collections::HashMap::new(),
             tablespaces: std::collections::HashSet::new(),
             index_oid_gen: HashMap::default(),
             ext_stats: Vec::new(),

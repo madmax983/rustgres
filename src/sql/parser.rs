@@ -14122,6 +14122,10 @@ impl Parser {
                         | "?-|"
                         | "?-"
                         | "~="
+                        | "~<~"
+                        | "~<=~"
+                        | "~>~"
+                        | "~>=~"
                         | "<<|"
                         | "&<|"
                         | "|>>"
@@ -25631,6 +25635,10 @@ pub(crate) fn coltype_by_name(name: &str) -> Result<ColType, String> {
         "lseg" => ColType::Lseg,       // v2.58
         "path" => ColType::PathGeo,    // v2.58
         "line" => ColType::Line,       // v2.58
+        // v2.62: `name` (pg_type oid 19) in signature positions —
+        // RETURNS TABLE (relname name, ...) hit 42704 at call time
+        // when rows actually flowed through the coercion.
+        "name" => ColType::Name,
         o => return Err(format!("bad column type {}", o)),
     })
 }

@@ -255,7 +255,16 @@ pub(crate) fn pg_class_scan(
                 }),
             ];
             cells.extend(rel_stats_cells(db, &d.name, kind_byte));
-            cells.push(Value::Int(oids.get(&d.name).copied().unwrap_or(0)));
+            // v2.62: a partitioned index (relkind 'I') has no
+            // storage of its own in PG19 — relfilenode is 0 (the
+            // create_index compare_relfilenode_part expectations
+            // pin this: 'I' rows read "unchanged" across a REINDEX
+            // while the rebuilt leaves read "changed").
+            cells.push(Value::Int(if kind_byte == b'I' {
+                0
+            } else {
+                oids.get(&d.name).copied().unwrap_or(0)
+            }));
             // v2.54: relpersistence — this session's temp indexes
             // report 't', everything else 'p'.
             cells.push(Value::SingleChar(
@@ -389,6 +398,9 @@ pub(crate) fn pg_attribute_schema() -> Vec<QCol> {
         // v2.56: attgenerated ('' / 's' stored / 'v' virtual),
         // appended at the end like the v2.27+ columns.
         ("attgenerated", ColType::Text),
+        // v2.62: attstattarget (PG19 int2, BKI_FORCE_NULL: NULL =
+        // no explicit statistics target), appended like the rest.
+        ("attstattarget", ColType::SmallInt),
     ]
     .into_iter()
     .map(|(n, ty)| QCol {
@@ -441,6 +453,8 @@ pub(crate) fn pg_attribute_scan(
                         // v2.56: attgenerated — catalog columns
                         // are never generated.
                         Value::text(""),
+                        // v2.62: attstattarget — never set here.
+                        Value::Null,
                     ]),
                     prov: Vec::new(),
                 });
@@ -488,9 +502,62 @@ pub(crate) fn pg_attribute_scan(
                         Some((_, false)) => "v",
                         None => "",
                     }),
+                    // v2.62: attstattarget (-1 sentinel = NULL).
+                    match t.col_stattarget_at(i) {
+                        -1 => Value::Null,
+                        v => Value::Int(v as i64),
+                    },
                 ]),
                 prov: Vec::new(),
             });
+        }
+    }
+    // v2.62: attribute rows for indexes (PG19 pg_attribute covers
+    // every pg_class row): one row per key column (expression keys
+    // are named "?column?") plus INCLUDE columns, attrelid = the
+    // index's synthetic OID from the shared index_oid_map.
+    {
+        let defs = visible_index_defs(db, snap, own, session);
+        let oids = index_oid_map_from(db, &defs);
+        for d in &defs {
+            let Some(&roid) = oids.get(&d.name) else {
+                continue;
+            };
+            let targets = db.index_stattargets.get(&d.name);
+            let mut push_attr = |attname: String, attnum: i64, target: Option<i32>| {
+                rows.push(QRow {
+                    cells: Row::new(vec![
+                        Value::Int(roid),
+                        Value::text(attname),
+                        Value::Int(attnum),
+                        Value::Bool(true),
+                        Value::Int(0),
+                        Value::text(""),
+                        Value::Bool(false),
+                        Value::text(""),
+                        match target {
+                            Some(v) if v >= 0 => Value::Int(v as i64),
+                            _ => Value::Null,
+                        },
+                    ]),
+                    prov: Vec::new(),
+                });
+            };
+            for (i, cn) in d.col_names.iter().enumerate() {
+                let is_expr = d.exprs.get(i).cloned().flatten().is_some();
+                push_attr(
+                    if is_expr {
+                        "?column?".to_string()
+                    } else {
+                        cn.clone()
+                    },
+                    i as i64 + 1,
+                    targets.and_then(|v| v.get(i).copied()),
+                );
+            }
+            for (j, inc) in d.include_names.iter().enumerate() {
+                push_attr(inc.clone(), (d.col_names.len() + j + 1) as i64, None);
+            }
         }
     }
     (schema, rows)
@@ -840,11 +907,214 @@ pub(crate) fn pg_index_scan(
     (schema, rows)
 }
 
+/// v2.62: ruleutils-style deparse of a stored index expression /
+/// predicate source (PG19 ruleutils.c get_rule_expr, non-pretty).
+/// The stored source text is parsed back to an AST and re-rendered
+/// with PG's parenthesization: casts render `(arg)::type`,
+/// CollateExpr renders `(arg COLLATE "name")`, operator expressions
+/// self-parenthesize, and a string literal compared against a
+/// text-typed side renders with a `::text` suffix (get_const_expr).
+/// `coltypes` (the indexed table's columns) lets an identity cast
+/// (e.g. `c2::text` after c2 was altered TO text — PG recreates the
+/// index without the cast) drop out. Returns None when the source
+/// does not parse or hits an unhandled node shape; callers then
+/// fall back to the stored source text.
+fn deparse_index_expr(e: &Expr, coltypes: &[(String, ColType)]) -> Option<String> {
+    fn lit_text(l: &Literal) -> Option<String> {
+        Some(match l {
+            Literal::Int(i) => i.to_string(),
+            Literal::BigInt(i) => i.to_string(),
+            Literal::SmallInt(i) => i.to_string(),
+            Literal::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Literal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Literal::Float(f) => {
+                if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e15 {
+                    format!("{:.1}", f)
+                } else {
+                    format!("{}", f)
+                }
+            }
+            Literal::Decimal(s) => s.clone(),
+            _ => return None,
+        })
+    }
+    fn is_text_side(e: &Expr, coltypes: &[(String, ColType)]) -> bool {
+        match e {
+            Expr::Cast { to, .. } => matches!(to, ColType::Text | ColType::Varchar(_)),
+            Expr::CastNamed { name, .. } => {
+                name.eq_ignore_ascii_case("text") || name.eq_ignore_ascii_case("varchar")
+            }
+            Expr::Collate { expr, .. } => is_text_side(expr, coltypes),
+            Expr::Column { name, .. } => coltypes
+                .iter()
+                .find(|(n, _)| n == name)
+                .is_some_and(|(_, t)| matches!(t, ColType::Text | ColType::Varchar(_))),
+            _ => false,
+        }
+    }
+    fn dep(e: &Expr, coltypes: &[(String, ColType)]) -> Option<String> {
+        Some(match e {
+            Expr::Column { name, .. } => name.clone(),
+            Expr::Literal(l) => lit_text(l)?,
+            Expr::Cast { expr, to, .. } => {
+                // Identity cast on a column already of the target
+                // type: PG's recreated index drops it.
+                if let Expr::Column { name, .. } = &**expr {
+                    if coltypes
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .is_some_and(|(_, t)| t == to)
+                    {
+                        return dep(expr, coltypes);
+                    }
+                }
+                let inner = dep(expr, coltypes)?;
+                if matches!(&**expr, Expr::Func { .. }) {
+                    format!("{}::{}", inner, to.sql_name())
+                } else {
+                    format!("({})::{}", inner, to.sql_name())
+                }
+            }
+            Expr::CastNamed { expr, name } => {
+                if let Expr::Column { name: cn, .. } = &**expr {
+                    if coltypes
+                        .iter()
+                        .find(|(n, _)| n == cn)
+                        .is_some_and(|(_, t)| t.sql_name() == name.to_lowercase())
+                    {
+                        return dep(expr, coltypes);
+                    }
+                }
+                let inner = dep(expr, coltypes)?;
+                if matches!(&**expr, Expr::Func { .. }) {
+                    format!("{}::{}", inner, name.to_lowercase())
+                } else {
+                    format!("({})::{}", inner, name.to_lowercase())
+                }
+            }
+            Expr::Collate { expr, name } => {
+                format!("({} COLLATE \"{}\")", dep(expr, coltypes)?, name)
+            }
+            Expr::Arith { op, left, right } => {
+                let sym = match op {
+                    ArithOp::Add => "+",
+                    ArithOp::Sub => "-",
+                    ArithOp::Mul => "*",
+                    ArithOp::Div => "/",
+                    ArithOp::Mod => "%",
+                    ArithOp::Pow => "^",
+                    ArithOp::BitAnd => "&",
+                    ArithOp::BitOr => "|",
+                    ArithOp::BitXor => "#",
+                    ArithOp::Shl => "<<",
+                    ArithOp::Shr => ">>",
+                };
+                format!(
+                    "({} {} {})",
+                    dep(left, coltypes)?,
+                    sym,
+                    dep(right, coltypes)?
+                )
+            }
+            Expr::Cmp { op, left, right } => {
+                let sym = match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Ne => "<>",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                    CmpOp::ImageEq => "*=",
+                };
+                // get_const_expr: a bare string literal compared
+                // against a text-typed side renders as 'x'::text.
+                let side = |e: &Expr, other: &Expr| -> Option<String> {
+                    if let Expr::Literal(Literal::Text(s)) = e {
+                        if is_text_side(other, coltypes) {
+                            return Some(format!("'{}'::text", s.replace('\'', "''")));
+                        }
+                    }
+                    dep(e, coltypes)
+                };
+                format!("({} {} {})", side(left, right)?, sym, side(right, left)?)
+            }
+            Expr::Concat(l, r) => {
+                format!("({} || {})", dep(l, coltypes)?, dep(r, coltypes)?)
+            }
+            Expr::Func { name, args } => {
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    parts.push(dep(a, coltypes)?);
+                }
+                format!("{}({})", name, parts.join(", "))
+            }
+            Expr::Neg(inner) => format!("(-{})", dep(inner, coltypes)?),
+            Expr::And(l, r) => {
+                format!("({} AND {})", dep(l, coltypes)?, dep(r, coltypes)?)
+            }
+            Expr::Or(l, r) => {
+                format!("({} OR {})", dep(l, coltypes)?, dep(r, coltypes)?)
+            }
+            Expr::Not(inner) => format!("(NOT {})", dep(inner, coltypes)?),
+            Expr::IsNull { expr, neg } => {
+                format!(
+                    "{} IS {}NULL",
+                    dep(expr, coltypes)?,
+                    if *neg { "NOT " } else { "" }
+                )
+            }
+            _ => return None,
+        })
+    }
+    dep(e, coltypes)
+}
+
 /// v2.29: pg_get_indexdef rendering (PG19 ruleutils.c
 /// pg_get_indexdef_worker, non-pretty): one key element's text.
+#[allow(dead_code)]
 pub(crate) fn index_elem_text(d: &IndexDef, i: usize) -> String {
+    index_elem_text_typed(d, i, &[])
+}
+
+pub(crate) fn index_elem_text_typed(
+    d: &IndexDef,
+    i: usize,
+    coltypes: &[(String, ColType)],
+) -> String {
     let mut s = if let Some(e) = d.exprs.get(i).cloned().flatten() {
-        format!("({})", e)
+        // v2.62: deparse like ruleutils. A top-level COLLATE in the
+        // stored source is the element's indcollation in PG's tree:
+        // the worker prints the deparsed inner expression in parens
+        // and appends ` COLLATE "name"` itself.
+        match crate::sql::parse_expr_str(&e).ok().and_then(|ast| {
+            if let Expr::Collate { expr, name } = &ast {
+                deparse_index_expr(expr, coltypes).map(|inner| {
+                    let wrapped = if matches!(&**expr, Expr::Func { .. }) {
+                        inner.clone()
+                    } else {
+                        format!("({})", inner)
+                    };
+                    format!("{} COLLATE \"{}\"", wrapped, name)
+                })
+            } else {
+                deparse_index_expr(&ast, coltypes).map(|inner| {
+                    let wrapped = if matches!(ast, Expr::Func { .. }) {
+                        inner
+                    } else {
+                        format!("({})", inner)
+                    };
+                    // The element collation may ride in
+                    // IndexDef.collates instead of the source.
+                    match d.collates.get(i).cloned().flatten() {
+                        Some(c) => format!("{} COLLATE \"{}\"", wrapped, c),
+                        None => wrapped,
+                    }
+                })
+            }
+        }) {
+            Some(t) => t,
+            None => format!("({})", e),
+        }
     } else {
         d.col_names.get(i).cloned().unwrap_or_default()
     };
@@ -869,7 +1139,16 @@ pub(crate) fn index_elem_text(d: &IndexDef, i: usize) -> String {
 /// pg_get_indexdef / pg_indexes.indexdef rendering). `partitioned`
 /// is whether the indexed table is a partitioned parent (PG renders
 /// ON ONLY for partitioned indexes).
+#[allow(dead_code)]
 pub(crate) fn indexdef_text(d: &IndexDef, partitioned: bool) -> String {
+    indexdef_text_typed(d, partitioned, &[])
+}
+
+pub(crate) fn indexdef_text_typed(
+    d: &IndexDef,
+    partitioned: bool,
+    coltypes: &[(String, ColType)],
+) -> String {
     let mut s = String::from("CREATE ");
     if d.unique {
         s.push_str("UNIQUE ");
@@ -887,9 +1166,16 @@ pub(crate) fn indexdef_text(d: &IndexDef, partitioned: bool) -> String {
     } else {
         s.push_str(" USING btree (");
     }
-    let elems: Vec<String> = (0..d.cols.len()).map(|i| index_elem_text(d, i)).collect();
+    let elems: Vec<String> = (0..d.cols.len())
+        .map(|i| index_elem_text_typed(d, i, coltypes))
+        .collect();
     s.push_str(&elems.join(", "));
     s.push(')');
+    // v2.62: PG19 pg_get_indexdef_worker prints NULLS NOT DISTINCT
+    // right after the key list (before INCLUDE / WHERE).
+    if d.unique && d.nulls_not_distinct {
+        s.push_str(" NULLS NOT DISTINCT");
+    }
     if !d.include_names.is_empty() {
         s.push_str(" INCLUDE (");
         s.push_str(&d.include_names.join(", "));
@@ -897,7 +1183,12 @@ pub(crate) fn indexdef_text(d: &IndexDef, partitioned: bool) -> String {
     }
     if let Some(p) = &d.predicate {
         s.push_str(" WHERE ");
-        s.push_str(p);
+        // v2.62: deparse the predicate like ruleutils; fall back
+        // to the stored source when it does not deparse.
+        let rendered = crate::sql::parse_expr_str(p)
+            .ok()
+            .and_then(|ast| deparse_index_expr(&ast, coltypes));
+        s.push_str(rendered.as_deref().unwrap_or(p));
     }
     s
 }
@@ -949,7 +1240,7 @@ pub(crate) fn pg_indexes_scan(
                 Value::text(d.name.rsplit('.').next().unwrap_or(d.name.as_str())),
                 // reltablespace 0 in this engine -> LEFT JOIN miss.
                 Value::Null,
-                Value::text(indexdef_text(d, partitioned)),
+                Value::text(indexdef_text_typed(d, partitioned, &t.columns)),
             ]),
             prov: Vec::new(),
         });

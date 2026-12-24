@@ -112,15 +112,21 @@ def main():
         check("order asc", e is None and r == [["1"], ["2"], ["3"]], f"{r} {e}")
         r, e, t = c.q("select a from idx88 order by a desc")
         check("order desc", e is None and r == [["3"], ["2"], ["1"]], f"{r} {e}")
-        # --- expression index: catalog-only ---
+        # --- expression index ---
         r, e, t = c.q("create unique index idx88_fn on idx88 ((a * a))")
         check("expr index", e is None and t == "CREATE INDEX", f"{e} {t}")
-        # DML must not panic and must not enforce the catalog-only index.
+        # v2.62: a UNIQUE expression index is enforced like PG19 —
+        # (2, 9) collides with the existing a=2 row under (a * a).
+        # (The pre-v2.62 check asserted the old catalog-only
+        # no-enforcement behavior, which contradicts PG19 and the
+        # vendored create_index suite's func_index_heap section.)
         r, e, t = c.q("insert into idx88 values (2, 9)")
-        check("insert with expr idx", e is None, f"{e}")
+        check("insert with expr idx 23505", e is not None and "23505" in e, f"{e}")
+        r, e, t = c.q("insert into idx88 values (4, 9)")
+        check("insert with expr idx ok", e is None, f"{e}")
         r, e, t = c.q("update idx88 set b = 7 where a = 1")
         check("update with expr idx", e is None, f"{e}")
-        r, e, t = c.q("delete from idx88 where a = 2 and b = 9")
+        r, e, t = c.q("delete from idx88 where a = 4 and b = 9")
         check("delete with expr idx", e is None, f"{e}")
         # --- partial index: catalog-only ---
         r, e, t = c.q("create index idx88_part on idx88 (b) where b > 1")
