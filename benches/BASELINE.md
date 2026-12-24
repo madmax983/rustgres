@@ -2,6 +2,145 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: tsquery `@>`/`<@` re-parses its literal operand and deep-clones its tree on every row — fix — 2026-12-22
+
+### Workload
+
+The v2.60 tsquery containment operators (`@>`/`<@`, PG's `tsq_mcontains`,
+`src/exec/tsearch.rs` `eval_ts_op`'s `JsonOp::Contains`/`ContainedBy`
+arm) had never been profiled. New harness `benches/profile_tsquery_contains.py`
+(committed separately with baseline numbers in `fcc547c`): a
+`saved_queries` table holding a stored `tsquery` column per row (PG's
+documented way to persist a user's saved search/alert terms), checked
+with the textbook superset/subset test
+
+```sql
+SELECT count(*) FROM saved_queries WHERE q <@ '<broad topic>'::tsquery
+```
+
+-- "which of my saved alerts are already covered by this broader
+topic" -- over 20 rounds of a rotating broad-topic literal, driven
+through the real wire protocol / public SQL entry point.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_tsquery_contains.py --tool callgrind --sizes --queries 20
+python3 benches/profile_tsquery_contains.py --tool callgrind --rows 4000 --queries 20 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out | grep -E "eval_cast|eval_ts_op"
+python3 benches/profile_tsquery_contains.py --tool dhat --rows 4000 --queries 20
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), baseline commit, `--sizes` (queries=20): rows=500
+Ir=702,700,515; rows=1000 Ir=1,395,857,376; rows=2000
+Ir=2,785,367,554; rows=4000 Ir=5,585,835,772 -- linear in rows, no
+quadratic shape to chase.
+
+`callgrind_annotate --inclusive=yes --auto=no` on the kept rows=4000
+queries=20 baseline log: `src/exec/cast.rs::eval_cast` (the
+`'<literal>'::tsquery` cast feeding the WHERE clause's right operand)
+is **39.16%** of program totals -- far above the 5% floor -- almost
+entirely spent inside `TsqParser::parse_operand`/`parse_and`/
+`parse_phrase`/`cleanup_stopwords` (the tsquery lexer/parser) and
+`malloc`/`free`. A second, separate cost: `core::ptr::drop_glue::<TsQueryNode>`
+is **39.05%** of program totals (overlapping the eval_cast tree, not
+additive) -- the drop side of a deep clone.
+
+dhat (rows=4000 queries=20): total_bytes=178,173,491
+total_allocations=6,434,550. The two largest allocation-count sites
+(100,000 + 100,000 blocks, `TsqParser::parse_and`'s
+`Box::new::<TsQueryNode>`) are the per-row re-parse; the next two
+(75,000 + 75,000 blocks, `Box<TsQueryNode> as Clone>::clone`) are a
+separate per-row deep clone.
+
+### Hypothesis
+
+Two related mechanisms, found in the same profile:
+
+1. `'<literal>'::tsquery` is, for the overwhelmingly common case, a
+   literal in the query text -- identical across every row of a table
+   scan (only the other operand, here the stored `tsquery` column,
+   varies per row). But `eval_cast`'s `ColType::TsQuery` arm called
+   bare `parse_tsquery`, re-tokenizing and rebuilding the whole
+   operand tree from scratch on every row, exactly the "literal
+   re-parsed from scratch on every row" shape already fixed for
+   `compile_xpath`/`compile_opts`/`to_char` et al. Caching the parse
+   result keyed on the literal text (same thread-local, bounded,
+   clear-on-overflow shape as `xml::XPATH_CACHE`/`regex::REGEX_CACHE`)
+   turns a repeat cast into an `Arc` refcount bump.
+2. `eval_ts_op`'s `JsonOp::Contains`/`ContainedBy` arm only ever reads
+   its operands through a shared reference afterward
+   (`tsquery_mcontains` just walks the tree to collect operand
+   strings), so its `coerce` closure's `Value::TsQuery(q) =>
+   (**q).clone()` -- a full deep clone of the tree out of the
+   already-shared `Arc` -- is unnecessary; cloning the `Arc` itself
+   (a refcount bump) is enough, and removes the clone+drop cost on
+   both the varying column operand and the (now-cached) literal
+   operand, every row.
+
+### Change
+
+`src/exec/tsearch.rs`: added `parse_tsquery_cached`, a thread-local
+`HashMap<String, Arc<TsQueryVal>>` cache (cap 64, clear-on-overflow)
+around `parse_tsquery`, following `compile_xpath_cached`'s shape
+exactly -- only successful parses are cached, so an invalid tsquery
+still re-reports the same error every call. `eval_ts_op`'s
+`JsonOp::Contains`/`ContainedBy` `coerce` closure now returns
+`Option<Arc<TsQueryVal>>`: the `Value::TsQuery` arm does
+`Arc::clone(q)` instead of `(**q).clone()`, and the `Text`/`BpChar`
+arm calls `parse_tsquery_cached` instead of bare `parse_tsquery`.
+`src/exec/cast.rs`: the `ColType::TsQuery` cast's `Text`/`BpChar` arm
+calls `parse_tsquery_cached` and constructs `Value::TsQuery` directly
+from the cached `Arc`, instead of `parse_tsquery(t).map(Value::tsquery)`
+(which always allocated a fresh `Arc`). Behavior is unchanged --
+`parse_tsquery_cached` is a pure function of its input text, byte-for-byte
+identical to a fresh `parse_tsquery` call, and the containment result
+only ever depends on the trees' contents, not their identity.
+
+All 1692 tests pass unchanged. `cargo clippy --all-targets
+--all-features -- -D warnings`: identical 1867 pre-existing findings
+before and after (verified via `git stash`), none in the changed
+lines. `cargo fmt --all` clean.
+
+### Measurement
+
+Callgrind (`Ir`), same harness as the baseline:
+
+| rows | queries | base Ir | after Ir | delta |
+|---|---|---|---|---|
+| 500 | 20 | 702,700,515 | 321,842,365 | **-54.20%** |
+| 1000 | 20 | 1,395,857,376 | 635,548,482 | **-54.47%** |
+| 2000 | 20 | 2,785,367,554 | 1,262,697,072 | **-54.67%** |
+| 4000 | 20 | 5,585,835,772 | 2,534,432,753 | **-54.63%** |
+
+`callgrind_annotate --inclusive=yes --auto=no` on the rows=4000
+queries=20 after log: `eval_cast`'s inclusive share drops from 39.16%
+to **15.52%** of (now smaller) program totals.
+
+dhat (rows=4000 queries=20):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 178,173,491 | 75,058,443 | **-57.88%** |
+| total allocations (blocks) | 6,434,550 | 1,358,529 | **-78.89%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 39.16% of the
+profile) and the dhat allocation-count delta (floor: >=10%) clear the
+impact floor independently.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_tsquery_contains.py --tool callgrind --rows 4000 --queries 20
+python3 benches/profile_tsquery_contains.py --tool callgrind --sizes --queries 20
+python3 benches/profile_tsquery_contains.py --tool dhat --rows 4000 --queries 20
+```
+
 ## Bolt: `read_bounded`'s scratch chunk zero-fills the full 64 KiB cap on a thread's first (usually tiny) message — fix — 2026-12-14
 
 ### Workload
