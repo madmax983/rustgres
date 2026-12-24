@@ -199,33 +199,35 @@ pub(crate) enum TableRef {
 
 /// Resolve a table argument (name text or OID) for has_table_privilege.
 /// Name-miss is 42P01; OID-miss is None (caller returns NULL).
-pub(crate) fn resolve_table_arg(q: &Q, v: &Value) -> Result<Option<TableRef>, ExecError> {
+///
+/// Also returns the already-looked-up `&Table` when the ref resolves to
+/// a real table, so callers that need both the `TableRef` (to dispatch
+/// has_*_privilege's catalog-vs-real-table handling) and the table's
+/// columns/ACL (to compute the actual privilege bits) don't re-run
+/// `find_table` — a second linear scan + search-path allocation — for
+/// a name that cannot have changed since this call.
+pub(crate) fn resolve_table_arg<'a>(
+    q: &'a Q,
+    v: &Value,
+) -> Result<Option<(TableRef, Option<&'a Table>)>, ExecError> {
     match v {
         Value::Null => Ok(None),
         Value::Text(s) | Value::BpChar(s) => {
             let raw = s.to_string();
             let name = raw.rsplit('.').next().unwrap_or(&raw).to_string();
-            if q.eng
-                .db
-                .find_table(&raw, q.snap, &q.all_xids, q.session)
-                .is_some()
-            {
-                return Ok(Some(TableRef::Real(raw)));
+            if let Some(t) = q.eng.db.find_table(&raw, q.snap, &q.all_xids, q.session) {
+                return Ok(Some((TableRef::Real(raw), Some(t))));
             }
-            if q.eng
-                .db
-                .find_table(&name, q.snap, &q.all_xids, q.session)
-                .is_some()
-            {
-                return Ok(Some(TableRef::Real(name)));
+            if let Some(t) = q.eng.db.find_table(&name, q.snap, &q.all_xids, q.session) {
+                return Ok(Some((TableRef::Real(name), Some(t))));
             }
             if q.eng.db.find_view(&raw, q.snap, q.own).is_some()
                 || q.eng.db.find_view(&name, q.snap, q.own).is_some()
             {
-                return Ok(Some(TableRef::Catalog(format!("view:{}", name))));
+                return Ok(Some((TableRef::Catalog(format!("view:{}", name)), None)));
             }
             if is_catalog_relation(&name) {
-                return Ok(Some(TableRef::Catalog(name)));
+                return Ok(Some((TableRef::Catalog(name), None)));
             }
             Err(exec_err(
                 "42P01",
@@ -235,15 +237,15 @@ pub(crate) fn resolve_table_arg(q: &Q, v: &Value) -> Result<Option<TableRef>, Ex
         Value::Int(i) | Value::BigInt(i) => {
             let oid = *i as u32;
             for (n, vs) in &q.eng.db.tables {
-                if vs
+                if let Some(t) = vs
                     .iter()
-                    .any(|t| t.oid == oid && crate::storage::table_visible(t, q.snap, &q.all_xids))
+                    .find(|t| t.oid == oid && crate::storage::table_visible(t, q.snap, &q.all_xids))
                 {
-                    return Ok(Some(TableRef::Real(n.clone())));
+                    return Ok(Some((TableRef::Real(n.clone()), Some(t))));
                 }
             }
             if oid == 1259 {
-                return Ok(Some(TableRef::Catalog("pg_class".to_string())));
+                return Ok(Some((TableRef::Catalog("pg_class".to_string()), None)));
             }
             // v1.96: well-known catalog oids (mirrors pg_class_scan).
             let cat = match oid {
@@ -258,7 +260,7 @@ pub(crate) fn resolve_table_arg(q: &Q, v: &Value) -> Result<Option<TableRef>, Ex
                 _ => None,
             };
             if let Some(c) = cat {
-                return Ok(Some(TableRef::Catalog(c.to_string())));
+                return Ok(Some((TableRef::Catalog(c.to_string()), None)));
             }
             Ok(None)
         }
@@ -470,10 +472,18 @@ pub(crate) fn catalog_column_names(q: &Q, name: &str) -> Option<Vec<String>> {
 }
 
 /// Effective table privilege bits for `role` on a resolved table ref.
-pub(crate) fn table_privs_for(q: &Q, role: &str, tref: &TableRef) -> u32 {
+/// `real_table` is the `&Table` [`resolve_table_arg`] already looked up
+/// for a `TableRef::Real` — passed through so this doesn't re-run
+/// `find_table` for the same (constant, within one call) name.
+pub(crate) fn table_privs_for(
+    q: &Q,
+    role: &str,
+    tref: &TableRef,
+    real_table: Option<&Table>,
+) -> u32 {
     match tref {
-        TableRef::Real(name) => {
-            if let Some(t) = q.eng.db.find_table(name, q.snap, &q.all_xids, q.session) {
+        TableRef::Real(_) => {
+            if let Some(t) = real_table {
                 let closure = crate::storage::role_closure(&q.eng.db, role, q.snap, q.own);
                 crate::storage::table_privs_in(&q.eng.db, role, t, &closure, q.snap, q.own)
             } else {
@@ -675,11 +685,11 @@ fn eval_priv_func_inner(
             };
             let priv_s = str_of(priv_v).unwrap_or_default();
             let (bits, go) = parse_table_priv_spec(&priv_s)?;
-            let tref = resolve_table_arg(q, tab_v)?;
-            let Some(tref) = tref else {
+            let resolved = resolve_table_arg(q, tab_v)?;
+            let Some((tref, real_table)) = resolved else {
                 return Ok(Value::Null);
             };
-            let have = table_privs_for(q, &role, &tref);
+            let have = table_privs_for(q, &role, &tref, real_table);
             if have & bits == bits {
                 return Ok(Value::Bool(true));
             }
@@ -687,16 +697,14 @@ fn eval_priv_func_inner(
                 return Ok(Value::Bool(false));
             }
             // Any single column carrying all requested bits.
-            if let TableRef::Real(tname) = &tref {
-                if let Some(t) = q.eng.db.find_table(tname, q.snap, &q.all_xids, q.session) {
-                    let closure = crate::storage::role_closure(&q.eng.db, &role, q.snap, q.own);
-                    for (cn, _) in &t.columns {
-                        let ch = crate::storage::column_privs_in(
-                            &q.eng.db, &role, t, cn, &closure, q.snap, q.own,
-                        );
-                        if ch & bits == bits {
-                            return Ok(Value::Bool(true));
-                        }
+            if let (TableRef::Real(_), Some(t)) = (&tref, real_table) {
+                let closure = crate::storage::role_closure(&q.eng.db, &role, q.snap, q.own);
+                for (cn, _) in &t.columns {
+                    let ch = crate::storage::column_privs_in(
+                        &q.eng.db, &role, t, cn, &closure, q.snap, q.own,
+                    );
+                    if ch & bits == bits {
+                        return Ok(Value::Bool(true));
                     }
                 }
             }
@@ -1049,39 +1057,32 @@ fn has_table_privilege(q: &mut Q, vals: &[Value]) -> Result<Value, ExecError> {
     };
     let priv_s = str_of(priv_v).unwrap_or_default();
     let (bits, go) = parse_table_priv_spec(&priv_s)?;
-    let tref = resolve_table_arg(q, tab_v)?;
-    let Some(tref) = tref else {
+    let resolved = resolve_table_arg(q, tab_v)?;
+    let Some((tref, real_table)) = resolved else {
         return Ok(Value::Null);
     };
-    let mut have = table_privs_for(q, &role, &tref);
+    let mut have = table_privs_for(q, &role, &tref, real_table);
     // v1.96 finishing pass: PG19 pg_class_aclmask_ext falls
     // through to the per-column ACLs for bits the table ACL does
     // not grant — a column-level grant makes the table-level
     // has_*_privilege true (ACLMASK_ANY per bit).
     if have & bits != bits {
-        if let TableRef::Real(n) = &tref {
-            if let Some(t) = q
-                .eng
-                .db
-                .find_table(n, q.snap, &q.all_xids, q.session)
-                .cloned()
-            {
-                let closure = crate::storage::role_closure(&q.eng.db, &role, q.snap, q.own);
-                for (cname, _) in &t.columns {
-                    have |= crate::storage::column_privs_in(
-                        &q.eng.db, &role, &t, cname, &closure, q.snap, q.own,
-                    );
-                }
+        if let Some(t) = real_table {
+            let closure = crate::storage::role_closure(&q.eng.db, &role, q.snap, q.own);
+            for (cname, _) in &t.columns {
+                have |= crate::storage::column_privs_in(
+                    &q.eng.db, &role, t, cname, &closure, q.snap, q.own,
+                );
             }
         }
     }
     if go {
-        let gobits = match &tref {
-            TableRef::Real(n) => match q.eng.db.find_table(n, q.snap, &q.all_xids, q.session) {
-                Some(t) => grant_option_bits(&q.eng.db, &role, &t.owner, &t.acl, q.snap, q.own),
-                None => 0,
-            },
-            TableRef::Catalog(_) => {
+        let gobits = match (&tref, real_table) {
+            (TableRef::Real(_), Some(t)) => {
+                grant_option_bits(&q.eng.db, &role, &t.owner, &t.acl, q.snap, q.own)
+            }
+            (TableRef::Real(_), None) => 0,
+            (TableRef::Catalog(_), _) => {
                 if role == "postgres" {
                     u32::MAX
                 } else {
@@ -1123,8 +1124,8 @@ fn has_column_privilege(q: &mut Q, vals: &[Value]) -> Result<Value, ExecError> {
     let priv_s = str_of(priv_v).unwrap_or_default();
     let (bits, go) = parse_table_priv_spec(&priv_s)?;
     // Table by OID -> NULL on miss; by name -> 42P01 on miss.
-    let tref = resolve_table_arg(q, tab_v)?;
-    let Some(tref) = tref else {
+    let resolved = resolve_table_arg(q, tab_v)?;
+    let Some((tref, real_table)) = resolved else {
         return Ok(Value::Null);
     };
     // v1.96: catalog relations — validate the column against the
@@ -1172,12 +1173,7 @@ fn has_column_privilege(q: &mut Q, vals: &[Value]) -> Result<Value, ExecError> {
     let TableRef::Real(tname) = tref else {
         return Ok(Value::Bool(false));
     };
-    let t = q
-        .eng
-        .db
-        .find_table(&tname, q.snap, &q.all_xids, q.session)
-        .cloned();
-    let Some(t) = t else {
+    let Some(t) = real_table.cloned() else {
         return Ok(Value::Bool(false));
     };
     // Column by name or attnum.
