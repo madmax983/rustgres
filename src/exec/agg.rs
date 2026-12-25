@@ -2275,6 +2275,39 @@ pub(crate) fn eval_grouped(
             eval_is_bool(&v, *neg, *val)
         }
         Expr::Func { name, args } => {
+            // v2.63: a call whose arguments contain no aggregate at
+            // this level may still need the engine (set_config,
+            // current_setting, row_security_active, the pg_get_*
+            // family, zero-arg current_user/session_user, ...). The
+            // value-only dispatch below 42883s all of those when they
+            // sit beside an aggregate (`set_config(...) || string_agg
+            // (...)`, `current_user || max(...)`). PG evaluates such
+            // calls once per group with the group's representative
+            // row, which is exactly eval_expr over the chained scopes.
+            let bare_name = name.rsplit('.').next().unwrap_or(name.as_str());
+            if !crate::exec::cte::contains_agg(e)
+                && matches!(
+                    bare_name,
+                    "set_config"
+                        | "current_setting"
+                        | "current_user"
+                        | "current_role"
+                        | "session_user"
+                        | "user"
+                        | "current_catalog"
+                        | "current_database"
+                        | "row_security_active"
+                )
+            {
+                let gsc = Scope {
+                    schema: gscope.schema,
+                    row: gscope.row,
+                    prov: gscope.prov,
+                };
+                let mut chained: Vec<Scope> = outer.to_vec();
+                chained.push(gsc);
+                return eval_expr(q, &chained, e);
+            }
             // v1.27: PG19 ProjectSet-over-Agg — an SRF call collected
             // for fan-out evaluates to its current row's value.
             // `project_group_expanded` sets `q.srf_vals` per fanned row;

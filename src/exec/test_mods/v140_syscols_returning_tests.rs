@@ -59,16 +59,17 @@ fn insert_returning_syscols() {
         "insert into t140 values (1),(2) returning a, tableoid, xmin, xmax, ctid, cmin, cmax;",
     );
     assert_eq!(rows.len(), 2);
-    // a, tableoid>0, xmin=9 (write xid), xmax=0, ctid=(0,0)/(0,1),
+    // a, tableoid>0, xmin=9 (write xid), xmax=0, ctid=(0,1)/(0,2)
+    // (v2.63: PG offset numbers start at FirstOffsetNumber=1),
     // cmin=0, cmax=0.
     assert_eq!(rows[0][0], "1");
     assert!(rows[0][1].parse::<u32>().unwrap() > 0);
     assert_eq!(rows[0][2], "9");
     assert_eq!(rows[0][3], "0");
-    assert_eq!(rows[0][4], "(0,0)");
+    assert_eq!(rows[0][4], "(0,1)");
     assert_eq!(rows[0][5], "0");
     assert_eq!(rows[0][6], "0");
-    assert_eq!(rows[1][4], "(0,1)");
+    assert_eq!(rows[1][4], "(0,2)");
 }
 
 #[test]
@@ -86,8 +87,9 @@ fn update_returning_syscols_new_version() {
     // PG evaluates UPDATE RETURNING against the NEW version.
     assert_eq!(rows[0][2], "9");
     assert_eq!(rows[0][3], "0");
-    // New version appended after the two inserts: position (0,2).
-    assert_eq!(rows[0][4], "(0,2)");
+    // New version appended after the two inserts: position (0,3)
+    // (1-based offset, v2.63).
+    assert_eq!(rows[0][4], "(0,3)");
 }
 
 #[test]
@@ -105,7 +107,9 @@ fn delete_returning_syscols_old_version() {
     // xmax is the deleting xid.
     assert_eq!(rows[0][2], "9");
     assert_eq!(rows[0][3], "9");
-    assert_eq!(rows[0][4], "(0,1)");
+    // v2.63: ctid is 1-based (PG19 FirstOffsetNumber); the deleted
+    // row a=2 was the second tuple inserted.
+    assert_eq!(rows[0][4], "(0,2)");
 }
 
 #[test]
@@ -156,7 +160,9 @@ fn update_from_unqualified_ctid_ambiguous() {
         "update t141 set a = 2 from u140 returning t141.ctid;",
     );
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0][0], "(0,1)");
+    // v2.63: 1-based ctid — the update's new version is the second
+    // tuple in the fresh table.
+    assert_eq!(rows[0][0], "(0,2)");
 }
 
 #[test]
@@ -174,7 +180,8 @@ fn select_ctid_cmin_cmax_siblings() {
                 .into_iter()
                 .map(|v| v.to_text().unwrap_or("NULL".to_string()))
                 .collect();
-            assert_eq!(cells, vec!["(0,0)", "0", "0"]);
+            // v2.63: 1-based ctid (PG19 FirstOffsetNumber = 1).
+            assert_eq!(cells, vec!["(0,1)", "0", "0"]);
         }
         other => panic!("expected SELECT, got {other:?}"),
     }

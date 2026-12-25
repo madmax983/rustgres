@@ -4374,6 +4374,9 @@ pub(crate) fn vx_select(
     let chk = check_select_col_privs(q, stmt);
     q.priv_scopes.pop();
     chk?;
+    // (1b) v2.63: policy-subquery tables are privilege-checked at
+    // analysis time in PG (policies expand during rewrite).
+    check_policy_subquery_privs(q, stmt)?;
     // (2) FROM schemas (view/derived output columns) — the same
     // builder the describe path uses. If schema construction itself
     // fails (recursive CTEs and scalar functions in FROM are shapes

@@ -2535,6 +2535,121 @@ pub(crate) fn check_view_lock_privs(
     )
 }
 
+/// v2.63: EXPLAIN of view DML — run the same privilege chain the
+/// executors run (caller vs the view, each owner vs the next object)
+/// for an Insert/Update/Delete whose target is an auto-updatable
+/// view. PG checks privileges at parse analysis, before the rewrite,
+/// so EXPLAIN must not re-check the rewritten base statement as the
+/// invoking role (that double-checks the base table and wrongly
+/// denies, e.g. EXPLAIN UPDATE on a security-barrier view by a role
+/// granted ALL on the view but nothing on the base). Non-view or
+/// non-auto targets are left to the caller's normal validation.
+pub(crate) fn check_explain_view_dml_privs(
+    eng: &Engine,
+    ctx: &StmtCtx,
+    stmt: &Stmt,
+) -> Result<(), ExecError> {
+    let (view, ev_priv, set_cols, read_cols) = match stmt {
+        Stmt::Insert {
+            table,
+            columns,
+            on_conflict,
+            returning,
+            ..
+        } => {
+            let set_cols: Vec<String> = match columns {
+                Some(ts) => ts.iter().map(|t| t.name.clone()).collect(),
+                None => Vec::new(),
+            };
+            let mut read_cols: Vec<String> = Vec::new();
+            if let Some(oc) = on_conflict {
+                if let ConflictAction::DoUpdate { sets, where_ } = &oc.action {
+                    for (_, e) in sets {
+                        collect_col_refs(e, &[table.as_str()], &mut read_cols);
+                    }
+                    if let Some(w) = where_ {
+                        collect_col_refs(w, &[table.as_str()], &mut read_cols);
+                    }
+                }
+            }
+            for it in returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    collect_col_refs(expr, &[table.as_str()], &mut read_cols);
+                }
+            }
+            (
+                table.as_str(),
+                crate::storage::PRIV_INSERT,
+                set_cols,
+                read_cols,
+            )
+        }
+        Stmt::Update {
+            table,
+            alias,
+            sets,
+            where_,
+            returning,
+            ..
+        } => {
+            let set_cols: Vec<String> = sets.iter().map(|(c, _)| c.clone()).collect();
+            let mut read_cols: Vec<String> = Vec::new();
+            let quals: Vec<&str> = std::iter::once(table.as_str())
+                .chain(alias.as_deref())
+                .collect();
+            if let Some(w) = where_ {
+                collect_col_refs(w, &quals, &mut read_cols);
+            }
+            for (_, e) in sets {
+                collect_col_refs(e, &quals, &mut read_cols);
+            }
+            for it in returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    collect_col_refs(expr, &quals, &mut read_cols);
+                }
+            }
+            (
+                table.as_str(),
+                crate::storage::PRIV_UPDATE,
+                set_cols,
+                read_cols,
+            )
+        }
+        Stmt::Delete {
+            table,
+            alias,
+            where_,
+            returning,
+            ..
+        } => {
+            let mut read_cols: Vec<String> = Vec::new();
+            let quals: Vec<&str> = std::iter::once(table.as_str())
+                .chain(alias.as_deref())
+                .collect();
+            if let Some(w) = where_ {
+                collect_col_refs(w, &quals, &mut read_cols);
+            }
+            for it in returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    collect_col_refs(expr, &quals, &mut read_cols);
+                }
+            }
+            (
+                table.as_str(),
+                crate::storage::PRIV_DELETE,
+                Vec::new(),
+                read_cols,
+            )
+        }
+        _ => return Ok(()),
+    };
+    let av = match classify_view(eng, ctx, view) {
+        Ok(ViewClass::Auto(av)) => av,
+        _ => return Ok(()),
+    };
+    check_view_dml_privs(eng, ctx, view, &av, ev_priv, &set_cols, &read_cols)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_view_dml_privs_x(
     eng: &Engine,

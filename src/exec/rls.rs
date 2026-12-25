@@ -99,6 +99,25 @@ impl Drop for PolicyEvalGuard {
     }
 }
 
+thread_local! {
+    /// v2.63: set while a WITH CHECK / USING-as-check group is being
+    /// evaluated against a NEW row (INSERT/UPDATE candidate). PG19
+    /// evaluates such quals with the candidate tuple's ctid still
+    /// unassigned — ItemPointerSetInvalid, i.e. (InvalidBlockNumber,
+    /// 0) = (4294967295, 0) (the rowsecurity suite's current_check_2
+    /// policy comment states this explicitly). eval_ctid consults
+    /// this flag when no provenance is in scope.
+    static NEW_ROW_CTID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_new_row_ctid(on: bool) {
+    NEW_ROW_CTID.with(|c| c.set(on));
+}
+
+pub(crate) fn new_row_ctid() -> bool {
+    NEW_ROW_CTID.with(|c| c.get())
+}
+
 pub(crate) fn session_user_name(fallback: &str) -> String {
     SESSION_USER.with(|s| s.borrow().clone().unwrap_or_else(|| fallback.to_string()))
 }
@@ -305,6 +324,15 @@ fn eval_group(
 /// `cmds` on table `t`. Each command contributes one ANDed group.
 /// `t` is the table the rows came from (for a partitioned parent, the
 /// parent — PG19 applies the parent's policies to its partitions).
+/// v2.63: the role RLS is applied for at this scan — inside a
+/// (non-security-invoker) view expansion, PG applies the view's
+/// internal relations' policies for the VIEW OWNER (the RTE
+/// checkAsUser), not the invoking role. View expansion installs
+/// that owner in `priv_role_override` (join.rs build_source).
+pub(crate) fn rls_eff_role<'q>(q: &'q Q<'_, '_>) -> &'q str {
+    q.priv_role_override.as_deref().unwrap_or(q.role)
+}
+
 pub(crate) fn rls_filter_qrows(
     q: &mut Q,
     t: &Table,
@@ -313,13 +341,14 @@ pub(crate) fn rls_filter_qrows(
     schema: &[QCol],
     rows: Vec<QRow>,
 ) -> Result<Vec<QRow>, ExecError> {
-    if !rls_applies(q.eng, q.snap, q.own, t, table_name, q.role)? {
+    let role = rls_eff_role(q);
+    if !rls_applies(q.eng, q.snap, q.own, t, table_name, role)? {
         return Ok(rows);
     }
     let _policy_guard = enter_policy_eval(table_name)?;
     let groups: Vec<Vec<&PolicyDef>> = cmds
         .iter()
-        .map(|c| applicable_policies(q.eng, q.snap, q.own, t, *c, q.role))
+        .map(|c| applicable_policies(q.eng, q.snap, q.own, t, *c, role))
         .collect();
     let mut out = Vec::new();
     for row in rows {
@@ -366,12 +395,13 @@ pub(crate) fn rls_visibility_groups<'t>(
     table_name: &str,
     cmds: &[PolicyCmd],
 ) -> Result<Option<Vec<Vec<&'t PolicyDef>>>, ExecError> {
-    if !rls_applies(q.eng, q.snap, q.own, t, table_name, q.role)? {
+    let role = rls_eff_role(q);
+    if !rls_applies(q.eng, q.snap, q.own, t, table_name, role)? {
         return Ok(None);
     }
     Ok(Some(
         cmds.iter()
-            .map(|c| applicable_policies(q.eng, q.snap, q.own, t, *c, q.role))
+            .map(|c| applicable_policies(q.eng, q.snap, q.own, t, *c, role))
             .collect(),
     ))
 }
@@ -492,6 +522,32 @@ fn check_one_group(
     expr_of: impl Fn(&PolicyDef) -> Option<&Expr>,
 ) -> Result<(), ExecError> {
     let _policy_guard = enter_policy_eval(table_name)?;
+    // v2.63: these quals run against a candidate (new) row — its
+    // ctid is the invalid (4294967295, 0) until PG assigns one.
+    let prev_new_row_ctid = new_row_ctid();
+    set_new_row_ctid(true);
+    let r = check_one_group_inner(
+        q,
+        table_name,
+        policies,
+        schema,
+        cells,
+        conflict_flavor,
+        expr_of,
+    );
+    set_new_row_ctid(prev_new_row_ctid);
+    r
+}
+
+fn check_one_group_inner(
+    q: &mut Q,
+    table_name: &str,
+    policies: &[&PolicyDef],
+    schema: &[QCol],
+    cells: &[Value],
+    conflict_flavor: bool,
+    expr_of: impl Fn(&PolicyDef) -> Option<&Expr>,
+) -> Result<(), ExecError> {
     let (schema2, cells2) = policy_scope_augment(table_name, schema, cells);
     let frame = Scope {
         schema: &schema2,

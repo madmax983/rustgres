@@ -467,6 +467,9 @@ mod v260_tests;
 #[path = "test_mods/v262_tests.rs"]
 mod v262_tests;
 #[cfg(test)]
+#[path = "test_mods/v263_tests.rs"]
+mod v263_tests;
+#[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;
 

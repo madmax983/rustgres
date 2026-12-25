@@ -69,6 +69,44 @@ pub(crate) fn validate_explain_stmt(
     // v2.61: EXPLAIN of view DML validates the REWRITTEN statement
     // (PG19 plans post-rewrite); a chain that stops at an
     // INSTEAD-handled view validates against the view itself.
+    // v2.63: when the original target is a view, privileges follow
+    // the executor's model — the chain check against the view runs
+    // once (check_explain_view_dml_privs), and the rewritten base
+    // statement then validates with base checks suppressed, exactly
+    // as the translated executor runs it. Without this, EXPLAIN
+    // UPDATE/DELETE on a view re-checked the base table as the
+    // invoking role and 42501'd roles that hold the view grant.
+    let orig_target: Option<String> = match stmt {
+        Stmt::Insert { table, .. } | Stmt::Update { table, .. } | Stmt::Delete { table, .. } => {
+            Some(table.clone())
+        }
+        _ => None,
+    };
+    let orig_is_view = orig_target.as_deref().is_some_and(|t| {
+        q.eng
+            .db
+            .find_table(t, q.snap, &q.all_xids, q.session)
+            .is_none()
+            && q.eng.db.find_view(t, q.snap, q.own).is_some()
+    });
+    if orig_is_view {
+        super::viewdml::check_explain_view_dml_privs(&q.eng, ctx, stmt)?;
+    }
+    // The rewritten statement's synthesized SELECT levels check
+    // column privileges for the effective role; inside a view
+    // expansion that role is the view owner (definer rights), the
+    // same override build_source installs at execution.
+    let saved_q_override = q.priv_role_override.clone();
+    if orig_is_view {
+        if let Some(v) = orig_target
+            .as_deref()
+            .and_then(|t| q.eng.db.find_view(t, q.snap, q.own))
+        {
+            if !v.security_invoker {
+                q.priv_role_override = Some(v.owner.clone());
+            }
+        }
+    }
     let owned;
     let stmt = match rewrite_explain_stmt(&q.eng, ctx, stmt)? {
         ExplainRewrite::Rewritten(s) => {
@@ -79,7 +117,31 @@ pub(crate) fn validate_explain_stmt(
             return vx_view_target(q, ctx, &s);
         }
     };
-    match stmt {
+    // v2.63: validate the rewritten base statement under a
+    // suppressed-privileges context when the original target was a
+    // view (the chain check above already ran PG's checks).
+    let mut suppressed_writes: Vec<crate::storage::WriteOp> = Vec::new();
+    let suppressed_ctx;
+    let ctx: &StmtCtx = if orig_is_view {
+        suppressed_ctx = StmtCtx {
+            snap: ctx.snap,
+            own: ctx.own,
+            write_xid: ctx.write_xid,
+            all_xids: ctx.all_xids.clone(),
+            level: ctx.level,
+            writes: &mut suppressed_writes,
+            session: ctx.session,
+            role: ctx.role,
+            privs_suppressed: true,
+            read_only: ctx.read_only,
+            default_toast_compression: ctx.default_toast_compression,
+            notices: Vec::new(),
+        };
+        &suppressed_ctx
+    } else {
+        ctx
+    };
+    let result = match stmt {
         Stmt::Select(sel) => validate_explain_select(q, sel),
         Stmt::Insert {
             table,
@@ -179,7 +241,9 @@ pub(crate) fn validate_explain_stmt(
             }
         }
         _ => Ok(()),
-    }
+    };
+    q.priv_role_override = saved_q_override;
+    result
 }
 
 /// v2.61: light validation for a DML statement whose target is a
@@ -513,7 +577,11 @@ fn vx_insert(
                 "INSERT has more expressions than target columns".to_string(),
             ));
         }
-        if row.len() < n_targets {
+        // v2.63: PG19 analyze.c transformInsertRow — a short row is
+        // an error only when an explicit column list was given; with
+        // no list the first N columns are targeted and the rest take
+        // defaults (the executor's v0.65 first-N rule).
+        if columns.is_some() && row.len() < n_targets {
             return Err(exec_err(
                 "42601",
                 "INSERT has more target columns than expressions".to_string(),
@@ -570,7 +638,14 @@ fn vx_insert(
                 "INSERT has more expressions than target columns".to_string(),
             ));
         }
-        if cols.len() < n_targets {
+        // v2.63: a short SELECT source is an error only with an
+        // explicit column list (PG19 analyze.c transformInsertRow:
+        // the "more target columns" check requires stmtcols != NIL).
+        // Without a list PG19 pads the remaining target columns
+        // with their defaults — the rowsecurity EXPLAIN shows
+        // `Output: ss.b, ss.c, NULL::integer` for a 2-of-3-column
+        // source.
+        if columns.is_some() && cols.len() < n_targets {
             return Err(exec_err(
                 "42601",
                 "INSERT has more target columns than expressions".to_string(),

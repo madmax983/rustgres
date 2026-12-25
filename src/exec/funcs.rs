@@ -7203,6 +7203,50 @@ pub(crate) fn resolve_enum_aware_overload(
     best.map(|(_, f)| f)
 }
 
+/// v2.63: boolean-valued GUC names (PG19 guc_tables PGC_BOOL), for
+/// set_config canonicalization. Prefix families (enable_*) plus the
+/// named bool settings the engine models.
+pub(crate) fn is_bool_guc(name: &str) -> bool {
+    name.starts_with("enable_")
+        || matches!(
+            name,
+            "row_security"
+                | "check_function_bodies"
+                | "lo_compat_privileges"
+                | "allow_system_table_mods"
+                | "allow_in_place_tablespaces"
+                | "fsync"
+                | "geqo"
+                | "parallel_leader_participation"
+                | "standard_conforming_strings"
+                | "backslash_quote"
+                | "default_transaction_read_only"
+                | "transaction_read_only"
+                | "exit_on_error"
+                | "log_connections"
+                | "track_activities"
+                | "track_counts"
+                | "track_io_timing"
+                | "track_wal_io_timing"
+                | "autovacuum"
+                | "full_page_writes"
+                | "wal_log_hints"
+                | "ignore_system_indexes"
+                | "zero_damaged_pages"
+                | "synchronous_commit"
+        )
+}
+
+/// PG19 parse_bool_with_len's accepted spellings (prefix matches of
+/// on/off etc. are a PG nicety not modeled here).
+pub(crate) fn parse_bool_guc_text(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_func(
     q: &mut Q,
     scopes: &[Scope],
@@ -7534,6 +7578,21 @@ pub(crate) fn eval_func(
             return Ok(Value::Null);
         };
         let (n, val) = (n.to_string(), val.to_string());
+        // v2.63: PG's set_config returns the value in the GUC's
+        // canonical display form (guc.c set_config_option -> the
+        // stored value's show string); for boolean GUCs that is
+        // 'on'/'off' regardless of the input spelling ('false' ->
+        // 'off'). The rowsecurity rls_f body concatenates
+        // set_config('row_security','false',true) into its result.
+        let val = if is_bool_guc(&n) {
+            match parse_bool_guc_text(&val) {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => val,
+            }
+        } else {
+            val
+        };
         crate::exec::set_installed_guc(&n, &val);
         if n == "row_security" {
             crate::exec::set_row_security(matches!(

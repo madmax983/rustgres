@@ -2831,7 +2831,10 @@ fn cursor_capture_tids(
     for r in &rows {
         let entry = match (r.first(), r.get(1)) {
             (Some(Value::Tid(_, off)), Some(Value::Int(oid))) => {
-                exec::table_name_by_oid(&guard.db, *oid as u32).map(|t| (t, *off))
+                // v2.63: the ctid offset is PG's 1-based
+                // FirstOffsetNumber form; the executor's CURRENT OF
+                // resolution wants the 0-based row position.
+                exec::table_name_by_oid(&guard.db, *oid as u32).map(|t| (t, off.saturating_sub(1)))
             }
             _ => None,
         };

@@ -196,8 +196,11 @@ fn v199_explain_dml_validation_errors() {
         ("EXPLAIN UPDATE t1 SET b = nosuchfn(a)", "42883"),
         ("EXPLAIN DELETE FROM t1 WHERE nosuchfn(a) > 0", "42883"),
         ("EXPLAIN INSERT INTO t1 (nosuch) VALUES (1)", "42703"),
-        ("EXPLAIN INSERT INTO t1 VALUES (1)", "42601"),
-        ("EXPLAIN INSERT INTO t1 SELECT a FROM t2", "42601"),
+        // v2.63: PG19 transformInsertRow errors on a short row only
+        // with an explicit column list; the no-list forms pad with
+        // defaults (covered as successes in v263 tests).
+        ("EXPLAIN INSERT INTO t1 (a, b) VALUES (1)", "42601"),
+        ("EXPLAIN INSERT INTO t1 (a, b) SELECT a FROM t2", "42601"),
         ("EXPLAIN UPDATE t1 SET b = 'x', b = 'y'", "42701"),
         (
             "EXPLAIN INSERT INTO t1 VALUES (3, 'z') ON CONFLICT (a, b) DO NOTHING",

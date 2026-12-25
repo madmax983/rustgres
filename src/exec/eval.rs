@@ -2660,7 +2660,7 @@ pub(crate) fn eval_row_subquery(
 ) -> Result<Value, ExecError> {
     let out = {
         let mut sub_q = Q {
-            priv_role_override: None,
+            priv_role_override: q.priv_role_override.clone(),
             eng: &mut *q.eng,
             snap: q.snap,
             own: q.own,
@@ -2956,8 +2956,18 @@ pub(crate) fn eval_ctid(
     qual: Option<&str>,
 ) -> Result<Value, ExecError> {
     let missing = || exec_err("42703", "column \"ctid\" does not exist".to_string());
-    let entry = sys_prov_entry(scopes, qual, "ctid")
-        .map_err(|e| if e.code == "42703" { missing() } else { e })?;
+    let entry = match sys_prov_entry(scopes, qual, "ctid") {
+        Ok(e) => e,
+        Err(e) => {
+            // v2.63: inside a WITH CHECK evaluation against a new
+            // row, PG's candidate tuple has no ctid yet —
+            // (InvalidBlockNumber, 0). See rls::set_new_row_ctid.
+            if e.code == "42703" && super::rls::new_row_ctid() {
+                return Ok(Value::Tid(u32::MAX, 0));
+            }
+            return Err(if e.code == "42703" { missing() } else { e });
+        }
+    };
     // v1.40: the RETURNING path marks FROM/USING ranges (whose row ids
     // are not tracked) with row_id = u64::MAX; their system columns
     // stay 42703, but the qualifier still counts for ambiguity above.
@@ -2970,7 +2980,11 @@ pub(crate) fn eval_ctid(
         .find_table(&entry.table, q.snap, &q.all_xids, q.session)
         .ok_or_else(missing)?;
     let pos = t.row_pos(entry.row_id).ok_or_else(missing)?;
-    Ok(Value::Tid(0, pos as u32))
+    // v2.63: PG ItemPointer offset numbers start at FirstOffsetNumber
+    // = 1 (src/include/storage/itemptr.h), so the first tuple of a
+    // page is (0,1), not (0,0) — RLS policies written against PG ctids
+    // (`ctid IN ('(0,1)', '(0,2)', ...)`) depend on this.
+    Ok(Value::Tid(0, pos as u32 + 1))
 }
 
 /// v1.40: `cmin`/`cmax` system columns — PG19's per-row command ids
@@ -3730,7 +3744,7 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
         Expr::ScalarSub(sub) => {
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
@@ -3782,7 +3796,7 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
         Expr::ArraySubquery(sub) => {
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
@@ -3864,7 +3878,7 @@ pub(crate) fn eval_expr(q: &mut Q, scopes: &[Scope], e: &Expr) -> Result<Value, 
             }
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
@@ -5387,7 +5401,7 @@ pub(crate) fn eval_hashed_in(
             // cache.
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
@@ -5909,7 +5923,7 @@ pub(crate) fn eval_in_value(
     }
     let out = {
         let mut sub_q = Q {
-            priv_role_override: None,
+            priv_role_override: q.priv_role_override.clone(),
             eng: &mut *q.eng,
             snap: q.snap,
             own: q.own,
@@ -6120,7 +6134,7 @@ pub(crate) fn eval_quantified_value(
     let is_row = left_vals.len() > 1 || matches!(&lv, Value::Record(_));
     let out = {
         let mut sub_q = Q {
-            priv_role_override: None,
+            priv_role_override: q.priv_role_override.clone(),
             eng: &mut *q.eng,
             snap: q.snap,
             own: q.own,
@@ -6690,6 +6704,27 @@ pub(crate) fn dt_sqlstate(msg: &str) -> &'static str {
     }
 }
 
+/// v2.63: parse a `(block,offset)` tid literal (PG tidin syntax);
+/// failures are 22P02 with PG's message.
+fn parse_tid_text(t: &str) -> Result<Value, ExecError> {
+    let fail = || {
+        exec_err(
+            "22P02",
+            format!("invalid input syntax for type tid: \"{t}\""),
+        )
+    };
+    super::pg_input::pg_input_validate_tid(t).map_err(|_| fail())?;
+    let inner = t
+        .trim()
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .ok_or_else(fail)?;
+    let (bs, os) = inner.split_once(',').ok_or_else(fail)?;
+    let b: u32 = bs.trim().parse().map_err(|_| fail())?;
+    let o: u32 = os.trim().parse().map_err(|_| fail())?;
+    Ok(Value::Tid(b, o))
+}
+
 pub(crate) fn cmp_ordering(a: &Value, b: &Value, op: CmpOp) -> Result<Option<Ordering>, ExecError> {
     // v0.82: `*=` (ImageEq) exists only for record operands. PG has no
     // such operator for scalars, so `1 *= 2` is 42883 "operator does
@@ -6782,8 +6817,26 @@ pub(crate) fn cmp_ordering(a: &Value, b: &Value, op: CmpOp) -> Result<Option<Ord
         }
         _ => {}
     }
+    // v2.63: unknown-literal coercion for tid — a text operand against
+    // a tid parses through tid_in (PG resolves the unknown literal to
+    // tid; this is what RLS policies like `ctid IN ('(0,1)', ...)` and
+    // `ctid = '(0,1)'` ride on). Parse failures are tid's 22P02.
+    match (a, b) {
+        (Value::Text(t) | Value::BpChar(t), Value::Tid(..)) => {
+            let parsed = parse_tid_text(t)?;
+            return cmp_ordering(&parsed, b, op);
+        }
+        (Value::Tid(..), Value::Text(t) | Value::BpChar(t)) => {
+            let parsed = parse_tid_text(t)?;
+            return cmp_ordering(a, &parsed, op);
+        }
+        _ => {}
+    }
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(None),
+        // v2.63: tid comparisons (PG tideq/tidlt/... — ItemPointer
+        // ordering is (block, offset) lexicographic).
+        (Value::Tid(b1, o1), Value::Tid(b2, o2)) => Ok(Some((*b1, *o1).cmp(&(*b2, *o2)))),
         // v1.94: tsvector / tsquery comparisons (PG tsvector_cmp /
         // tsquery_cmp).
         (Value::TsVector(x), Value::TsVector(y)) => {

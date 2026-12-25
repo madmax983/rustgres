@@ -1489,14 +1489,15 @@ pub(crate) fn policy_expr_text(e: &Expr) -> String {
                 )
             }
             Expr::Func { name, args, .. } => {
-                // PG prints the SQL value functions without parens.
+                // PG prints the SQL value functions without parens,
+                // as keywords (uppercase in ruleutils output).
                 if args.is_empty()
                     && matches!(
                         name.as_str(),
                         "current_user" | "current_role" | "session_user" | "current_catalog"
                     )
                 {
-                    name.clone()
+                    name.to_ascii_uppercase()
                 } else {
                     let parts: Vec<String> = args.iter().map(inner).collect();
                     format!("{}({})", name, parts.join(", "))
@@ -1548,8 +1549,116 @@ pub(crate) fn policy_expr_text(e: &Expr) -> String {
                 s.push_str(" END)");
                 s
             }
+            // v2.63: scalar subquery — deparse the SELECT instead of
+            // falling back to the AST Debug dump (which is what
+            // pg_policies.qual / pg_get_expr(polqual) returned for any
+            // policy whose qual contains a subquery, e.g. the
+            // rowsecurity document policy). Columns are qualified
+            // with the subquery's single FROM table, as ruleutils
+            // qualifies every Var with its RTE name.
+            Expr::ScalarSub(s) => format!("({})", select_text(s)),
+            Expr::Exists { sub, neg } => {
+                format!(
+                    "({}EXISTS ({}))",
+                    if *neg { "NOT " } else { "" },
+                    select_text(sub)
+                )
+            }
+            Expr::InSub { expr, sub, neg } => format!(
+                "({} {}IN ({}))",
+                inner(expr),
+                if *neg { "NOT " } else { "" },
+                select_text(sub)
+            ),
             other => format!("{:?}", other),
         }
+    }
+    fn select_text(s: &crate::sql::SelectStmt) -> String {
+        let single_table: Option<String> = match s.from.as_slice() {
+            [crate::sql::FromItem::Table { name, alias, .. }] => Some(
+                alias
+                    .clone()
+                    .unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()),
+            ),
+            _ => None,
+        };
+        fn qual_col(e: &Expr, tbl: &Option<String>) -> String {
+            match e {
+                Expr::Column { table, name } => match table {
+                    Some(t) => format!("{}.{}", t, name),
+                    None => match tbl {
+                        Some(t) => format!("{}.{}", t, name),
+                        None => name.clone(),
+                    },
+                },
+                Expr::Cmp { op, left, right } => {
+                    let o = match op {
+                        CmpOp::Eq => "=",
+                        CmpOp::Ne => "<>",
+                        CmpOp::Lt => "<",
+                        CmpOp::Le => "<=",
+                        CmpOp::Gt => ">",
+                        CmpOp::Ge => ">=",
+                        CmpOp::ImageEq => "*=",
+                    };
+                    format!("({} {} {})", qual_col(left, tbl), o, qual_col(right, tbl))
+                }
+                Expr::And(a, b) => {
+                    format!("({} AND {})", qual_col(a, tbl), qual_col(b, tbl))
+                }
+                Expr::Or(a, b) => {
+                    format!("({} OR {})", qual_col(a, tbl), qual_col(b, tbl))
+                }
+                _ => policy_expr_text(e),
+            }
+        }
+        let mut out = String::from("SELECT ");
+        if s.distinct {
+            out.push_str("DISTINCT ");
+        }
+        let items: Vec<String> = s
+            .items
+            .iter()
+            .map(|it| match it {
+                crate::sql::SelectItem::All => "*".to_string(),
+                crate::sql::SelectItem::AllOf(q) => format!("{}.*", q),
+                crate::sql::SelectItem::Expr { expr, alias } => {
+                    let base = qual_col(expr, &single_table);
+                    match alias {
+                        Some(a) => format!("{} AS {}", base, a),
+                        None => base,
+                    }
+                }
+                _ => "*".to_string(),
+            })
+            .collect();
+        out.push_str(&items.join(", "));
+        if !s.from.is_empty() {
+            let froms: Vec<String> = s
+                .from
+                .iter()
+                .map(|f| match f {
+                    crate::sql::FromItem::Table { name, alias, .. } => {
+                        let bare = name.rsplit('.').next().unwrap_or(name);
+                        match alias {
+                            Some(a) if a != bare => format!("{} {}", bare, a),
+                            _ => bare.to_string(),
+                        }
+                    }
+                    crate::sql::FromItem::Derived { sub, alias, .. } => {
+                        format!("({}) {}", select_text(sub), alias)
+                    }
+                    _ => "?".to_string(),
+                })
+                .collect();
+            out.push_str(" FROM ");
+            out.push_str(&froms.join(", "));
+        }
+        if let Some(w) = &s.where_ {
+            out.push_str(" WHERE ");
+            out.push_str(&qual_col(w, &single_table));
+        }
+        out
     }
     inner(e)
 }
@@ -5184,6 +5293,255 @@ pub(crate) fn check_view_privs(q: &Q, stmt: &SelectStmt) -> Result<(), ExecError
     let eff_role: &str = q.priv_role_override.as_deref().unwrap_or(q.role);
     for item in &stmt.from {
         walk(q, item, eff_role)?;
+    }
+    Ok(())
+}
+
+/// v2.63: PG expands RLS policies during parse analysis, so a table
+/// referenced inside a policy's subquery is privilege-checked (as
+/// the effective role) even under EXPLAIN, where no row ever
+/// evaluates the qual (rowsecurity: EXPLAIN SELECT on a view whose
+/// base policy subqueries z1_blacklist must 42501 for a role without
+/// SELECT on it). Execution gets the same verdict from qual
+/// evaluation; this pass gives the EXPLAIN validator parity. For
+/// every RLS-enabled base table reachable from the FROM list
+/// (through view definitions), require SELECT on each table/view
+/// named inside its policies' subqueries.
+pub(crate) fn check_policy_subquery_privs(
+    q: &Q,
+    stmt: &crate::sql::SelectStmt,
+) -> Result<(), ExecError> {
+    // Collect (base table, effective scan role) pairs: descending
+    // into a view switches the effective role to the view owner
+    // (definer rights) unless the view is security_invoker — the
+    // same checkAsUser the executor's expansion installs, and the
+    // role PG checks the view's underlying policies as.
+    fn collect_from_tables(
+        q: &Q,
+        items: &[crate::sql::FromItem],
+        role: &str,
+        depth: usize,
+        out: &mut Vec<(String, String)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for item in items {
+            match item {
+                crate::sql::FromItem::Table { name, .. } => {
+                    if q.eng
+                        .db
+                        .find_table(name, q.snap, &q.all_xids, q.session)
+                        .is_some()
+                    {
+                        let pair = (name.clone(), role.to_string());
+                        if !out.contains(&pair) {
+                            out.push(pair);
+                        }
+                    } else if let Some(v) = q.eng.db.find_view(name, q.snap, q.own) {
+                        if let Ok(crate::sql::Stmt::Select(sel)) =
+                            crate::sql::parse_statement(&v.query)
+                        {
+                            let inner = if v.security_invoker {
+                                role
+                            } else {
+                                v.owner.as_str()
+                            };
+                            collect_from_tables(q, &sel.from, inner, depth + 1, out);
+                        }
+                    }
+                }
+                crate::sql::FromItem::Join { left, right, .. } => {
+                    collect_from_tables(q, std::slice::from_ref(left.as_ref()), role, depth, out);
+                    collect_from_tables(q, std::slice::from_ref(right.as_ref()), role, depth, out);
+                }
+                crate::sql::FromItem::Derived { sub, .. } => {
+                    collect_from_tables(q, &sub.from, role, depth + 1, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn note_query_tables(qry: &crate::sql::SelectStmt, out: &mut Vec<String>) {
+        for item in &qry.from {
+            match item {
+                crate::sql::FromItem::Table { name, .. } => {
+                    if !out.contains(name) {
+                        out.push(name.clone());
+                    }
+                }
+                crate::sql::FromItem::Join { left, right, .. } => {
+                    for side in [left, right] {
+                        if let crate::sql::FromItem::Table { name, .. } = side.as_ref() {
+                            if !out.contains(name) {
+                                out.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(w) = &qry.where_ {
+            collect_subquery_tables(w, out);
+        }
+        for it in &qry.items {
+            if let crate::sql::SelectItem::Expr { expr, .. } = it {
+                collect_subquery_tables(expr, out);
+            }
+        }
+    }
+    fn collect_subquery_tables(e: &crate::sql::Expr, out: &mut Vec<String>) {
+        use crate::sql::Expr as E;
+        match e {
+            E::ScalarSub(qry) | E::ArraySubquery(qry) => note_query_tables(qry, out),
+            E::Exists { sub, .. } => note_query_tables(sub, out),
+            E::InSub { expr, sub, .. } => {
+                collect_subquery_tables(expr, out);
+                note_query_tables(sub, out);
+            }
+            E::Quantified { left, sub, .. } => {
+                collect_subquery_tables(left, out);
+                note_query_tables(sub, out);
+            }
+            E::Arith { left, right, .. }
+            | E::Cmp { left, right, .. }
+            | E::IsDistinctFrom { left, right, .. }
+            | E::UserOp { left, right, .. } => {
+                collect_subquery_tables(left, out);
+                collect_subquery_tables(right, out);
+            }
+            E::And(a, b) | E::Or(a, b) | E::Concat(a, b) => {
+                collect_subquery_tables(a, out);
+                collect_subquery_tables(b, out);
+            }
+            E::Not(x)
+            | E::Neg(x)
+            | E::BitNot(x)
+            | E::Cast { expr: x, .. }
+            | E::Collate { expr: x, .. }
+            | E::FieldAccess { expr: x, .. }
+            | E::NamedArg { expr: x, .. }
+            | E::IsNull { expr: x, .. }
+            | E::IsBool { expr: x, .. } => collect_subquery_tables(x, out),
+            E::AtTimeZone { expr, zone } => {
+                collect_subquery_tables(expr, out);
+                if let Some(z) = zone {
+                    collect_subquery_tables(z, out);
+                }
+            }
+            E::Func { args, .. } | E::Row(args) => {
+                for a in args {
+                    collect_subquery_tables(a, out);
+                }
+            }
+            E::Agg { arg, arg2, .. } => {
+                if let Some(a) = arg {
+                    collect_subquery_tables(a, out);
+                }
+                if let Some(a) = arg2 {
+                    collect_subquery_tables(a, out);
+                }
+            }
+            E::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                if let Some(o) = operand {
+                    collect_subquery_tables(o, out);
+                }
+                for (w, t) in whens {
+                    collect_subquery_tables(w, out);
+                    collect_subquery_tables(t, out);
+                }
+                if let Some(el) = else_ {
+                    collect_subquery_tables(el, out);
+                }
+            }
+            E::Between {
+                expr, low, high, ..
+            } => {
+                collect_subquery_tables(expr, out);
+                collect_subquery_tables(low, out);
+                collect_subquery_tables(high, out);
+            }
+            E::Like { expr, pattern, .. } | E::Regex { expr, pattern, .. } => {
+                collect_subquery_tables(expr, out);
+                collect_subquery_tables(pattern, out);
+            }
+            E::JsonOp { left, right, .. } => {
+                collect_subquery_tables(left, out);
+                collect_subquery_tables(right, out);
+            }
+            E::ArrayCtor { elems, .. } => {
+                for a in elems {
+                    collect_subquery_tables(a, out);
+                }
+            }
+            E::Subscript { array, indices } => {
+                collect_subquery_tables(array, out);
+                for i in indices {
+                    collect_subquery_tables(i, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let top_role: &str = q.priv_role_override.as_deref().unwrap_or(q.role);
+    let mut bases: Vec<(String, String)> = Vec::new();
+    collect_from_tables(q, &stmt.from, top_role, 0, &mut bases);
+    for (base, eff_role) in &bases {
+        let eff_role: &str = eff_role;
+        if crate::storage::is_superuser_snap(&q.eng.db, eff_role, q.snap, q.own) {
+            continue;
+        }
+        let closure = crate::storage::role_closure(&q.eng.db, eff_role, q.snap, q.own);
+        let has_select = |owner: &str, acl: &[crate::storage::AclEntry]| -> bool {
+            owner == eff_role
+                || acl.iter().any(|e| {
+                    (e.role == "public" || closure.iter().any(|n| n == &e.role))
+                        && e.privs & crate::storage::PRIV_SELECT == crate::storage::PRIV_SELECT
+                })
+        };
+        let Some(t) = q.eng.db.find_table(base, q.snap, &q.all_xids, q.session) else {
+            continue;
+        };
+        if !t.rls_enabled || t.owner == eff_role {
+            continue;
+        }
+        let mut refs: Vec<String> = Vec::new();
+        for p in &t.policies {
+            if let Some(u) = &p.using_expr {
+                collect_subquery_tables(u, &mut refs);
+            }
+            if let Some(c) = &p.check_expr {
+                collect_subquery_tables(c, &mut refs);
+            }
+        }
+        for r in &refs {
+            if let Some(rt) = q.eng.db.find_table(r, q.snap, &q.all_xids, q.session) {
+                if !has_select(&rt.owner, &rt.acl) {
+                    return Err(exec_err(
+                        "42501",
+                        format!(
+                            "permission denied for table {}",
+                            r.rsplit('.').next().unwrap_or(r)
+                        ),
+                    ));
+                }
+            } else if let Some(v) = q.eng.db.find_view(r, q.snap, q.own) {
+                if !has_select(&v.owner, &v.acl) {
+                    return Err(exec_err(
+                        "42501",
+                        format!(
+                            "permission denied for view {}",
+                            r.rsplit('.').next().unwrap_or(r)
+                        ),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

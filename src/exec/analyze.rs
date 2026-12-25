@@ -1187,6 +1187,20 @@ pub(crate) fn exec_analyze_core(
     // v2.30: ANALYZE on a partitioned table processes its partitions
     // recursively (PG19 vacuum.c). Inheritance children are NOT
     // recursed into.
+    // v2.63: canonicalize to storage keys before storing statistics.
+    // Tables in a non-public schema live under a schema-qualified key
+    // ("sch.tbl"); the as-written ANALYZE name ("tbl") resolved for
+    // reading but the stats were then stored under the wrong key, so
+    // pg_stats/pg_statistic (which join stats keys back to db.tables)
+    // silently showed nothing for schema-qualified tables.
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| {
+            eng.db
+                .resolve_table_key(n, snap, &[own])
+                .unwrap_or_else(|| n.clone())
+        })
+        .collect();
     let mut work: Vec<String> = Vec::new();
     for n in &names {
         if !work.contains(n) {

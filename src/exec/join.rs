@@ -3074,7 +3074,7 @@ pub(crate) fn eval_lateral_right(
             // in the statically-computed layout.
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
@@ -4403,7 +4403,74 @@ pub(crate) fn build_source(
                         &q.eng.db, q.snap, q.own, q.session,
                     );
                     let oids = crate::exec::catalog::index_oid_map_from(&q.eng.db, &defs);
-                    pg_stats_scan_with_oids(&q.eng.db, &oids)
+                    let (_, all_rows) = pg_stats_scan_with_oids(&q.eng.db, &oids);
+                    // v2.63: PG19's pg_stats view definition filters
+                    // rows (system_views.sql): a row shows only when
+                    // the role has SELECT privilege on the column's
+                    // table AND NOT (relrowsecurity AND
+                    // row_security_active(rel)) — statistics must not
+                    // leak data the role cannot read.
+                    let role = q.priv_role_override.as_deref().unwrap_or(q.role);
+                    let rows = all_rows
+                        .into_iter()
+                        .filter(|r| {
+                            let (sch, tbl) = match (&r.cells[0], &r.cells[1]) {
+                                (Value::Text(s), Value::Text(t)) => (s.to_string(), t.to_string()),
+                                _ => return false,
+                            };
+                            let key = if sch == "public" {
+                                tbl.clone()
+                            } else {
+                                format!("{}.{}", sch, tbl)
+                            };
+                            // Index expression-statistics rows carry
+                            // the INDEX name in the tablename column:
+                            // PG's has_column_privilege on an index
+                            // resolves to the underlying table, and the
+                            // view's RLS clause reads the index's own
+                            // relrowsecurity (always false), so resolve
+                            // to the table for the privilege check and
+                            // exempt the row from the RLS clause.
+                            let mut via_index = false;
+                            let t = q
+                                .eng
+                                .db
+                                .find_table(&key, q.snap, &q.all_xids, q.session)
+                                .or_else(|| {
+                                    q.eng.db.find_table(&tbl, q.snap, &q.all_xids, q.session)
+                                })
+                                .or_else(|| {
+                                    let defs = crate::exec::catalog::visible_index_defs(
+                                        &q.eng.db, q.snap, q.own, q.session,
+                                    );
+                                    let d = defs.iter().find(|d| d.name == tbl)?;
+                                    via_index = true;
+                                    q.eng
+                                        .db
+                                        .find_table(&d.table, q.snap, &q.all_xids, q.session)
+                                });
+                            let Some(t) = t else { return false };
+                            let owner_like = t.owner == role
+                                || crate::storage::is_superuser_snap(
+                                    &q.eng.db, role, q.snap, q.own,
+                                );
+                            let have_select = owner_like
+                                || crate::storage::table_privs(&q.eng.db, role, t, q.snap, q.own)
+                                    & crate::storage::PRIV_SELECT
+                                    != 0;
+                            if !have_select {
+                                return false;
+                            }
+                            let bypass =
+                                crate::storage::role_bypassrls_snap(&q.eng.db, role, q.snap, q.own);
+                            let rls_active = !via_index
+                                && t.rls_enabled
+                                && !bypass
+                                && (t.owner != role || t.rls_forced);
+                            !rls_active
+                        })
+                        .collect::<Vec<_>>();
+                    ((), rows)
                 };
                 return Ok((apply_aliases(schema)?, rows));
             }
@@ -5315,7 +5382,7 @@ pub(crate) fn build_source(
             // unsupported).
             let out = {
                 let mut sub_q = Q {
-                    priv_role_override: None,
+                    priv_role_override: q.priv_role_override.clone(),
                     eng: &mut *q.eng,
                     snap: q.snap,
                     own: q.own,
