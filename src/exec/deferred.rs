@@ -563,7 +563,7 @@ fn parent_has_key(
 }
 
 fn fire_child(
-    eng: &mut Engine,
+    eng: &Engine,
     ctx: &mut StmtCtx,
     child: &str,
     fk_name: &str,
@@ -572,17 +572,16 @@ fn fire_child(
     let Some(t) = eng
         .db
         .find_table(child, ctx.snap, &ctx.all_xids, ctx.session)
-        .cloned()
     else {
         return Ok(()); // child dropped inside the transaction
     };
-    let Some(fk) = t.fks.iter().find(|f| f.name == fk_name).cloned() else {
+    let Some(fk) = t.fks.iter().find(|f| f.name == fk_name) else {
         return Ok(()); // constraint dropped inside the transaction
     };
     if !fk.enforced {
         return Ok(());
     }
-    let meta = TableMeta::of(&t);
+    let meta = TableMeta::of(t);
     let child_pos: Vec<usize> = fk
         .cols
         .iter()
@@ -643,7 +642,7 @@ fn fire_child(
                 ctx.snap,
                 ctx.own,
                 ctx.session,
-                &fk,
+                fk,
                 key,
                 pval,
                 None,
@@ -661,7 +660,7 @@ fn fire_child(
         }
         return Ok(());
     }
-    if !parent_has_key(eng, ctx.snap, ctx.own, ctx.session, &fk, key)? {
+    if !parent_has_key(eng, ctx.snap, ctx.own, ctx.session, fk, key)? {
         return Err(exec_err(
             "23503",
             format!(
