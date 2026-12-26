@@ -9588,28 +9588,37 @@ impl Engine {
     /// Physically remove dead versions from one table's versions.
     /// Returns the number of versions removed.
     pub fn vacuum_table(&mut self, name: &str) -> usize {
-        let mut removed = 0;
         // Borrow the manager immutably for the dead-to-all test while the
         // table versions are borrowed mutably: the two are disjoint.
         let txns = &self.txns;
-        // Collect (id, values, toast flags) of the dead versions first:
-        // index cleanup needs each version's key (hence its values), and
-        // the toast flags drive out-of-line chunk cleanup below.
+        // Collect (id, values, toast flags) of the dead versions by
+        // removing each in place with `swap_remove_version` (the same
+        // O(1) helper `remove_own_version` uses) instead of a `retain`
+        // followed by `rebuild_row_index`. auto_vacuum runs this after
+        // every committing UPDATE/DELETE, usually with only the handful
+        // of rows that single statement just killed; a full O(table
+        // size) index rebuild for them was the dominant cost here.
         let mut dead: Vec<(u64, Row, Vec<u32>)> = Vec::new();
         if let Some(versions) = self.db.tables.get_mut(name) {
             for t in versions {
-                for v in t.rows.iter().filter(|v| version_dead_to_all(txns, v)) {
-                    dead.push((v.id, v.values.clone(), v.toast.clone()));
+                let mut dead_positions: Vec<usize> = t
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| version_dead_to_all(txns, v))
+                    .map(|(i, _)| i)
+                    .collect();
+                // Highest position first: swap_remove_version fills the
+                // removed slot with the *current* last row, which must
+                // not disturb a still-pending lower position.
+                dead_positions.sort_unstable_by(|a, b| b.cmp(a));
+                for pos in dead_positions {
+                    let rv = t.swap_remove_version(pos);
+                    dead.push((rv.id, rv.values, rv.toast));
                 }
-                let before = t.rows.len();
-                t.rows.retain(|v| !version_dead_to_all(txns, v));
-                let gone = before - t.rows.len();
-                if gone > 0 {
-                    t.rebuild_row_index();
-                }
-                removed += gone;
             }
         }
+        let removed = dead.len();
         for (id, values, _) in &dead {
             self.db.index_remove_row(name, *id, values);
         }
