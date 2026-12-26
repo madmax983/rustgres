@@ -7,23 +7,31 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 /// Materialize every CTE in definition order, pushing one binding each.
-/// CTE bodies are uncorrelated (like Postgres): they see sibling CTEs
-/// defined earlier, never the outer query's scopes.
-pub(crate) fn materialize_ctes(q: &mut Q, ctes: &[CteDef]) -> Result<(), ExecError> {
+/// CTE bodies see sibling CTEs defined earlier. v2.64: they also see the
+/// enclosing query level's scopes (`outer`) — PG19 evaluates a CTE in
+/// the context of the query level that defines it, so a CTE inside a
+/// LATERAL subquery (or any correlated subquery) may reference the outer
+/// rows its defining level can see. At the top level `outer` is empty
+/// and behavior is unchanged.
+pub(crate) fn materialize_ctes(
+    q: &mut Q,
+    ctes: &[CteDef],
+    outer: &[Scope],
+) -> Result<(), ExecError> {
     for cte in ctes {
-        let binding = eval_cte(q, cte)?;
+        let binding = eval_cte(q, cte, outer)?;
         q.ctes.push(Rc::new(binding));
     }
     Ok(())
 }
 
-pub(crate) fn eval_cte(q: &mut Q, cte: &CteDef) -> Result<CteBinding, ExecError> {
+pub(crate) fn eval_cte(q: &mut Q, cte: &CteDef, outer: &[Scope]) -> Result<CteBinding, ExecError> {
     match &cte.body {
         CteBody::Simple(sel) => {
-            let out = run_select(q, sel, &[])?;
+            let out = run_select(q, sel, outer)?;
             cte_binding(cte, out.columns, out.rows)
         }
-        CteBody::Union { left, right, all } => eval_recursive_cte(q, cte, left, right, *all),
+        CteBody::Union { left, right, all } => eval_recursive_cte(q, cte, left, right, *all, outer),
         // v1.39: data-modifying CTE body — run the DML through the
         // shared nested-DML helper (v1.33 `run_func_dml` pattern); its
         // RETURNING rows become the CTE's rows. A sibling-CTE reference
@@ -110,8 +118,9 @@ pub(crate) fn eval_recursive_cte(
     left: &SelectStmt,
     right: &SelectStmt,
     all: bool,
+    outer: &[Scope],
 ) -> Result<CteBinding, ExecError> {
-    let seed = run_select(q, left, &[])?;
+    let seed = run_select(q, left, outer)?;
     let width = seed.columns.len();
     let mut binding = cte_binding(cte, seed.columns, seed.rows)?;
     let seed_types: Vec<ColType> = binding.schema.iter().map(|c| c.ty.clone()).collect();
@@ -129,7 +138,7 @@ pub(crate) fn eval_recursive_cte(
     // v0.10: non-recursive UNION in WITH RECURSIVE: evaluate the right
     // side once (it doesn't reference the CTE) and union.
     if !stmt_refs_table(right, &cte.name) {
-        let other = run_select(q, right, &[])?;
+        let other = run_select(q, right, outer)?;
         if other.columns.len() != width {
             return Err(exec_err(
                 "42601",
@@ -198,7 +207,7 @@ pub(crate) fn eval_recursive_cte(
             rows: working,
             dml_no_returning: false,
         }));
-        let delta = run_select(q, right, &[]);
+        let delta = run_select(q, right, outer);
         q.ctes.pop();
         let delta = delta?;
         if delta.columns.len() != width {

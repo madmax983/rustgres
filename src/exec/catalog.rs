@@ -4600,7 +4600,7 @@ pub(crate) fn run_select(
     }
     let base = q.ctes.len();
     if !stmt.with.is_empty() {
-        materialize_ctes(q, &stmt.with)?;
+        materialize_ctes(q, &stmt.with, outer)?;
     }
     // v0.44: set operations. The carrier's WITH is materialized above and
     // visible to every branch; each branch runs as its own query level

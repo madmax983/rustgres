@@ -1979,6 +1979,31 @@ pub(crate) fn eval_grouped(
                 }
                 return eval_xmin_xmax(q, &scopes, table.as_deref(), name);
             }
+            // v2.64: a column that does not exist at this query level at
+            // all may be a correlated reference to an enclosing level —
+            // PG19 allows outer references in aggregate subqueries, e.g.
+            // `(select (t.f1)::int, count(*) from int4_tbl)` or a whole-row
+            // `(j is null)` beside count(*). Group-bound checking (42803)
+            // only applies to this level's own columns; resolve against
+            // the outer scopes first when this level has no such column.
+            if matches!(
+                resolve_col(&[gscope], table.as_deref(), name),
+                Err(ref e) if e.code == "42703"
+            ) {
+                if table.is_none()
+                    && outer
+                        .iter()
+                        .any(|sc| sc.schema.iter().any(|c| c.qual == *name))
+                {
+                    let mut scopes: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
+                    scopes.extend_from_slice(outer);
+                    scopes.push(gscope);
+                    return eval_wholerow(&scopes, name);
+                }
+                if resolve_col(outer, table.as_deref(), name).is_ok() {
+                    return eval_expr(q, outer, e);
+                }
+            }
             grouped_col_value(gscope, group_by, key_vals, qual, name)
         }
         // v0.73: whole-row refs evaluate against the group's first row,

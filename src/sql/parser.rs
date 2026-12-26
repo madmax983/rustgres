@@ -13542,13 +13542,25 @@ impl Parser {
                 }
             }
             self.expect(Token::LParen, "'('")?;
+            // v2.64: PG19 allows redundant parens around the subquery:
+            // `IN ((SELECT ...))`, `IN ((VALUES ...))`. Unwrap them here
+            // (only when the inner '(' opens a query, never a row tuple).
+            let mut extra = 0;
+            while *self.peek() == Token::LParen
+                && matches!(self.peek2(), Token::Ident(s) if s == "select" || s == "values" || s == "with")
+            {
+                self.next();
+                extra += 1;
+            }
             // v0.21: `IN (SELECT ...)` is a subquery; `IN (expr, ...)` is a
             // value list, desugared to `left = e1 OR left = e2 ...` (and
             // `NOT (...)` for NOT IN). The OR desugar preserves PG's
             // three-valued logic: NULL comparisons propagate through OR.
-            if matches!(self.peek(), Token::Ident(s) if s == "select") {
-                let sub = self.parse_subquery()?;
-                self.expect(Token::RParen, "')'")?;
+            if matches!(self.peek(), Token::Ident(s) if s == "select" || s == "with") {
+                let sub = self.parse_select_query_not_consumed()?;
+                for _ in 0..=extra {
+                    self.expect(Token::RParen, "')'")?;
+                }
                 return Ok(Expr::InSub {
                     expr: Box::new(left),
                     sub: Box::new(sub),
@@ -13564,7 +13576,26 @@ impl Parser {
                 // now reached via `Expr::Row`).
                 self.next();
                 let rows = self.parse_values_rows()?;
-                self.expect(Token::RParen, "')'")?;
+                // v2.64: a VALUES subquery may carry its own ORDER BY /
+                // LIMIT / OFFSET (PG19 select_with_parens) — then it is a
+                // real subquery, not a value list, and desugaring would
+                // drop the clauses. Build the InSub form instead.
+                if matches!(self.peek(), Token::Ident(s) if s == "order" || s == "limit" || s == "offset")
+                {
+                    let mut stmt = Self::values_branch(rows);
+                    self.parse_select_tail(&mut stmt)?;
+                    for _ in 0..=extra {
+                        self.expect(Token::RParen, "')'")?;
+                    }
+                    return Ok(Expr::InSub {
+                        expr: Box::new(left),
+                        sub: Box::new(stmt),
+                        neg,
+                    });
+                }
+                for _ in 0..=extra {
+                    self.expect(Token::RParen, "')'")?;
+                }
                 if let Expr::Row(row_items) = &left {
                     return self.desugar_row_in_values(row_items.clone(), rows, neg);
                 }
@@ -19552,10 +19583,16 @@ impl Parser {
             Vec::new()
         };
         // LIMIT and OFFSET in either order (both accepted, like Postgres).
+        // v2.64: PG19 also accepts `LIMIT ALL` / `LIMIT NULL` (no limit)
+        // and `OFFSET NULL` (no offset) — gram.y's limit clause takes an
+        // expression, and NULL/ALL are the constant spellings.
         let mut limit = None;
         let mut offset = None;
+        let mut limit_seen = false;
+        let mut offset_seen = false;
         loop {
-            if limit.is_none() && self.eat_keyword("limit") {
+            if !limit_seen && self.eat_keyword("limit") {
+                limit_seen = true;
                 match self.next() {
                     Token::Number(raw) => match raw.parse::<i64>() {
                         Ok(n) => limit = Some(n),
@@ -19563,13 +19600,15 @@ impl Parser {
                             return Err(err(format!("syntax error: bad LIMIT value \"{raw}\"")));
                         }
                     },
+                    Token::Ident(s) if s == "all" || s == "null" => {}
                     other => {
                         return Err(err(format!(
                             "syntax error: expected LIMIT count, found {other:?}"
                         )));
                     }
                 }
-            } else if offset.is_none() && self.eat_keyword("offset") {
+            } else if !offset_seen && self.eat_keyword("offset") {
+                offset_seen = true;
                 match self.next() {
                     Token::Number(raw) => match raw.parse::<i64>() {
                         Ok(n) => offset = Some(n),
@@ -19577,6 +19616,7 @@ impl Parser {
                             return Err(err(format!("syntax error: bad OFFSET value \"{raw}\"")));
                         }
                     },
+                    Token::Ident(s) if s == "null" => {}
                     other => {
                         return Err(err(format!(
                             "syntax error: expected OFFSET count, found {other:?}"
@@ -20332,11 +20372,26 @@ impl Parser {
                 let mut item = if matches!(self.peek(), Token::Ident(s) if s == "values") {
                     self.next();
                     let rows = self.parse_values_rows()?;
-                    FromItem::Values {
-                        rows,
-                        alias: String::new(),
-                        col_aliases: Vec::new(),
-                        lateral,
+                    // v2.64: `(VALUES ... ORDER BY ... LIMIT ...)` — a
+                    // VALUES clause with its own tail is a derived query,
+                    // not a bare VALUES item (PG19 select_with_parens).
+                    if matches!(self.peek(), Token::Ident(s) if s == "order" || s == "limit" || s == "offset")
+                    {
+                        let mut stmt = Self::values_branch(rows);
+                        self.parse_select_tail(&mut stmt)?;
+                        FromItem::Derived {
+                            sub: Box::new(stmt),
+                            alias: String::new(),
+                            col_aliases: Vec::new(),
+                            lateral,
+                        }
+                    } else {
+                        FromItem::Values {
+                            rows,
+                            alias: String::new(),
+                            col_aliases: Vec::new(),
+                            lateral,
+                        }
                     }
                 } else if matches!(self.peek(), Token::Ident(s) if s == "select" || s == "with") {
                     // v0.76: `(WITH ... SELECT ...)` derived tables are now

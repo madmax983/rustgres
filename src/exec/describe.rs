@@ -108,7 +108,15 @@ pub(crate) fn from_schema_item(
             // visible to its body — a CTE never sees itself or later
             // siblings.
             if let Some(pos) = visible.iter().rposition(|c| c.name == *name) {
-                let schema = describe_cte(eng, snap, own, session, &visible[pos], &visible[..pos])?;
+                let schema = describe_cte(
+                    eng,
+                    snap,
+                    own,
+                    session,
+                    &visible[pos],
+                    &visible[..pos],
+                    outer_schemas,
+                )?;
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
                 out.push(
                     schema
@@ -1067,13 +1075,20 @@ pub(crate) fn describe_cte(
     session: u64,
     cte: &CteDef,
     earlier: &[CteDef],
+    // v2.64: schemas of the enclosing query levels visible at the
+    // reference site — a CTE body may hold correlated references when
+    // its defining level sits inside a LATERAL / correlated subquery
+    // (mirrors the executor's materialize_ctes outer threading).
+    outer_schemas: &[&[QCol]],
 ) -> Result<Vec<QCol>, ExecError> {
     // v1.39: a data-modifying CTE body describes its RETURNING list
     // (an empty RETURNING list means zero columns).
     let cols: Vec<(String, ColType)> = match &cte.body {
-        CteBody::Simple(s) => describe_select_outer(eng, snap, own, session, s, earlier, &[], &[])?,
+        CteBody::Simple(s) => {
+            describe_select_outer(eng, snap, own, session, s, earlier, &[], outer_schemas)?
+        }
         CteBody::Union { left, .. } => {
-            describe_select_outer(eng, snap, own, session, left, earlier, &[], &[])?
+            describe_select_outer(eng, snap, own, session, left, earlier, &[], outer_schemas)?
         }
         CteBody::Dml(stmt) => describe_cte_dml(eng, snap, own, session, stmt)?,
     };

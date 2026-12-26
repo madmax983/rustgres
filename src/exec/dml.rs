@@ -495,7 +495,7 @@ pub(crate) fn materialize_dml_ctes(
             ctx.default_toast_compression,
         )),
     };
-    materialize_ctes(&mut q, with)?;
+    materialize_ctes(&mut q, with, &[])?;
     Ok(q.ctes)
 }
 
