@@ -2,6 +2,119 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `read_frames_since` rescans the whole WAL from byte 0 on every replication poll tick — fix — 2026-12-20
+
+### Workload
+
+`benches/profile_repl_idle_poll.py` (new, committed separately with
+baseline numbers in its own commit): a logical-replication consumer
+(a CDC tool, or anything `pg_recvlogical`-shaped) that is caught up --
+nothing new to receive -- while the WAL already holds a backlog from
+before its slot was created. That backlog accumulating before a
+consumer attaches (or between checkpoints) is a normal steady state,
+not a contrived one. Driven through the real public entry points
+(`CREATE TABLE`/`INSERT`, `CREATE_REPLICATION_SLOT`, `START_REPLICATION`,
+standby-status `CopyData`) via `src/repl.rs::stream_loop`, not a
+microbenchmark of `read_frames_since` in isolation. Never profiled
+before.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_repl_idle_poll.py --tool callgrind --sizes
+python3 benches/profile_repl_idle_poll.py --tool callgrind --rows 4000 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes /tmp/cg.out | grep read_frames_since
+python3 benches/profile_repl_idle_poll.py --tool dhat --rows 4000
+```
+
+### Profile
+
+Callgrind (valgrind 3.22.0, `--collect-jumps=yes --cache-sim=yes
+--branch-sim=yes`), baseline commit, `--sizes` (10 idle standby-status
+ticks each):
+
+| backlog rows | Ir |
+|---|---|
+| 1,000  | 151,868,209 |
+| 4,000  | 607,326,573 |
+| 16,000 | 2,453,640,011 |
+
+Linear in backlog size, even though every one of the 10 ticks finds
+nothing new to send (the slot starts past all of it). `callgrind_annotate
+--inclusive=yes` on the kept rows=4000 baseline log: `Wal::read_frames_since`
+is **77.55%** of the whole workload's instructions -- almost entirely
+`read_frame` (74 calls across the 11 polls, each rescanning and fully
+decoding every earlier frame just to discard it).
+
+### Hypothesis
+
+`Wal::read_frames_since` (`src/wal/writer.rs:410-431`) seeks to
+`WAL_HEADER_LEN` and linear-scans every frame from the start of the
+file, decoding each one (`read_frame` has to parse a frame's body to
+know its length and find the next one) and `continue`-ing past any
+whose `frame_lsn < from_lsn`. The walsender poll loop
+(`src/repl.rs::stream_loop`) calls this once per iteration -- on every
+standby-status message, and otherwise every 200ms -- for as long as a
+replication connection stays open, which for a real consumer is
+effectively forever.
+
+But a frame's LSN *is* its physical byte offset in this generation of
+the file (`base_lsn + (phys - WAL_HEADER_LEN)`, monotonically
+increasing with `phys`), and the walsender always passes either `0` or
+a previously returned frame boundary as `from_lsn` -- never an
+arbitrary mid-frame value. That means the target position can be
+computed directly and seeked to, with no need to decode (or even look
+at) anything before it. A long-lived idle replication connection
+against a WAL that has accumulated history re-decodes that entire
+history from scratch on every single poll, forever, for a connection
+that is caught up and receiving nothing.
+
+### Change
+
+`src/wal/writer.rs::read_frames_since`: replaced the unconditional
+`self.file.seek(SeekFrom::Start(WAL_HEADER_LEN))` + per-frame
+`if frame_lsn < from_lsn { continue; }` with a direct seek to
+`WAL_HEADER_LEN + from_lsn.saturating_sub(self.base_lsn)` (clamped to
+`self.len`), and dropped the now-unreachable filter. Behavior is
+unchanged: `from_lsn <= base_lsn` still seeks to the start of the file
+(same as before), and any `from_lsn` at or past a real frame boundary
+lands exactly on that frame, in order -- `tests/protocol_test13.py`'s
+exact-output logical-streaming checks (BEGIN/INSERT/UPDATE/DELETE/COMMIT
+lines, keepalives, slot flush tracking) and all 57 of its cases pass
+unchanged, along with all 1692 Rust unit/integration tests. `cargo fmt
+--all` clean; `cargo clippy --all-targets --all-features -- -D
+warnings` reports the same 1867 pre-existing findings before and
+after, none in the touched lines.
+
+### Measurement
+
+Callgrind, `--sizes`, after:
+
+| backlog rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 1,000  | 151,868,209   | 33,478,543  | **-77.95%** |
+| 4,000  | 607,326,573   | 136,302,717 | **-77.56%** |
+| 16,000 | 2,453,640,011 | 569,423,396 | **-76.80%** |
+
+Kept logs at rows=4000 (`/tmp/cg_repl_{before,after}_r4000.out`,
+not committed -- regenerate via the reproduce commands above).
+`callgrind_annotate --inclusive=yes` on the after log: `read_frame`
+calls originating from `read_frames_since` drop from 470,964,683
+(77.55% of the baseline total) to 21,347 (**0.02%** of the after
+total); the remaining `read_frame` cost (36,386,630 Ir, 4 calls) is
+unchanged startup WAL replay -- real, necessary work this fix does not
+touch, which is also why the *remaining* totals still scale with
+backlog size (replay is still O(backlog); the repeated-rescan waste on
+top of it is what's gone).
+
+DHAT, rows=4000, 10 ticks:
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 18,558,557 | 4,345,004 | **-76.59%** |
+| total allocations | 237,666 | 61,114 | **-74.28%** |
+
 ## Bolt: tsquery `@>`/`<@` re-parses its literal operand and deep-clones its tree on every row — fix — 2026-12-22
 
 ### Workload
