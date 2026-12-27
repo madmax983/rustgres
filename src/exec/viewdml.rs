@@ -208,11 +208,6 @@ pub(crate) fn view_depends_on_column(
     table: &str,
     col: &str,
 ) -> bool {
-    if let Ok(cols) = view_columns_of_db(eng, snap, own, session, vname) {
-        if cols.iter().any(|(n, _)| n == col) {
-            return true;
-        }
-    }
     let stmt = match parse_statement(&v.query) {
         Ok(s) => s,
         Err(_) => return true,
@@ -224,7 +219,139 @@ pub(crate) fn view_depends_on_column(
     let leaf = table.rsplit('.').next().unwrap_or(table).to_string();
     let mut quals: Vec<String> = vec![table.to_string(), leaf.clone()];
     collect_view_table_aliases(&sel, table, &leaf, &mut quals);
-    select_refs_column(&sel, &quals, col)
+    if select_refs_column(&sel, &quals, col) {
+        return true;
+    }
+    // v2.65: `*` / NATURAL / USING references bind the view to the
+    // columns that existed at CREATE VIEW time (PG19: the stored
+    // query tree references attnos; a column added later is not a
+    // dependency — the create_view tt2.d case). The eref snapshot
+    // carries those columns; without one (post-restart) fall back
+    // to the table's current columns. (Before this, the check used
+    // the view's CURRENT output column names, so any later-added
+    // column whose name surfaced in the expanded `*` blocked the
+    // drop, and an output alias matching the column name blocked
+    // it too.)
+    let eref_cols: Vec<String> = match eng.db.view_erefs.get(vname) {
+        Some(snap_entries) => snap_entries
+            .iter()
+            .find(|(rel, _)| rel == table || rel == &leaf)
+            .map(|(_, cols)| cols.iter().map(|(_, n, _)| n.clone()).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let known_cols: Vec<String> = if !eref_cols.is_empty() {
+        eref_cols
+    } else {
+        match eng.db.find_table(table, snap, &[own], session) {
+            Some(t) => t.columns.iter().map(|(n, _)| n.clone()).collect(),
+            None => return true,
+        }
+    };
+    if !known_cols.iter().any(|n| n == col) {
+        return false;
+    }
+    select_star_join_refs_column(&sel, table, &leaf, &quals, col)
+}
+
+/// v2.65: does this SELECT level (or a nested level) bind `table`
+/// to `col` through a `*` item, a NATURAL join, or a USING list —
+/// the implicit-reference forms select_refs_column cannot see?
+fn select_star_join_refs_column(
+    sel: &SelectStmt,
+    table: &str,
+    leaf: &str,
+    quals: &[String],
+    col: &str,
+) -> bool {
+    fn item_has_table(item: &FromItem, table: &str, leaf: &str) -> bool {
+        match item {
+            FromItem::Table { name, .. } => name == table || name == leaf,
+            FromItem::Join { left, right, .. } => {
+                item_has_table(left, table, leaf) || item_has_table(right, table, leaf)
+            }
+            _ => false,
+        }
+    }
+    fn item_join_refs(item: &FromItem, table: &str, leaf: &str, col: &str) -> bool {
+        match item {
+            FromItem::Join {
+                left,
+                right,
+                using,
+                natural,
+                ..
+            } => {
+                let has = item_has_table(left, table, leaf) || item_has_table(right, table, leaf);
+                if has && (*natural || using.iter().any(|u| u == col)) {
+                    return true;
+                }
+                item_join_refs(left, table, leaf, col) || item_join_refs(right, table, leaf, col)
+            }
+            FromItem::Derived { sub, .. } => {
+                select_star_join_refs_column(sub, table, leaf, &[], col)
+            }
+            _ => false,
+        }
+    }
+    // A `*` at this level expands every FROM relation of the level.
+    let level_has = sel.from.iter().any(|f| item_has_table(f, table, leaf));
+    if level_has {
+        for it in &sel.items {
+            match it {
+                SelectItem::All => return true,
+                SelectItem::AllOf(q) if quals.iter().any(|x| x == q) => return true,
+                _ => {}
+            }
+        }
+    }
+    if sel.from.iter().any(|f| item_join_refs(f, table, leaf, col)) {
+        return true;
+    }
+    // Nested levels: derived tables, CTE bodies, set-op branches.
+    fn from_nested(item: &FromItem, table: &str, leaf: &str, quals: &[String], col: &str) -> bool {
+        match item {
+            FromItem::Derived { sub, .. } => {
+                select_star_join_refs_column(sub, table, leaf, quals, col)
+            }
+            FromItem::Join { left, right, .. } => {
+                from_nested(left, table, leaf, quals, col)
+                    || from_nested(right, table, leaf, quals, col)
+            }
+            _ => false,
+        }
+    }
+    if sel
+        .from
+        .iter()
+        .any(|f| from_nested(f, table, leaf, quals, col))
+    {
+        return true;
+    }
+    for c in &sel.with {
+        let h = match &c.body {
+            CteBody::Simple(s) => select_star_join_refs_column(s, table, leaf, quals, col),
+            CteBody::Union { left, right, .. } => {
+                select_star_join_refs_column(left, table, leaf, quals, col)
+                    || select_star_join_refs_column(right, table, leaf, quals, col)
+            }
+            _ => false,
+        };
+        if h {
+            return true;
+        }
+    }
+    if let Some(so) = &sel.set_op {
+        if select_star_join_refs_column(&so.left, table, leaf, quals, col)
+            || so
+                .chain
+                .iter()
+                .any(|br| select_star_join_refs_column(&br.right, table, leaf, quals, col))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_view_table_aliases(sel: &SelectStmt, table: &str, leaf: &str, out: &mut Vec<String>) {

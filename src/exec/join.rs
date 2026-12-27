@@ -2138,6 +2138,174 @@ pub(crate) fn eval_rows_from_item(
 /// shared SRF resolver (eval_srf_call) so every FROM shape follows
 /// the same column-definition-list rules.
 #[allow(clippy::too_many_arguments)]
+/// v2.65: PG19 func_table special forms that are single-output
+/// scalar expressions, not set-returning functions: COALESCE,
+/// COLLATION FOR, CURRENT_DATE, LOCALTIMESTAMP, CAST (create_view
+/// tt20v). The parser stores them as FromItem::Function with these
+/// marker names.
+pub(crate) fn is_from_expr_function(name: &str) -> bool {
+    matches!(
+        name,
+        "coalesce"
+            | "collation for"
+            | "current_date"
+            | "current_time"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "current_catalog"
+            | "current_role"
+            | "current_schema"
+            | "current_user"
+            | "user"
+            | "session_user"
+            | "system_user"
+            | "cast"
+    )
+}
+
+/// v2.65: the scalar expression a FROM special form stands for.
+pub(crate) fn from_expr_function_expr(name: &str, args: &[Expr]) -> Option<Expr> {
+    match name {
+        "coalesce" | "localtimestamp" | "localtime" | "current_time" | "current_timestamp"
+        | "current_catalog" | "current_role" | "current_schema" | "current_user" | "user"
+        | "session_user" | "system_user" => Some(Expr::Func {
+            name: name.to_string(),
+            args: args.to_vec(),
+        }),
+        "current_date" => Some(Expr::Func {
+            name: name.to_string(),
+            args: Vec::new(),
+        }),
+        "collation for" => args.first().map(|a| Expr::CollationFor {
+            expr: Box::new(a.clone()),
+        }),
+        "cast" => args.first().cloned(),
+        _ => None,
+    }
+}
+
+/// v2.65: FigureColname + range name for a FROM special form
+/// (PG19: a single-output function RTE's column takes the alias
+/// name when one is given; CAST's figure name is the type name).
+pub(crate) fn from_expr_function_names(
+    name: &str,
+    args: &[Expr],
+    alias: &Option<String>,
+    col_aliases: &[String],
+) -> (String, String) {
+    let figure = match name {
+        "collation for" => "collation".to_string(),
+        "cast" => match args.first() {
+            Some(Expr::Cast { to, .. }) => crate::exec::describe::coltype_pg_name(to),
+            _ => "cast".to_string(),
+        },
+        other => other.to_string(),
+    };
+    let col = col_aliases
+        .first()
+        .cloned()
+        .or_else(|| alias.clone())
+        .unwrap_or_else(|| figure.clone());
+    let qual = alias.clone().unwrap_or(figure);
+    (qual, col)
+}
+
+/// v2.65: schema of a FROM special-form RTE (one column, or the
+/// query-specified column definition list when one is written:
+/// PG names/types the outputs from the list, execSRF.c).
+pub(crate) fn from_expr_function_schema(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    name: &str,
+    args: &[Expr],
+    alias: &Option<String>,
+    col_aliases: &[String],
+    col_defs: &[(String, ColType, Option<String>)],
+) -> Result<Vec<QCol>, ExecError> {
+    let expr = from_expr_function_expr(name, args)
+        .ok_or_else(|| exec_err("42883", format!("function {} does not exist", name)))?;
+    if !col_defs.is_empty() {
+        let (qual, _) = from_expr_function_names(name, args, alias, col_aliases);
+        return Ok(col_defs
+            .iter()
+            .enumerate()
+            .map(|(i, (n, ty, _))| QCol {
+                qual: qual.clone(),
+                name: n.clone(),
+                ty: ty.clone(),
+                hidden: false,
+                src_ord: i as u32,
+            })
+            .collect());
+    }
+    let ty = crate::exec::describe::expr_type(eng, snap, own, session, &[], &[], &[], &expr)?;
+    let (qual, col) = from_expr_function_names(name, args, alias, col_aliases);
+    Ok(vec![QCol {
+        qual,
+        name: col,
+        ty,
+        hidden: false,
+        src_ord: 0,
+    }])
+}
+
+/// v2.65: evaluate a FROM special-form RTE: exactly one row.
+/// With a column definition list, the produced record must match
+/// it in attribute count (PG19 execSRF.c tupledesc_match: 42804).
+pub(crate) fn eval_from_expr_function(
+    q: &mut Q,
+    scopes: &[Scope],
+    name: &str,
+    args: &[Expr],
+    alias: &Option<String>,
+    col_aliases: &[String],
+    col_defs: &[(String, ColType, Option<String>)],
+) -> Result<(Vec<QCol>, Vec<QRow>), ExecError> {
+    let schema = from_expr_function_schema(
+        q.eng,
+        q.snap,
+        q.own,
+        q.session,
+        name,
+        args,
+        alias,
+        col_aliases,
+        col_defs,
+    )?;
+    let expr = from_expr_function_expr(name, args)
+        .ok_or_else(|| exec_err("42883", format!("function {} does not exist", name)))?;
+    let v = eval_expr(q, scopes, &expr)?;
+    if !col_defs.is_empty() {
+        let cells: Vec<Value> = match &v {
+            Value::Record(fields) => fields.iter().map(|(_, fv)| fv.clone()).collect(),
+            other => vec![other.clone()],
+        };
+        if cells.len() != col_defs.len() {
+            return Err(exec_err(
+                "42804",
+                "function return row and query-specified return row do not match".to_string(),
+            ));
+        }
+        return Ok((
+            schema,
+            vec![QRow {
+                cells: Row::new(cells),
+                prov: Vec::new(),
+            }],
+        ));
+    }
+    Ok((
+        schema,
+        vec![QRow {
+            cells: Row::new(vec![v]),
+            prov: Vec::new(),
+        }],
+    ))
+}
+
 pub(crate) fn eval_function_item(
     q: &mut Q,
     scopes: &[Scope],
@@ -4287,6 +4455,9 @@ pub(crate) fn build_source(
             // v0.9: a view name expands to its stored SELECT. Views are
             // checked before tables (a table would have blocked CREATE VIEW).
             if let Some(view) = q.eng.db.find_view(name, q.snap, q.own).cloned() {
+                // v2.65: restrict_nonsystem_relation_kind = 'view'
+                // blocks the expansion (55000).
+                crate::exec::views::check_view_access_restricted(name)?;
                 // v1.96 finishing pass: PG19 execMain — a locking
                 // clause (FOR UPDATE / FOR SHARE / ...) cannot target
                 // a materialized view (42809).
@@ -4611,6 +4782,24 @@ pub(crate) fn build_source(
                     })
                     .collect();
                 let (_, rows) = pg_constraint_scan(&q.eng.db, q.snap, q.own, q.session);
+                return Ok((apply_aliases(schema)?, rows));
+            }
+            // v2.65: pg_views is virtual (PG19 system view over
+            // pg_class relkind 'v').
+            if name == "pg_views"
+                && q.eng
+                    .db
+                    .find_table(name, q.snap, &q.all_xids, q.session)
+                    .is_none()
+            {
+                let (raw_schema, rows) = pg_views_scan(q.eng, q.snap, q.own, q.session);
+                let schema: Vec<QCol> = raw_schema
+                    .into_iter()
+                    .map(|mut c| {
+                        c.qual = qual.clone();
+                        c
+                    })
+                    .collect();
                 return Ok((apply_aliases(schema)?, rows));
             }
             // v2.19: pg_rewrite / pg_rules are virtual too.
@@ -5341,6 +5530,19 @@ pub(crate) fn build_source(
             // already-planned rows instead of the statement snapshot.
             let rows = apply_pending_overlay(q, name, &schema, rows);
             Ok((apply_aliases(schema)?, rows))
+        }
+        // v2.65: FROM special forms (COALESCE / COLLATION FOR /
+        // CURRENT_DATE / LOCALTIMESTAMP / CAST) — one-row scalar
+        // expression RTEs.
+        FromItem::Function {
+            name,
+            args,
+            alias,
+            col_aliases,
+            col_defs,
+            ..
+        } if is_from_expr_function(name) => {
+            eval_from_expr_function(q, outer, name, args, alias, col_aliases, col_defs)
         }
         // v0.32: set-returning table function (`regexp_split_to_table`).
         // v0.46: args may reference preceding FROM items (implicit

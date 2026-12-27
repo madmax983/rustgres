@@ -3649,6 +3649,11 @@ fn is_generic_guc(name: &str) -> bool {
             // (PG19 guc_tables: a regconfig-valued string GUC whose
             // value the executor reads via the installed snapshot).
             | "default_text_search_config"
+            // v2.65: PG19 restrict_nonsystem_relation_kind (string
+            // list GUC, boot val ""; the executor enforces the
+            // "view" / "foreign-table" tokens via the installed
+            // snapshot — create_view's restriction block).
+            | "restrict_nonsystem_relation_kind"
             // v2.54: PG19 developer GUC (boot val off); the
             // alter_table suite SHOWs it.
             | "allow_system_table_mods"
@@ -3821,6 +3826,8 @@ fn guc_default(name: &str) -> &'static str {
         "timezone" => "America/Los_Angeles",
         "search_path" => "\"$user\", public",
         "default_table_access_method" => "heap",
+        // v2.65: PG19 boot val for restrict_nonsystem_relation_kind.
+        "restrict_nonsystem_relation_kind" => "",
         // v1.96: PG19 boot_vals.
         "default_statistics_target" => "100",
         "lo_compat_privileges" => "off",
@@ -4475,6 +4482,28 @@ fn validate_generic_guc(name: &str, value: &str) -> Result<String, ExecError> {
         // registry resolver raises the same error at use time, and
         // the stored value is the name as written.
         "default_text_search_config" => Ok(value.to_string()),
+        // v2.65: PG19 check_restrict_nonsystem_relation_kind
+        // (tcop/postgres.c): comma list of "view" / "foreign-table"
+        // (case-insensitive); anything else fails the SET.
+        "restrict_nonsystem_relation_kind" => {
+            for tok in value.split(',').map(|t| t.trim()) {
+                if tok.is_empty() {
+                    continue;
+                }
+                if !tok.eq_ignore_ascii_case("view") && !tok.eq_ignore_ascii_case("foreign-table") {
+                    return Err(ExecError {
+                        code: "22023",
+                        message: format!(
+                            "invalid value for parameter \"restrict_nonsystem_relation_kind\": \"{}\"",
+                            value
+                        ),
+                        detail: Some(format!("Unrecognized key word: \"{}\".", tok)),
+                        hint: None,
+                    });
+                }
+            }
+            Ok(value.to_string())
+        }
         // v1.81: PG19 validates `default_table_access_method` against
         // registered TABLE AMs at SET time (empty / unknown rejected;
         // the only table AM here is `heap`).
@@ -4588,6 +4617,7 @@ fn name_to_static(name: &str) -> &'static str {
         "timezone" => "timezone",
         "search_path" => "search_path",
         "default_table_access_method" => "default_table_access_method",
+        "restrict_nonsystem_relation_kind" => "restrict_nonsystem_relation_kind",
         "default_statistics_target" => "default_statistics_target",
         "lo_compat_privileges" => "lo_compat_privileges",
         _ => "unrecognized",

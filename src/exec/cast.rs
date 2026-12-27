@@ -1432,18 +1432,15 @@ pub(crate) fn eval_regclass_cast(q: &mut Q, v: &Value) -> Result<Value, ExecErro
             {
                 // v2.29: index names resolve to their synthetic OID.
                 *o as u32
-            } else if q
-                .eng
-                .db
-                .views
-                .get(s.as_ref())
-                .is_some_and(|vs| vs.iter().any(|v| v.dropped_xmax == 0))
-            {
+            } else if let Some(key) = q.eng.db.resolve_view_key(s, q.snap, q.own) {
                 // v2.04: views resolve as regclass too (PG gives
                 // every relation an oid); views carry no allocated
                 // oid in this engine, so the deterministic name
-                // hash stands in (regclass_display mirrors it).
-                crate::exec::catalog::name_oid(s)
+                // hash of the STORAGE KEY stands in (pg_class's
+                // view rows use the same key — a bare name in a
+                // non-public schema resolves to its qualified key).
+                let _ = key;
+                crate::exec::catalog::name_oid(&key)
             } else if q.eng.db.find_sequence(s, q.snap, q.own).is_some() {
                 // v2.34: sequences resolve as regclass too (PG gives
                 // every pg_class entry an oid); sequences carry no
@@ -1644,7 +1641,50 @@ fn render_pg_ndistinct(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// v2.65: PG type name of an array element type (for operator
+/// error messages like "text = text[]").
+pub(crate) fn array_elem_type_name(e: &ArrayElem) -> &'static str {
+    match e {
+        ArrayElem::Bool => "boolean",
+        ArrayElem::SmallInt => "smallint",
+        ArrayElem::Int => "integer",
+        ArrayElem::BigInt => "bigint",
+        ArrayElem::Float4 => "real",
+        ArrayElem::Float => "double precision",
+        ArrayElem::Numeric => "numeric",
+        ArrayElem::Text | ArrayElem::Varchar | ArrayElem::Name => "text",
+        ArrayElem::Char => "character",
+        ArrayElem::Date => "date",
+        ArrayElem::Timestamp => "timestamp without time zone",
+        ArrayElem::Timestamptz => "timestamp with time zone",
+        ArrayElem::Interval => "interval",
+        ArrayElem::Bytea => "bytea",
+        ArrayElem::Uuid => "uuid",
+        _ => "text",
+    }
+}
+
 pub(crate) fn eval_cast_named(q: &mut Q, v: &Value, name: &str) -> Result<Value, ExecError> {
+    // v2.65: a cast to the `unknown` pseudo-type (PG19 OID 705) is
+    // the identity on the value's text form — unknown is a real
+    // type in PG, and a view column of unknown type is resolved
+    // to text at CREATE VIEW (the create_view unspecified_types
+    // case). NULL stays NULL.
+    if name
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .eq_ignore_ascii_case("unknown")
+    {
+        return Ok(match v {
+            Value::Null => Value::Null,
+            Value::Text(_) | Value::BpChar(_) => v.clone(),
+            other => other
+                .to_text()
+                .map(|t| Value::text(t.as_str()))
+                .unwrap_or(Value::Null),
+        });
+    }
     // v2.37: a cast to the `record` pseudo-type is the identity
     // (PG19: any composite value is already a record).
     if name

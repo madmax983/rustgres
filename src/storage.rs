@@ -6668,6 +6668,27 @@ pub struct Database {
     /// Views by name (v0.9). Versioned like tables so CREATE/DROP VIEW are
     /// transactional under MVCC.
     pub views: HashMap<String, Vec<ViewDef>, FxBuildHasher>,
+    /// v2.65: explicitly-set view reloptions (pg_class.reloptions),
+    /// keyed by view storage key, in written order — only options
+    /// the user actually set (CREATE VIEW WITH / ALTER VIEW SET)
+    /// appear; CREATE OR REPLACE resets the list. Runtime-only
+    /// (the index_stattargets / obj_comments precedent): not
+    /// WAL-logged, not checkpointed — a restart loses the recorded
+    /// options, though the security_invoker flag itself persists
+    /// on ViewDef.
+    pub view_reloptions: HashMap<String, Vec<(String, String)>, FxBuildHasher>,
+    /// v2.65: session temp sequence names (CREATE TEMP SEQUENCE),
+    /// keyed by session id — a view whose query nextval()s one is
+    /// itself temporary (PG: dependency on a temporary object).
+    /// Runtime-only, dropped with the session's other temps.
+    pub temp_sequences: HashMap<u64, std::collections::HashSet<String>, FxBuildHasher>,
+    /// v2.65: creation-time eref snapshots for pg_get_viewdef,
+    /// keyed by view storage key: for each relation the view's
+    /// query references, its (attnum, column name, column type)
+    /// list as of CREATE VIEW. Runtime-only like view_reloptions;
+    /// after a restart the snapshot is absent and the deparser
+    /// falls back to current catalog columns.
+    pub view_erefs: HashMap<String, Vec<(String, Vec<(i32, String, ColType)>)>, FxBuildHasher>,
     /// v2.19: rewrite rules by event-relation base name (PG19
     /// pg_rewrite). Transactional via the statement undo log
     /// (`WriteOp::RulesSet` carries the previous list per relation);
@@ -7204,6 +7225,9 @@ impl Database {
             index_oid_gen: HashMap::default(),
             ext_stats: Vec::new(),
             views: HashMap::default(),
+            view_reloptions: HashMap::default(),
+            temp_sequences: HashMap::default(),
+            view_erefs: HashMap::default(),
             rules: HashMap::default(),
             sequences: HashMap::default(),
             roles: HashMap::default(),
@@ -7447,7 +7471,7 @@ impl Database {
 
     /// v2.55 finisher: the unique dotted view key whose leaf is
     /// `name` (bare references only), mirroring table_suffix_key.
-    fn view_suffix_key(&self, name: &str) -> Option<String> {
+    pub(crate) fn view_suffix_key(&self, name: &str) -> Option<String> {
         if name.contains('.') {
             return None;
         }
@@ -7775,6 +7799,7 @@ impl Database {
     /// permanent table, and deleting it would corrupt that table.
     pub fn drop_session_temps(&mut self, session: u64) {
         self.temp_on_commit.remove(&session);
+        self.temp_sequences.remove(&session);
         self.temp_schema_sessions.remove(&session);
         self.temp_tables.remove(&session);
         // v0.87: drop the session's temp indexes too.
@@ -7903,6 +7928,14 @@ impl Database {
         self.temp_tables
             .get(&session)
             .is_some_and(|m| m.contains_key(name))
+    }
+
+    /// v2.65: was this sequence created as TEMP in this session?
+    pub fn is_temp_sequence(&self, session: u64, name: &str) -> bool {
+        let leaf = name.rsplit('.').next().unwrap_or(name);
+        self.temp_sequences
+            .get(&session)
+            .is_some_and(|m| m.contains(leaf))
     }
 
     /// v0.96: all visible tables that inherit (directly or transitively)

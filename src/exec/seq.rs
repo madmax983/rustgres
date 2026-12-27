@@ -305,6 +305,16 @@ pub(crate) fn exec_create_sequence(
         .entry(name.to_string())
         .or_default()
         .push(seq);
+    // v2.65: a TEMP sequence registers in the session temp
+    // namespace (dependent views become temporary).
+    if opts.temp {
+        let leaf = name.rsplit('.').next().unwrap_or(name).to_string();
+        eng.db
+            .temp_sequences
+            .entry(ctx.session)
+            .or_default()
+            .insert(leaf);
+    }
     ctx.writes.push(WriteOp::CreateSequence {
         name: name.to_string(),
     });

@@ -3438,6 +3438,9 @@ pub enum AlterIndexAction {
 /// (ALTER) or the Postgres default (CREATE).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SequenceOpts {
+    /// v2.65: CREATE TEMP/TEMPORARY SEQUENCE (the sequence lives
+    /// in the session's temp namespace; views over it are temp).
+    pub temp: bool,
     /// v0.99: explicit `AS smallint | int | bigint` (PG19; default bigint).
     pub seq_type: Option<SeqType>,
     pub start: Option<i64>,
@@ -10931,6 +10934,9 @@ pub enum Stmt {
         or_replace: bool,
         // v1.95: WITH (security_invoker = ...) / trailing CHECK OPTION.
         security_invoker: bool,
+        // v2.65: the explicitly-set reloptions (security_invoker /
+        // security_barrier) in written order, for pg_class.
+        reloptions: Vec<(String, String)>,
         // v2.18: tri-state (was a bool through v2.17).
         check_option: crate::storage::CheckOption,
         // v1.96: CREATE MATERIALIZED VIEW (+ WITH NO DATA).

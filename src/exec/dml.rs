@@ -2900,6 +2900,9 @@ pub(crate) fn exec_insert_into_view(
     with: &[CteDef],
     returning: &[SelectItem],
 ) -> Result<ExecResult, ExecError> {
+    // v2.65: restrict_nonsystem_relation_kind covers DML on
+    // views too (rewriteHandler checks every RTE kind).
+    crate::exec::views::check_view_access_restricted(view)?;
     let defs = instead_triggers_for(eng, ctx, view, trig_event::INSERT);
     let cols = view_columns_of(eng, ctx, view)?;
     // Build the proposed rows against the view's columns.
@@ -3050,6 +3053,8 @@ pub(crate) fn exec_update_view(
     where_: &Option<Expr>,
     returning: &[SelectItem],
 ) -> Result<ExecResult, ExecError> {
+    // v2.65: restrict_nonsystem_relation_kind covers DML on views.
+    crate::exec::views::check_view_access_restricted(view)?;
     if !from.is_empty() {
         return Err(exec_err(
             "0A000",
@@ -3119,6 +3124,8 @@ pub(crate) fn exec_delete_view(
     where_: &Option<Expr>,
     returning: &[SelectItem],
 ) -> Result<ExecResult, ExecError> {
+    // v2.65: restrict_nonsystem_relation_kind covers DML on views.
+    crate::exec::views::check_view_access_restricted(view)?;
     if !using.is_empty() {
         return Err(exec_err(
             "0A000",
@@ -3279,6 +3286,16 @@ pub(crate) fn exec_insert_inner(
     // for the handler-less wrappers modeled here).
     if let Some(e) = foreign_scan_error(&eng.db, table) {
         return Err(e);
+    }
+    // v2.65: restrict_nonsystem_relation_kind applies to every
+    // view target (INSTEAD-trigger and auto-updatable alike).
+    if eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        .is_none()
+        && eng.db.find_view(table, ctx.snap, ctx.own).is_some()
+    {
+        crate::exec::views::check_view_access_restricted(table)?;
     }
     // v2.14: INSERT into a view with INSTEAD OF triggers.
     if eng
@@ -5504,6 +5521,16 @@ pub(crate) fn exec_update_inner(
     if let Some(e) = foreign_scan_error(&eng.db, table) {
         return Err(e);
     }
+    // v2.65: restrict_nonsystem_relation_kind applies to every
+    // view target (INSTEAD-trigger and auto-updatable alike).
+    if eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        .is_none()
+        && eng.db.find_view(table, ctx.snap, ctx.own).is_some()
+    {
+        crate::exec::views::check_view_access_restricted(table)?;
+    }
     // v2.14: UPDATE on a view with INSTEAD OF triggers.
     if eng
         .db
@@ -7277,6 +7304,16 @@ pub(crate) fn exec_delete_inner(
     // for the handler-less wrappers modeled here).
     if let Some(e) = foreign_scan_error(&eng.db, table) {
         return Err(e);
+    }
+    // v2.65: restrict_nonsystem_relation_kind applies to every
+    // view target (INSTEAD-trigger and auto-updatable alike).
+    if eng
+        .db
+        .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
+        .is_none()
+        && eng.db.find_view(table, ctx.snap, ctx.own).is_some()
+    {
+        crate::exec::views::check_view_access_restricted(table)?;
     }
     // v2.14: DELETE on a view with INSTEAD OF triggers.
     if eng

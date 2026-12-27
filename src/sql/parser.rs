@@ -2382,13 +2382,19 @@ impl Parser {
         if matches!(self.peek(), Token::Ident(s) if s == "sequence") {
             return self.parse_create_sequence();
         }
-        // v0.75: CREATE [TEMP|TEMPORARY] SEQUENCE — accept (and ignore)
-        // the temp modifier; sequences are session-agnostic here.
+        // v0.75: CREATE [TEMP|TEMPORARY] SEQUENCE — the temp
+        // modifier is recorded on the opts (v2.65: temp sequences
+        // register in the session temp namespace so dependent
+        // views become temp, per PG).
         if matches!(self.peek(), Token::Ident(s) if s == "temporary" || s == "temp")
             && matches!(self.peek2(), Token::Ident(s) if s == "sequence")
         {
             self.next(); // temp / temporary
-            return self.parse_create_sequence();
+            let mut stmt = self.parse_create_sequence()?;
+            if let Stmt::CreateSequence { opts, .. } = &mut stmt {
+                opts.temp = true;
+            }
+            return Ok(stmt);
         }
         // v0.22: CREATE TYPE (bounded): the bare shell form and the
         // parenthesized completion form with LIKE = <base>.
@@ -13770,6 +13776,26 @@ impl Parser {
                     args: vec![expr],
                 };
                 expr = if neg { Expr::Not(Box::new(pred)) } else { pred };
+            } else if matches!(self.peek(), Token::Ident(s) if s == "normalized")
+                || matches!(self.peek(), Token::Ident(s) if matches!(s.as_str(), "nfc" | "nfd" | "nfkc" | "nfkd"))
+            {
+                // v2.65: `expr IS [NOT] [form] NORMALIZED` (PG19
+                // gram.y NormalisedExpr). Desugars to the hidden
+                // __is_normalized(expr, 'FORM') builtin.
+                let form = match self.peek() {
+                    Token::Ident(s) if s != "normalized" => {
+                        let f = s.to_ascii_uppercase();
+                        self.next();
+                        f
+                    }
+                    _ => "NFC".to_string(),
+                };
+                self.expect_keyword("normalized")?;
+                let pred = Expr::Func {
+                    name: "__is_normalized".to_string(),
+                    args: vec![expr, Expr::Literal(Literal::Text(form.into()))],
+                };
+                expr = if neg { Expr::Not(Box::new(pred)) } else { pred };
             } else if self.eat_keyword("distinct") {
                 self.expect_keyword("from")?;
                 let right = self.parse_bitor()?;
@@ -13894,13 +13920,22 @@ impl Parser {
             self.expect(Token::RParen, "')'")?;
             // v0.87: row-wise `(a, b) = ANY (VALUES ...)` desugars via
             // the row-IN path; other row-wise ops over VALUES are 0A000.
-            if let Expr::Row(row_items) = &left {
+            if let Expr::Row(_) = &left {
                 match (&op, quant_kind) {
-                    (QuantOp::Cmp(CmpOp::Eq), QuantKind::Any) => {
-                        return self.desugar_row_in_values(row_items.clone(), rows, false);
-                    }
-                    (QuantOp::Cmp(CmpOp::Ne), QuantKind::All) => {
-                        return self.desugar_row_in_values(row_items.clone(), rows, true);
+                    (QuantOp::Cmp(_), _) => {
+                        // v2.65: row-wise quantified comparisons
+                        // over VALUES keep the Quantified form (PG19
+                        // ROWCOMPARE_SUBLINK over a VALUES subquery);
+                        // eval_quantified runs the VALUES as a
+                        // subquery with standard ANY/ALL semantics
+                        // (= ANY is row-IN; <> ALL its negation).
+                        let sub = Self::values_branch(rows);
+                        return Ok(Expr::Quantified {
+                            left: Box::new(left),
+                            op,
+                            quant: quant_kind,
+                            sub: Box::new(sub),
+                        });
                     }
                     _ => {
                         return Err(SqlError {
@@ -13952,6 +13987,74 @@ impl Parser {
                 };
             }
             return Ok(expr);
+        }
+        // Parenthesized subquery form: `op ANY ((SELECT ...))`
+        // (PG19: the ANY argument is a subquery in its own parens;
+        // create_view's array-sublink case spells it this way).
+        if matches!(self.peek(), Token::LParen)
+            && matches!(self.peek2(), Token::Ident(s) if s == "select")
+        {
+            self.next();
+            let sub = self.parse_subquery()?;
+            self.expect(Token::RParen, "')'")?;
+            // v2.65: `ANY ((SELECT ...)::type)` — the cast makes the
+            // parenthesized subquery a scalar ARRAY expression, not
+            // a subquery argument (PG19: it succeeds as element-wise
+            // ANY; create_view line 699). Build the array form over
+            // a Cast of the ScalarSub.
+            if matches!(self.peek(), Token::ColonColon) {
+                self.next();
+                let (to, written) = self.parse_type_name()?;
+                self.expect(Token::RParen, "')'")?;
+                let arr = Expr::Cast {
+                    expr: Box::new(Expr::ScalarSub(Box::new(sub))),
+                    to,
+                    written,
+                    ts_typmod: None,
+                };
+                let op_txt = match &op {
+                    QuantOp::Cmp(c) => c.sql().to_string(),
+                    QuantOp::User(name) => format!("user:{}", name),
+                };
+                let quant_txt = if quant_kind == QuantKind::All {
+                    "all"
+                } else {
+                    "any"
+                };
+                return Ok(Expr::Func {
+                    name: "__any_all_array".to_string(),
+                    args: vec![
+                        left,
+                        Expr::Literal(Literal::Text(op_txt.into())),
+                        Expr::Literal(Literal::Text(quant_txt.into())),
+                        arr,
+                    ],
+                });
+            }
+            self.expect(Token::RParen, "')'")?;
+            match (&op, quant_kind) {
+                (QuantOp::Cmp(CmpOp::Eq), QuantKind::Any) => {
+                    return Ok(Expr::InSub {
+                        expr: Box::new(left),
+                        sub: Box::new(sub),
+                        neg: false,
+                    });
+                }
+                (QuantOp::Cmp(CmpOp::Ne), QuantKind::All) => {
+                    return Ok(Expr::InSub {
+                        expr: Box::new(left),
+                        sub: Box::new(sub),
+                        neg: true,
+                    });
+                }
+                _ => {}
+            }
+            return Ok(Expr::Quantified {
+                left: Box::new(left),
+                op,
+                quant: quant_kind,
+                sub: Box::new(sub),
+            });
         }
         // Subquery form.
         if matches!(self.peek(), Token::Ident(s) if s == "select") {
@@ -15336,6 +15439,9 @@ impl Parser {
             "position" => return self.parse_position(),
             "substring" => return self.parse_substring(),
             "overlay" => return self.parse_overlay(),
+            // v2.65: NORMALIZE(text [, form]) — the form is a bare
+            // identifier keyword (NFC/NFD/NFKC/NFKD), not an expression.
+            "normalize" => return self.parse_normalize(),
             // v0.80: `GROUPING(...)` is PG19's grouping-set mask function
             // (a dedicated grammar production, not a regular function).
             // Quoted variants (e.g. `"Grouping"(...)`) keep the generic
@@ -17523,9 +17629,10 @@ impl Parser {
             });
         }
         self.expect(Token::RParen, "')'")?;
-        // trim(str) -> btrim(str)
+        // trim(str) -> btrim(str); a spec without FROM/chars
+        // keeps its mode (trim(trailing ' x ') is rtrim).
         Ok(Expr::Func {
-            name: "btrim".to_string(),
+            name: func_name,
             args: vec![first],
         })
     }
@@ -17615,6 +17722,35 @@ impl Parser {
         }
         Ok(Expr::Func {
             name: "overlay".to_string(),
+            args,
+        })
+    }
+
+    /// v2.65: `NORMALIZE(text [, form])` (PG19 gram.y NormaliseExpr):
+    /// the optional form is one of the bare keywords NFC (default),
+    /// NFD, NFKC, NFKD. Desugars to `normalize(text, 'FORM')` with
+    /// the form as a text literal (one-arg form keeps one arg).
+    pub(crate) fn parse_normalize(&mut self) -> Result<Expr, SqlError> {
+        self.expect(Token::LParen, "'('")?;
+        let s = self.parse_or()?;
+        let mut args = vec![s];
+        if *self.peek() == Token::Comma {
+            self.next();
+            match self.next() {
+                Token::Ident(f) if matches!(f.as_str(), "nfc" | "nfd" | "nfkc" | "nfkd") => {
+                    args.push(Expr::Literal(Literal::Text(f.to_ascii_uppercase().into())));
+                }
+                other => {
+                    return Err(err(format!(
+                        "syntax error: expected normalization form after ',', found {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        self.expect(Token::RParen, "')'")?;
+        Ok(Expr::Func {
+            name: "normalize".to_string(),
             args,
         })
     }
@@ -20264,6 +20400,39 @@ impl Parser {
         Ok(left)
     }
 
+    /// v2.65: shared tail for FROM-item expression functions
+    /// (CAST / COLLATION FOR / CURRENT_DATE and friends): ordinality,
+    /// alias, column aliases — the same clauses the generic
+    /// function branch parses.
+    fn finish_from_function(
+        &mut self,
+        name: String,
+        args: Vec<Expr>,
+        lateral: bool,
+    ) -> Result<FromItem, SqlError> {
+        let ordinality = self.parse_opt_ordinality()?;
+        let save_as = self.pos;
+        let alias = if self.eat_keyword("as") && *self.peek() == Token::LParen {
+            None
+        } else {
+            self.pos = save_as;
+            self.parse_alias_opt()?
+        };
+        let (col_aliases, col_defs) = self.parse_col_defs_or_aliases()?;
+        Ok(FromItem::Function {
+            name,
+            args,
+            alias,
+            col_aliases,
+            col_defs,
+            lateral,
+            json_table: None,
+            xml_table: None,
+            ordinality,
+            rows_from: Vec::new(),
+        })
+    }
+
     pub(crate) fn parse_from_primary(&mut self) -> Result<FromItem, SqlError> {
         // v1.10: explicit `LATERAL` (PG19 gram.y `table_ref`:
         // `LATERAL_P func_table` and `LATERAL_P select_with_parens` —
@@ -20579,6 +20748,70 @@ impl Parser {
             }
             Ok(item)
         } else {
+            // v2.65: PG19 func_table special forms (create_view
+            // tt20v): CAST(x AS t), COLLATION FOR (x), CURRENT_DATE
+            // as FROM items — single-output expression RTEs, stored
+            // as FromItem::Function with the marker names the
+            // executor/describe/deparser all recognize
+            // (exec::join::is_from_expr_function).
+            if let Token::Ident(s) = self.peek() {
+                if s == "cast" && matches!(self.peek2(), Token::LParen) {
+                    self.next();
+                    self.next();
+                    let inner = self.parse_or()?;
+                    self.expect_keyword("as")?;
+                    let (to, written) = self.parse_type_name()?;
+                    self.expect(Token::RParen, "')'")?;
+                    let cast = Expr::Cast {
+                        expr: Box::new(inner),
+                        to,
+                        written,
+                        ts_typmod: None,
+                    };
+                    return self.finish_from_function("cast".to_string(), vec![cast], lateral);
+                }
+                if s == "collation" && matches!(self.peek2(), Token::Ident(f) if f == "for") {
+                    self.next();
+                    self.next();
+                    self.expect(Token::LParen, "'('")?;
+                    let inner = self.parse_or()?;
+                    self.expect(Token::RParen, "')'")?;
+                    return self.finish_from_function(
+                        "collation for".to_string(),
+                        vec![inner],
+                        lateral,
+                    );
+                }
+                if s == "current_date" && !matches!(self.peek2(), Token::LParen | Token::Dot) {
+                    self.next();
+                    return self.finish_from_function("current_date".to_string(), vec![], lateral);
+                }
+                // v2.65: the remaining SQL value-function FROM
+                // forms (tt201v's `(select * from CURRENT_TIME)`
+                // family): bare keyword forms with no argument
+                // list. A following '(' belongs to the generic
+                // function path (precision forms), which the
+                // executor also recognizes.
+                if matches!(
+                    s.as_str(),
+                    "current_time"
+                        | "current_timestamp"
+                        | "localtime"
+                        | "localtimestamp"
+                        | "current_catalog"
+                        | "current_role"
+                        | "current_schema"
+                        | "current_user"
+                        | "user"
+                        | "session_user"
+                        | "system_user"
+                ) && !matches!(self.peek2(), Token::LParen | Token::Dot)
+                {
+                    let n = s.clone();
+                    self.next();
+                    return self.finish_from_function(n, vec![], lateral);
+                }
+            }
             // v1.12: an unquoted reserved keyword (e.g. WHERE, GROUP)
             // cannot be a table name (PG19 gram.y: relation_expr takes a
             // qualified name, and reserved words are not valid there).
@@ -23808,11 +24041,15 @@ pub(crate) fn try_split_create_view(text: &str) -> Option<Result<Stmt, SqlError>
             rest = skip_ws_comments(r3);
         }
     }
-    // v0.9: TEMP views are accepted as regular views (documented: no
-    // session-local temp namespace yet).
+    // v0.9: TEMP views land in the session's pg_temp namespace
+    // (v2.65: the name is qualified with pg_temp so the catalog
+    // layer can mark the view temporary, like PG).
+    let mut temp_view = false;
     if let Some(r) = match_kw(rest, "temporary") {
+        temp_view = true;
         rest = skip_ws_comments(r);
     } else if let Some(r) = match_kw(rest, "temp") {
+        temp_view = true;
         rest = skip_ws_comments(r);
     }
     // v1.96: CREATE MATERIALIZED VIEW.
@@ -23836,6 +24073,12 @@ pub(crate) fn try_split_create_view(text: &str) -> Option<Result<Stmt, SqlError>
     } else {
         (name0, r)
     };
+    // v2.65: an unqualified TEMP VIEW name lands in pg_temp.
+    let name = if temp_view && !name.contains('.') {
+        format!("pg_temp.{}", name)
+    } else {
+        name
+    };
     rest = skip_ws_comments(r);
     // Optional column alias list.
     let mut col_aliases = Vec::new();
@@ -23858,6 +24101,8 @@ pub(crate) fn try_split_create_view(text: &str) -> Option<Result<Stmt, SqlError>
     // options security_barrier / security_invoker / check_option.
     // v2.18: check_option is tri-state (local / cascaded flavors).
     let mut security_invoker = false;
+    // v2.65: explicitly-set reloptions in written order.
+    let mut reloptions: Vec<(String, String)> = Vec::new();
     let mut check_option = crate::storage::CheckOption::None;
     if let Some(r) = match_kw(rest, "with") {
         let r2 = skip_ws_comments(r);
@@ -23915,8 +24160,19 @@ pub(crate) fn try_split_create_view(text: &str) -> Option<Result<Stmt, SqlError>
                     }
                 };
                 match oname.as_str() {
-                    "security_invoker" => security_invoker = truthy,
-                    "security_barrier" => {}
+                    "security_invoker" => {
+                        security_invoker = truthy;
+                        reloptions.push((
+                            oname.clone(),
+                            if truthy { "true" } else { "false" }.to_string(),
+                        ));
+                    }
+                    "security_barrier" => {
+                        reloptions.push((
+                            oname.clone(),
+                            if truthy { "true" } else { "false" }.to_string(),
+                        ));
+                    }
                     _ => {
                         return Some(Err(err(format!("unrecognized parameter \"{}\"", oname))));
                     }
@@ -24001,6 +24257,7 @@ pub(crate) fn try_split_create_view(text: &str) -> Option<Result<Stmt, SqlError>
         col_aliases,
         or_replace,
         security_invoker,
+        reloptions,
         check_option,
         matview,
         with_data,
@@ -24026,6 +24283,206 @@ pub fn collect_table_refs(sel: &SelectStmt, out: &mut Vec<String>) {
     }
     for fi in &sel.from {
         from_item(fi, out);
+    }
+    // v2.65: subqueries in expressions (WHERE EXISTS / IN /
+    // scalar / quantified / target lists / join quals) reference
+    // relations too — mytempview (create_view) reads tmptbl only
+    // through a WHERE EXISTS subquery, and its temp-ness (PG:
+    // a view over a temp object becomes temp) depends on the dep
+    // being recorded.
+    fn expr_refs(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::ScalarSub(s) | Expr::ArraySubquery(s) => collect_table_refs(s, out),
+            Expr::InSub { expr, sub, .. } => {
+                expr_refs(expr, out);
+                collect_table_refs(sub, out);
+            }
+            Expr::Quantified { left, sub, .. } => {
+                expr_refs(left, out);
+                collect_table_refs(sub, out);
+            }
+            Expr::Exists { sub, .. } => collect_table_refs(sub, out),
+            Expr::JsonArraySubq { query, .. } => collect_table_refs(query, out),
+            Expr::Arith { left, right, .. }
+            | Expr::Cmp { left, right, .. }
+            | Expr::IsDistinctFrom { left, right, .. }
+            | Expr::JsonOp { left, right, .. } => {
+                expr_refs(left, out);
+                expr_refs(right, out);
+            }
+            Expr::And(l, r) | Expr::Or(l, r) | Expr::Concat(l, r) => {
+                expr_refs(l, out);
+                expr_refs(r, out);
+            }
+            Expr::Not(e)
+            | Expr::Neg(e)
+            | Expr::BitNot(e)
+            | Expr::IsNull { expr: e, .. }
+            | Expr::IsBool { expr: e, .. }
+            | Expr::Collate { expr: e, .. }
+            | Expr::CollationFor { expr: e }
+            | Expr::FieldAccess { expr: e, .. }
+            | Expr::Cast { expr: e, .. }
+            | Expr::CastNamed { expr: e, .. } => expr_refs(e, out),
+            Expr::AtTimeZone { expr, zone } => {
+                expr_refs(expr, out);
+                if let Some(z) = zone {
+                    expr_refs(z, out);
+                }
+            }
+            Expr::Like { expr, pattern, .. } => {
+                expr_refs(expr, out);
+                expr_refs(pattern, out);
+            }
+            Expr::Regex { expr, pattern, .. } => {
+                expr_refs(expr, out);
+                expr_refs(pattern, out);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                expr_refs(expr, out);
+                expr_refs(low, out);
+                expr_refs(high, out);
+            }
+            Expr::Func { args, .. } => {
+                for a in args {
+                    expr_refs(a, out);
+                }
+            }
+            Expr::NamedArg { expr, .. } => expr_refs(expr, out),
+            Expr::Extract { from, .. } => expr_refs(from, out),
+            Expr::Row(elems) | Expr::ArrayCtor { elems, .. } => {
+                for el in elems {
+                    expr_refs(el, out);
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                if let Some(o) = operand {
+                    expr_refs(o, out);
+                }
+                for (w, r) in whens {
+                    expr_refs(w, out);
+                    expr_refs(r, out);
+                }
+                if let Some(e) = else_ {
+                    expr_refs(e, out);
+                }
+            }
+            Expr::Agg {
+                arg,
+                arg2,
+                filter,
+                agg_order_by,
+                ..
+            } => {
+                if let Some(a) = arg {
+                    expr_refs(a, out);
+                }
+                if let Some(a) = arg2 {
+                    expr_refs(a, out);
+                }
+                if let Some(f) = filter {
+                    expr_refs(f, out);
+                }
+                for t in agg_order_by {
+                    expr_refs(&t.expr, out);
+                }
+            }
+            Expr::WithinGroup {
+                direct_args,
+                within_order_by,
+                filter,
+                ..
+            } => {
+                for a in direct_args {
+                    expr_refs(a, out);
+                }
+                for t in within_order_by {
+                    expr_refs(&t.expr, out);
+                }
+                if let Some(f) = filter {
+                    expr_refs(f, out);
+                }
+            }
+            Expr::Window {
+                args,
+                partition_by,
+                order_by,
+                filter,
+                ..
+            } => {
+                for a in args {
+                    expr_refs(a, out);
+                }
+                for p in partition_by {
+                    expr_refs(p, out);
+                }
+                for t in order_by {
+                    expr_refs(&t.expr, out);
+                }
+                if let Some(f) = filter {
+                    expr_refs(f, out);
+                }
+            }
+            Expr::Subscript { array, indices } => {
+                expr_refs(array, out);
+                for i in indices {
+                    expr_refs(i, out);
+                }
+            }
+            Expr::Slice { array, bounds } => {
+                expr_refs(array, out);
+                for (lo, hi) in bounds {
+                    if let Some(e) = lo {
+                        expr_refs(e, out);
+                    }
+                    if let Some(e) = hi {
+                        expr_refs(e, out);
+                    }
+                }
+            }
+            Expr::UserOp { left, right, .. } => {
+                expr_refs(left, out);
+                expr_refs(right, out);
+            }
+            _ => {}
+        }
+    }
+    for item in &sel.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            expr_refs(expr, out);
+        }
+    }
+    if let Some(w) = &sel.where_ {
+        expr_refs(w, out);
+    }
+    if let Some(h) = &sel.having {
+        expr_refs(h, out);
+    }
+    for set in &sel.group_by {
+        for e in set {
+            expr_refs(e, out);
+        }
+    }
+    fn from_quals(fi: &FromItem, out: &mut Vec<String>) {
+        if let FromItem::Join {
+            left, right, on, ..
+        } = fi
+        {
+            from_quals(left, out);
+            from_quals(right, out);
+            if let Some(on) = on {
+                expr_refs(on, out);
+            }
+        }
+    }
+    for fi in &sel.from {
+        from_quals(fi, out);
     }
     // v2.61: set-operation branches and CTE bodies reference
     // relations too — a UNION or WITH view over a table depends on

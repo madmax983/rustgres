@@ -55,6 +55,10 @@ pub(crate) fn pg_class_schema() -> Vec<QCol> {
         // every relation (all objects live in the database's
         // default tablespace in this engine).
         ("reltablespace", ColType::Int),
+        // v2.65: reloptions (appended; PG19 pg_class text[]) —
+        // NULL except for views with explicitly-set options
+        // (Database::view_reloptions).
+        ("reloptions", ColType::Array(ArrayElem::Text)),
     ]
     .into_iter()
     .map(|(n, ty)| QCol {
@@ -108,6 +112,43 @@ fn relnamespace_oid(db: &Database, key: &str) -> i64 {
         return schema_oid(sch);
     }
     2200
+}
+
+/// v2.65: is this view a temporary view for pg_class purposes —
+/// any dependency (transitively, through other views) is one of
+/// the session's temp tables (PG19 RangeVarAdjustRelationPersistence:
+/// a view over temp objects is itself temp).
+/// v2.65: public wrapper for the pg_views scan (rules.rs).
+/// v2.65: key-aware temp check — a view stored under a pg_temp.*
+/// key (CREATE TEMP VIEW) is temporary regardless of its deps;
+/// otherwise the dep walk decides (temp table / temp sequence /
+/// temp view, transitively).
+pub(crate) fn view_is_temp_key(db: &Database, session: u64, key: &str, v: &ViewDef) -> bool {
+    key.starts_with("pg_temp.") || view_is_temp(db, session, v)
+}
+
+fn view_is_temp(db: &Database, session: u64, v: &ViewDef) -> bool {
+    let mut frontier: Vec<&str> = v.deps.iter().map(|d| d.as_str()).collect();
+    let mut seen: std::collections::HashSet<&str> = frontier.iter().copied().collect();
+    while let Some(d) = frontier.pop() {
+        if db.is_temp_table(session, d) || db.is_temp_sequence(session, d) {
+            return true;
+        }
+        // Dep names are as written in the view's query; the dep
+        // view may be stored under a schema-qualified key.
+        let dep_views = db
+            .views
+            .get(d)
+            .or_else(|| db.view_suffix_key(d).and_then(|k| db.views.get(k.as_str())));
+        if let Some(dep_v) = dep_views.and_then(|vs| vs.iter().find(|x| x.dropped_xmax == 0)) {
+            for dd in &dep_v.deps {
+                if seen.insert(dd.as_str()) {
+                    frontier.push(dd.as_str());
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn pg_class_scan(
@@ -326,6 +367,61 @@ pub(crate) fn pg_class_scan(
             });
         }
     }
+    // v2.65: view rows (relkind 'v', 'm' for materialized views) —
+    // pg_class carried no view rows before this, so relname scans
+    // over view namespaces found nothing. OIDs are the engine's
+    // deterministic name_oid stand-ins (the same values the
+    // regclass cast resolves for views). Rows built before this
+    // point get a NULL reloptions cell appended first (the column
+    // is last in the schema).
+    for r in rows.iter_mut() {
+        let mut cells = r.cells.clone().into_cells();
+        cells.push(Value::Null);
+        r.cells = Row::new(cells);
+    }
+    {
+        let mut vkeys: Vec<&String> = db.views.keys().collect();
+        vkeys.sort();
+        for key in vkeys {
+            let Some(v) = db.find_view(key, snap, own) else {
+                continue;
+            };
+            let oid = name_oid(key) as i64;
+            let temp = view_is_temp_key(db, session, key, v);
+            let kind_byte = if v.matview { b'm' } else { b'v' };
+            let mut cells = vec![
+                Value::Int(oid),
+                Value::text(key.rsplit('.').next().unwrap_or(key.as_str())),
+                Value::Int(0),
+                Value::SingleChar(kind_byte),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Int(if temp {
+                    schema_oid("pg_temp")
+                } else {
+                    relnamespace_oid(db, key)
+                }),
+                Value::Int(0),
+            ];
+            cells.extend(rel_stats_cells(db, key, kind_byte));
+            cells.push(Value::Int(oid));
+            cells.push(Value::SingleChar(if temp { b't' } else { b'p' }));
+            cells.push(Value::Int(0));
+            cells.push(match db.view_reloptions.get(key) {
+                Some(opts) if !opts.is_empty() => text_array(
+                    opts.iter()
+                        .map(|(k, val)| format!("{}={}", k, val))
+                        .collect(),
+                ),
+                _ => Value::Null,
+            });
+            rows.push(QRow {
+                cells: Row::new(cells),
+                prov: Vec::new(),
+            });
+        }
+    }
     // v0.95: the virtual pg_class catalog lists itself (OID 1259, like
     // PG19), unless a real table shadows it.
     if !rows
@@ -349,6 +445,7 @@ pub(crate) fn pg_class_scan(
         cells.push(Value::Int(1259));
         cells.push(Value::SingleChar(b'p'));
         cells.push(Value::Int(0));
+        cells.push(Value::Null);
         rows.push(QRow {
             cells: Row::new(cells),
             prov: Vec::new(),
@@ -6060,6 +6157,22 @@ pub(crate) fn pg_namespace_scan(db: &Database) -> (Vec<QCol>, Vec<QRow>) {
                 Value::Int(schema_oid(s)),
                 Value::text(s.as_str()),
                 Value::Int(role_oid_pub(&owner) as i64),
+                Value::Null,
+            ]),
+            prov: Vec::new(),
+        });
+    }
+    // v2.65: the session temp namespace row (PG names it pg_temp_N
+    // with a per-backend oid; this engine's stand-in is the fixed
+    // "pg_temp" with schema_oid("pg_temp"), matching the temp
+    // tables' pg_class relnamespace). create_view's
+    // `nspname LIKE 'pg_temp%'` scans need the row to exist.
+    if !db.schemas.iter().any(|s| s == "pg_temp") {
+        rows.push(QRow {
+            cells: Row::new(vec![
+                Value::Int(schema_oid("pg_temp")),
+                Value::text("pg_temp"),
+                Value::Int(role_oid_pub("postgres") as i64),
                 Value::Null,
             ]),
             prov: Vec::new(),

@@ -2999,14 +2999,6 @@ pub(crate) fn return_rule_oid(view: &str) -> i64 {
     2_000_000_000 + (h % 100_000_000) as i64
 }
 
-fn return_ruledef_text(view: &str, query: &str) -> String {
-    format!(
-        "CREATE RULE _RETURN AS ON SELECT TO {} DO INSTEAD {};",
-        view,
-        query.trim().trim_end_matches(';')
-    )
-}
-
 pub(crate) fn pg_rewrite_schema() -> Vec<QCol> {
     let q = "pg_rewrite";
     vec![
@@ -3077,7 +3069,10 @@ pub(crate) fn pg_rewrite_scan(
             cells: Row::new(vec![
                 Value::Int(return_rule_oid(vname)),
                 Value::text("_RETURN"),
-                Value::Int(0),
+                // v2.65: ev_class is the view's own pg_class oid
+                // (was 0, so `ev_class = 'v'::regclass` filters in
+                // create_view found no _RETURN row).
+                Value::Int(crate::exec::catalog::name_oid(vname) as i64),
                 Value::Int(2200),
                 Value::SingleChar(b'1'),
                 Value::SingleChar(b'O'),
@@ -3157,10 +3152,82 @@ pub(crate) fn pg_rules_scan(
     (schema, rows)
 }
 
+pub(crate) fn pg_views_schema() -> Vec<QCol> {
+    let q = "pg_views";
+    vec![
+        qcol(q, "schemaname", ColType::Text),
+        qcol(q, "viewname", ColType::Text),
+        qcol(q, "viewowner", ColType::Text),
+        qcol(q, "definition", ColType::Text),
+    ]
+}
+
+/// v2.65: pg_views (PG19 system_views.sql: pg_class relkind 'v'
+/// joined to pg_namespace; definition is pg_get_viewdef). Before
+/// this milestone pg_views did not exist at all (42P01). Temp
+/// views report the pg_temp schemaname, like pg_class.
+pub(crate) fn pg_views_scan(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+) -> (Vec<QCol>, Vec<QRow>) {
+    let db = &eng.db;
+    let schema = pg_views_schema();
+    let mut rows: Vec<QRow> = Vec::new();
+    let mut views: Vec<&String> = db.views.keys().collect();
+    views.sort();
+    for vname in views {
+        let Some(v) = db.find_view(vname, snap, own) else {
+            continue;
+        };
+        if v.matview {
+            continue;
+        }
+        let temp = crate::exec::catalog::view_is_temp_key(db, session, vname, v);
+        let (schema_name, leaf) = if temp {
+            (
+                "pg_temp".to_string(),
+                vname
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(vname.as_str())
+                    .to_string(),
+            )
+        } else {
+            match vname.rsplit_once('.') {
+                Some((s, l)) => (s.to_string(), l.to_string()),
+                None => ("public".to_string(), vname.clone()),
+            }
+        };
+        rows.push(QRow {
+            cells: Row::new(vec![
+                Value::text(schema_name.as_str()),
+                Value::text(leaf.as_str()),
+                Value::text(v.owner.as_str()),
+                Value::text(
+                    crate::exec::viewdef::viewdef_text(eng, snap, own, session, vname, v, false)
+                        .as_str(),
+                ),
+            ]),
+            prov: Vec::new(),
+        });
+    }
+    (schema, rows)
+}
+
 /// pg_get_ruledef(oid): the reconstructed rule text, the _RETURN
 /// text for a view's synthetic OID, or NULL for an unknown OID
 /// (PG19 ruleutils behavior for a missing rewrite row).
-pub(crate) fn ruledef_by_oid(db: &Database, snap: &Snapshot, own: u64, oid: i64) -> Value {
+pub(crate) fn ruledef_by_oid(
+    eng: &Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    oid: i64,
+    pretty: bool,
+) -> Value {
+    let db = &eng.db;
     for (rel, rs) in &db.rules {
         for r in rs {
             if r.oid as i64 == oid {
@@ -3171,13 +3238,25 @@ pub(crate) fn ruledef_by_oid(db: &Database, snap: &Snapshot, own: u64, oid: i64)
     for vname in db.views.keys() {
         if return_rule_oid(vname) == oid {
             if let Some(v) = db.find_view(vname, snap, own) {
-                return Value::text(
-                    return_ruledef_text(
-                        vname.rsplit('.').next().unwrap_or(vname.as_str()),
-                        &v.query,
+                // v2.65: the _RETURN action is the view's query,
+                // deparsed by the ruleutils engine (exec::viewdef);
+                // PG19's text is `CREATE RULE "_RETURN" AS` /
+                // `ON SELECT TO <view> DO INSTEAD ` + viewdef.
+                let def =
+                    crate::exec::viewdef::viewdef_text(eng, snap, own, session, vname, v, pretty);
+                let leaf = vname.rsplit('.').next().unwrap_or(vname.as_str());
+                let text = if pretty {
+                    format!(
+                        "CREATE RULE \"_RETURN\" AS\nON SELECT TO {} DO INSTEAD {}",
+                        leaf, def
                     )
-                    .as_str(),
-                );
+                } else {
+                    format!(
+                        "CREATE RULE \"_RETURN\" AS ON SELECT TO {} DO INSTEAD {}",
+                        leaf, def
+                    )
+                };
+                return Value::text(text.as_str());
             }
         }
     }

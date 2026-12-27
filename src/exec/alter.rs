@@ -2195,6 +2195,89 @@ pub(crate) fn exec_alter_one(
                     });
                 }
             }
+            // v2.65: PG records a dependency of a view on a PK /
+            // UNIQUE constraint when the view's GROUP BY relies on
+            // it for functional dependency (create_view's
+            // key_dependent_view: SELECT * ... GROUP BY key over
+            // the PK). Dropping such a constraint without CASCADE
+            // is 2BP01.
+            if !*cascade {
+                let con_cols: Option<Vec<String>> = eng
+                    .db
+                    .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+                    .and_then(|t| match resolve_drop_ref(t, con) {
+                        Some(super::locality::ConRef::PKey(cols))
+                        | Some(super::locality::ConRef::Unique(cols)) => Some(cols),
+                        _ => None,
+                    });
+                if let Some(cols) = con_cols {
+                    let leaf = name.rsplit('.').next().unwrap_or(name);
+                    let mut dep_view: Option<String> = None;
+                    'outer: for (vk, vs) in eng.db.views.iter() {
+                        for v in vs.iter().filter(|v| v.dropped_xmax == 0) {
+                            let on_table = v
+                                .deps
+                                .iter()
+                                .any(|d| d == name || d.rsplit('.').next() == Some(leaf));
+                            if !on_table {
+                                continue;
+                            }
+                            let Ok(crate::sql::Stmt::Select(sel)) =
+                                crate::sql::parse_statement(&v.query)
+                            else {
+                                continue;
+                            };
+                            // Simple single-table query whose
+                            // GROUP BY is exactly the constraint's
+                            // columns.
+                            if sel.from.len() != 1 || sel.group_by.is_empty() {
+                                continue;
+                            }
+                            let from_leaf = match &sel.from[0] {
+                                crate::sql::FromItem::Table { name: tn, .. } => {
+                                    tn.rsplit('.').next().unwrap_or(tn.as_str())
+                                }
+                                _ => continue,
+                            };
+                            if from_leaf != leaf {
+                                continue;
+                            }
+                            let mut gb: Vec<&str> = Vec::new();
+                            let mut simple = true;
+                            for set in &sel.group_by {
+                                for e in set {
+                                    match e {
+                                        crate::sql::Expr::Column { name: cn, .. } => {
+                                            gb.push(cn.as_str())
+                                        }
+                                        _ => {
+                                            simple = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if simple
+                                && gb.len() == cols.len()
+                                && cols.iter().all(|c| gb.contains(&c.as_str()))
+                            {
+                                dep_view =
+                                    Some(vk.rsplit('.').next().unwrap_or(vk.as_str()).to_string());
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if let Some(_dv) = dep_view {
+                        return Err(exec_err(
+                            "2BP01",
+                            format!(
+                                "cannot drop constraint {} on table {} because other objects depend on it",
+                                con, leaf
+                            ),
+                        ));
+                    }
+                }
+            }
             // v2.15: PG19 refuses to drop an FK constraint while
             // deferred events for it are pending in this
             // transaction (55000, naming the leaf that holds the

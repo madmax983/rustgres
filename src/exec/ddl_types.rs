@@ -77,10 +77,22 @@ pub(crate) fn exec_create_type(
         for (_, fty, nested) in fields {
             if *fty == ColType::Composite {
                 let nested_name = nested.as_deref().unwrap_or(name);
+                // v2.65: a field may also be a table/view rowtype
+                // (PG19: every relation has a composite rowtype;
+                // CREATE TYPE t AS (x int8_tbl) is the create_view
+                // suite's nestedcomposite case). Rowtype fields
+                // resolve through composite_fields_of_type_name's
+                // table/view fallback at use sites.
+                let rowtype_ok = eng
+                    .db
+                    .find_table(nested_name, ctx.snap, &[ctx.own], ctx.session)
+                    .is_some()
+                    || eng.db.find_view(nested_name, ctx.snap, ctx.own).is_some();
                 match eng.db.find_type(nested_name) {
                     // v1.96: a field may be of composite OR domain
                     // type (both ride the Composite marker).
                     Some(st) if st.composite.is_some() || st.domain.is_some() => {}
+                    _ if rowtype_ok => {}
                     _ => {
                         return Err(exec_err(
                             "42704",

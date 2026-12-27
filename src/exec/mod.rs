@@ -124,6 +124,7 @@ pub(crate) mod ts_headline;
 pub(crate) mod ts_ispell;
 pub(crate) mod tsdict;
 pub(crate) mod tsearch;
+mod viewdef;
 mod viewdml;
 mod views;
 mod window;
@@ -472,6 +473,9 @@ mod v263_tests;
 #[cfg(test)]
 #[path = "test_mods/v264_tests.rs"]
 mod v264_tests;
+#[cfg(test)]
+#[path = "test_mods/v265_tests.rs"]
+mod v265_tests;
 #[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;

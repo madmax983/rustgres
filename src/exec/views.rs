@@ -6,6 +6,57 @@ use super::*;
 // v0.9: views.
 // ============================================================================
 
+/// v2.65: true when the stored dependency closure of view `start`
+/// (following ViewDef.deps through the views map) contains a cycle.
+/// PG permits mutually-recursive view definitions (the recursion is
+/// only detected when such a view is expanded), so any code that
+/// walks the closure by expansion must check this first.
+pub(crate) fn view_dep_closure_cycles(db: &crate::storage::Database, start: &str) -> bool {
+    fn key_of(db: &crate::storage::Database, name: &str) -> Option<String> {
+        if db.views.contains_key(name) {
+            Some(name.to_string())
+        } else {
+            db.view_suffix_key(name)
+        }
+    }
+    fn live_deps(db: &crate::storage::Database, key: &str) -> Vec<String> {
+        db.views
+            .get(key)
+            .and_then(|vs| vs.iter().rev().find(|v| v.dropped_xmax == 0))
+            .map(|v| v.deps.clone())
+            .unwrap_or_default()
+    }
+    let Some(start_key) = key_of(db, start) else {
+        return false;
+    };
+    // Iterative DFS with a path set: a dep that resolves to a key
+    // already on the current path closes a cycle.
+    let mut stack: Vec<(String, usize)> = vec![(start_key.clone(), 0)];
+    let mut on_path: Vec<String> = vec![start_key];
+    let mut deps_stack: Vec<Vec<String>> = vec![live_deps(db, &on_path[0])];
+    while let Some((_, idx)) = stack.last_mut() {
+        let deps = &deps_stack[deps_stack.len() - 1];
+        if *idx >= deps.len() {
+            stack.pop();
+            deps_stack.pop();
+            on_path.pop();
+            continue;
+        }
+        let dep = deps[*idx].clone();
+        *idx += 1;
+        let Some(k) = key_of(db, &dep) else {
+            continue;
+        };
+        if on_path.contains(&k) {
+            return true;
+        }
+        on_path.push(k.clone());
+        deps_stack.push(live_deps(db, &k));
+        stack.push((k, 0));
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_create_view(
     eng: &mut Engine,
@@ -15,6 +66,7 @@ pub(crate) fn exec_create_view(
     col_aliases: &[String],
     or_replace: bool,
     security_invoker: bool,
+    reloptions: &[(String, String)],
     check_option: crate::storage::CheckOption,
     matview: bool,
     with_data: bool,
@@ -181,6 +233,69 @@ pub(crate) fn exec_create_view(
     }
     let mut deps = Vec::new();
     collect_table_refs(&select, &mut deps);
+    // v2.65: a nextval('seq') in the query is a dependency too
+    // (PG records it; a view over a temporary sequence is itself
+    // temporary — create_view's v13_temp).
+    {
+        fn seq_refs(e: &Expr, deps: &mut Vec<String>) {
+            match e {
+                Expr::Func { name, args } => {
+                    if name == "nextval" {
+                        if let Some(Expr::Literal(Literal::Text(s))) = args.first() {
+                            let leaf = s
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(s.as_ref())
+                                .trim_matches('"')
+                                .to_string();
+                            if !deps.contains(&leaf) {
+                                deps.push(leaf);
+                            }
+                        }
+                    }
+                    for a in args {
+                        seq_refs(a, deps);
+                    }
+                }
+                Expr::Arith { left, right, .. }
+                | Expr::Cmp { left, right, .. }
+                | Expr::And(left, right)
+                | Expr::Or(left, right) => {
+                    seq_refs(left, deps);
+                    seq_refs(right, deps);
+                }
+                Expr::Cast { expr, .. } | Expr::CastNamed { expr, .. } => seq_refs(expr, deps),
+                _ => {}
+            }
+        }
+        fn walk_sel(sel: &SelectStmt, deps: &mut Vec<String>) {
+            for item in &sel.items {
+                if let SelectItem::Expr { expr, .. } = item {
+                    seq_refs(expr, deps);
+                }
+            }
+            if let Some(w) = &sel.where_ {
+                seq_refs(w, deps);
+            }
+            for cte in &sel.with {
+                match &cte.body {
+                    CteBody::Simple(s) => walk_sel(s, deps),
+                    CteBody::Union { left, right, .. } => {
+                        walk_sel(left, deps);
+                        walk_sel(right, deps);
+                    }
+                    CteBody::Dml(_) => {}
+                }
+            }
+            if let Some(so) = &sel.set_op {
+                walk_sel(&so.left, deps);
+                for br in &so.chain {
+                    walk_sel(&br.right, deps);
+                }
+            }
+        }
+        walk_sel(&select, &mut deps);
+    }
     // v2.18: collect_table_refs cannot tell a CTE name from a
     // relation name (it is a purely syntactic walk in the parser):
     // a view query's WITH names are bindings, not dependencies.
@@ -369,6 +484,50 @@ pub(crate) fn exec_create_view(
     } else {
         (Vec::new(), Vec::new())
     };
+    // v2.65: capture the eref snapshot (creation-time columns of
+    // every table/view dependency) BEFORE `deps` moves into the
+    // ViewDef below.
+    let eref_snap: Vec<(String, Vec<(i32, String, ColType)>)> = {
+        let mut snap_entries: Vec<(String, Vec<(i32, String, ColType)>)> = Vec::new();
+        for d in &deps {
+            if let Some(t) = eng.db.find_table(d, ctx.snap, &ctx.all_xids, ctx.session) {
+                let cols: Vec<(i32, String, ColType)> = t
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, ct))| {
+                        (
+                            t.attnums.get(i).copied().unwrap_or((i + 1) as i16) as i32,
+                            n.clone(),
+                            ct.clone(),
+                        )
+                    })
+                    .collect();
+                snap_entries.push((d.clone(), cols));
+            } else if eng.db.find_view(d, ctx.snap, ctx.own).is_some() {
+                // v2.65: mutually-recursive views (lock.sql's
+                // lock_view2 <-> lock_view3 pair, made recursive by
+                // CREATE OR REPLACE) make the describe below recurse
+                // forever; PG stores such views fine and only
+                // errors when they are expanded. Skip the snapshot
+                // entry for a dep whose dependency closure cycles.
+                if view_dep_closure_cycles(&eng.db, d) {
+                    continue;
+                }
+                if let Ok(cols) =
+                    crate::exec::viewdml::view_columns_of_db(eng, ctx.snap, ctx.own, ctx.session, d)
+                {
+                    let cols: Vec<(i32, String, ColType)> = cols
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (n, ct))| ((i + 1) as i32, n, ct))
+                        .collect();
+                    snap_entries.push((d.clone(), cols));
+                }
+            }
+        }
+        snap_entries
+    };
     if existing {
         // OR REPLACE: drop the old definition first (same statement).
         drop_view_internal(eng, ctx, name)?;
@@ -407,6 +566,18 @@ pub(crate) fn exec_create_view(
         format!("{}.{}", target_schema, name)
     };
     eng.db.views.entry(vkey.clone()).or_default().push(def);
+    // v2.65: record the explicitly-set reloptions (pg_class) and
+    // the creation-time eref snapshot (pg_get_viewdef). Both are
+    // runtime-only registries on Database; CREATE OR REPLACE
+    // resets them wholesale, like PG's reloptions replacement.
+    if reloptions.is_empty() {
+        eng.db.view_reloptions.remove(&vkey);
+    } else {
+        eng.db
+            .view_reloptions
+            .insert(vkey.clone(), reloptions.to_vec());
+    }
+    eng.db.view_erefs.insert(vkey.clone(), eref_snap);
     note_obj_schema(eng, ctx, &vkey, name);
     ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(ExecResult::Command {
@@ -557,6 +728,10 @@ pub(crate) fn drop_view_internal(
         name: vkey.clone(),
         view: snapshot,
     });
+    // v2.65: the runtime reloptions / eref registries die with the
+    // view (they are keyed by storage key, like the def itself).
+    eng.db.view_reloptions.remove(&vkey);
+    eng.db.view_erefs.remove(&vkey);
     forget_obj_schema(eng, ctx, &vkey);
     // v2.19: the view's rules die with it.
     crate::exec::rules::clear_rules(ctx, eng, name);
@@ -751,10 +926,21 @@ pub(crate) fn mutate_view_def(
         .db
         .resolve_view_key(name, ctx.snap, ctx.own)
         .unwrap_or_else(|| name.to_string());
+    // v2.65: the runtime reloptions / eref registries belong to
+    // the view's identity, not its def version — an in-place
+    // mutation (owner, options, ...) must not drop them.
+    let saved_reloptions = eng.db.view_reloptions.get(&vkey).cloned();
+    let saved_erefs = eng.db.view_erefs.get(&vkey).cloned();
     drop_view_internal(eng, ctx, name)?;
     def.created_xmin = ctx.write_xid;
     def.dropped_xmax = 0;
     eng.db.views.entry(vkey.clone()).or_default().push(def);
+    if let Some(r) = saved_reloptions {
+        eng.db.view_reloptions.insert(vkey.clone(), r);
+    }
+    if let Some(e) = saved_erefs {
+        eng.db.view_erefs.insert(vkey.clone(), e);
+    }
     ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(())
 }
@@ -778,6 +964,53 @@ pub(crate) fn exec_alter_view_owner_to(
     Ok(ExecResult::Command {
         tag: "ALTER VIEW".to_string(),
     })
+}
+
+/// v2.65: PG19 restrict_nonsystem_relation_kind enforcement
+/// (rewriteHandler.c ApplyRetrieveRule): expanding a non-system
+/// view while the GUC lists "view" fails 55000. The GUC value
+/// reaches the executor through the per-statement settings
+/// snapshot (rls::installed_guc). This engine's stored views are
+/// all non-system (system views are virtual catalogs, never
+/// stored), so every stored-view expansion is in scope.
+pub(crate) fn check_view_access_restricted(name: &str) -> Result<(), ExecError> {
+    if let Some(v) = crate::exec::rls::installed_guc("restrict_nonsystem_relation_kind") {
+        if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("view")) {
+            let leaf = name.rsplit('.').next().unwrap_or(name);
+            return Err(exec_err(
+                "55000",
+                format!("access to non-system view \"{}\" is restricted", leaf),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// v2.65: record an explicitly-set view reloption (pg_class
+/// fidelity) in the runtime registry, keyed by storage key.
+fn set_view_reloption(eng: &mut Engine, ctx: &StmtCtx, name: &str, opt: &str, val: &str) {
+    let vkey = eng
+        .db
+        .resolve_view_key(name, ctx.snap, ctx.own)
+        .unwrap_or_else(|| name.to_string());
+    let entry = eng.db.view_reloptions.entry(vkey).or_default();
+    if let Some(e) = entry.iter_mut().find(|(k, _)| k == opt) {
+        e.1 = val.to_string();
+    } else {
+        entry.push((opt.to_string(), val.to_string()));
+    }
+}
+
+/// v2.65: drop a view reloption from the runtime registry
+/// (ALTER VIEW RESET).
+fn reset_view_reloption(eng: &mut Engine, ctx: &StmtCtx, name: &str, opt: &str) {
+    let vkey = eng
+        .db
+        .resolve_view_key(name, ctx.snap, ctx.own)
+        .unwrap_or_else(|| name.to_string());
+    if let Some(entry) = eng.db.view_reloptions.get_mut(&vkey) {
+        entry.retain(|(k, _)| k != opt);
+    }
 }
 
 /// v2.18: ALTER VIEW SET/RESET (reloptions) for the view options
@@ -818,8 +1051,29 @@ pub(crate) fn exec_alter_view_reloptions(
                                 "true" | "on" | "yes" | "1"
                             );
                             mutate_view_def(eng, ctx, name, |d| d.security_invoker = on)?;
+                            // v2.65: pg_class.reloptions tracks the
+                            // explicitly-set option.
+                            set_view_reloption(
+                                eng,
+                                ctx,
+                                name,
+                                "security_invoker",
+                                if on { "true" } else { "false" },
+                            );
                         }
-                        "security_barrier" => {}
+                        "security_barrier" => {
+                            let on = matches!(
+                                val.to_ascii_lowercase().as_str(),
+                                "true" | "on" | "yes" | "1"
+                            );
+                            set_view_reloption(
+                                eng,
+                                ctx,
+                                name,
+                                "security_barrier",
+                                if on { "true" } else { "false" },
+                            );
+                        }
                         other => {
                             return Err(exec_err(
                                 "22023",
@@ -839,8 +1093,11 @@ pub(crate) fn exec_alter_view_reloptions(
                         }
                         "security_invoker" => {
                             mutate_view_def(eng, ctx, name, |d| d.security_invoker = false)?;
+                            reset_view_reloption(eng, ctx, name, "security_invoker");
                         }
-                        "security_barrier" => {}
+                        "security_barrier" => {
+                            reset_view_reloption(eng, ctx, name, "security_barrier");
+                        }
                         other => {
                             return Err(exec_err(
                                 "22023",
@@ -918,6 +1175,12 @@ pub(crate) fn replace_view_def(
         .db
         .resolve_view_key(name, ctx.snap, ctx.own)
         .unwrap_or_else(|| name.to_string());
+    // v2.65: preserve the runtime reloptions / eref registries
+    // across the replace (rename-column and rename-rewrite paths
+    // keep the view's identity; only CREATE OR REPLACE resets
+    // them, and that goes through exec_create_view).
+    let saved_reloptions = eng.db.view_reloptions.get(&vkey).cloned();
+    let saved_erefs = eng.db.view_erefs.get(&vkey).cloned();
     drop_view_internal(eng, ctx, name)?;
     let mut def = old;
     if let Some(q) = query {
@@ -929,6 +1192,12 @@ pub(crate) fn replace_view_def(
     def.created_xmin = ctx.write_xid;
     def.dropped_xmax = 0;
     eng.db.views.entry(vkey.clone()).or_default().push(def);
+    if let Some(r) = saved_reloptions {
+        eng.db.view_reloptions.insert(vkey.clone(), r);
+    }
+    if let Some(e) = saved_erefs {
+        eng.db.view_erefs.insert(vkey.clone(), e);
+    }
     ctx.writes.push(WriteOp::CreateView { name: vkey });
     Ok(())
 }
@@ -1726,6 +1995,23 @@ pub(crate) fn rewrite_views_for_rename(
             }
             if let Some(nq) = plan.new_query {
                 replace_view_def(eng, ctx, &vname, Some(nq), None)?;
+                // v2.65: the dependent's stored query text now
+                // names the column `n`; its eref snapshot base
+                // names for relation `r` must follow, or stored
+                // refs stop matching their attnos at deparse.
+                let leaf = r.rsplit('.').next().unwrap_or(&r).to_string();
+                if let Some(entries) = eng.db.view_erefs.get_mut(&vname) {
+                    for (rel, cols) in entries.iter_mut() {
+                        let rleaf = rel.rsplit('.').next().unwrap_or(rel);
+                        if *rel == r || rleaf == leaf {
+                            for (_, cn, _) in cols.iter_mut() {
+                                if *cn == o {
+                                    *cn = n.clone();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if plan.output_renamed {
                 queue.push((vname.clone(), o.clone(), n.clone()));

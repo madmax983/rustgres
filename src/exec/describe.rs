@@ -258,6 +258,9 @@ pub(crate) fn from_schema_item(
             }
             // v0.9: views describe as their stored SELECT's schema.
             if let Some(view) = eng.db.find_view(name, snap, own) {
+                // v2.65: restrict_nonsystem_relation_kind = 'view'
+                // blocks the expansion (55000), as in build_source.
+                crate::exec::views::check_view_access_restricted(name)?;
                 let stmt = eng.cached_view_parse(&view.query).map_err(sql_err)?;
                 let select = match stmt {
                     Stmt::Select(s) => s,
@@ -392,6 +395,19 @@ pub(crate) fn from_schema_item(
             if name == "pg_constraint" && eng.db.find_table(name, snap, &[own], session).is_none() {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
                 let schema: Vec<QCol> = pg_constraint_schema()
+                    .into_iter()
+                    .map(|mut c| {
+                        c.qual = qual.clone();
+                        c
+                    })
+                    .collect();
+                out.push(apply_aliases(schema)?);
+                return Ok(());
+            }
+            // v2.65: pg_views is virtual (see join.rs build_source).
+            if name == "pg_views" && eng.db.find_table(name, snap, &[own], session).is_none() {
+                let qual = alias.clone().unwrap_or_else(|| name.clone());
+                let schema: Vec<QCol> = pg_views_schema()
                     .into_iter()
                     .map(|mut c| {
                         c.qual = qual.clone();
@@ -692,6 +708,28 @@ pub(crate) fn from_schema_item(
         // statically inferred from the argument types (same helper as
         // the executor), so wire OIDs match execution. Prior FROM items
         // (`out`) are visible to the arguments, as in the executor.
+        FromItem::Function {
+            name,
+            args,
+            alias,
+            col_aliases,
+            col_defs,
+            ..
+        } if crate::exec::join::is_from_expr_function(name) => {
+            let cols = crate::exec::join::from_expr_function_schema(
+                eng,
+                snap,
+                own,
+                session,
+                name,
+                args,
+                alias,
+                col_aliases,
+                col_defs,
+            )?;
+            out.push(cols);
+            Ok(())
+        }
         FromItem::Function {
             name,
             args,
@@ -1739,6 +1777,30 @@ pub(crate) fn expr_col_name(e: &Expr) -> String {
     expr_col_name_strength(e).0
 }
 
+/// v2.65: the pg_type typname for a column type (int4, int8,
+/// text, ...) — FigureColname for CAST and regtype-style displays.
+pub(crate) fn coltype_pg_name(ct: &ColType) -> String {
+    match ct {
+        ColType::SmallInt => "int2".to_string(),
+        ColType::Int => "int4".to_string(),
+        ColType::BigInt => "int8".to_string(),
+        ColType::Float4 => "float4".to_string(),
+        ColType::Float => "float8".to_string(),
+        ColType::Numeric(_) => "numeric".to_string(),
+        ColType::Text => "text".to_string(),
+        ColType::Varchar(_) => "varchar".to_string(),
+        ColType::Char(_) => "bpchar".to_string(),
+        ColType::Bool => "bool".to_string(),
+        ColType::Date => "date".to_string(),
+        ColType::Timestamp => "timestamp".to_string(),
+        ColType::Timestamptz => "timestamptz".to_string(),
+        ColType::Interval => "interval".to_string(),
+        ColType::Bytea => "bytea".to_string(),
+        ColType::Uuid => "uuid".to_string(),
+        other => format!("{:?}", other).to_lowercase(),
+    }
+}
+
 pub(crate) fn expr_type(
     eng: &Engine,
     snap: &Snapshot,
@@ -1885,6 +1947,10 @@ pub(crate) fn expr_type(
             // v1.96: builtin cast-only types handled inside
             // eval_cast_named (aclitem rides as text; regrole as oid).
             match name.as_str() {
+                // v2.65: `x::unknown` — unknown is a real PG type;
+                // its values ride as text (a view column resolves
+                // unknown to text, PG19 parse_type.c).
+                "unknown" | "pg_catalog.unknown" => return Ok(ColType::Text),
                 "aclitem" => return Ok(ColType::Text),
                 // v2.35: PG's statistics payload types ride as text
                 // (their input validators live in pg_input.rs).

@@ -1941,6 +1941,7 @@ pub(crate) fn exec_explain_dml_analyze(
             check_option,
             matview,
             with_data,
+            ..
         } => {
             if *matview
                 && (eng
@@ -1981,6 +1982,7 @@ pub(crate) fn exec_explain_dml_analyze(
                 col_aliases,
                 *or_replace,
                 *security_invoker,
+                &[],
                 *check_option,
                 *matview,
                 *with_data,

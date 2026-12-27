@@ -5912,6 +5912,27 @@ pub(crate) fn eval_in_value(
     sub: &SelectStmt,
     neg: bool,
 ) -> Result<Value, ExecError> {
+    // v2.65: IN is `= ANY` — an array-typed subquery column is an
+    // operator-resolution error in PG19 (42883), checked before
+    // any evaluation path (including the hashed fast path).
+    if !matches!(&v, Value::Record(_)) {
+        let outer_schemas: Vec<&[QCol]> = scopes.iter().map(|s| s.schema).collect();
+        if let Ok(cols) = crate::exec::describe::describe_select(
+            &*q.eng,
+            q.snap,
+            q.own,
+            q.session,
+            sub,
+            &q.ctes,
+            &outer_schemas,
+        ) {
+            if cols.len() == 1 {
+                if let Some((_, cty)) = cols.first() {
+                    check_sublink_array_col(&v, cty, "=")?;
+                }
+            }
+        }
+    }
     // v0.86: a user-defined `=` operator disables the hashed IN path
     // (builtin hashing can't apply custom equality); the nested loop
     // below probes through the operator instead.
@@ -6105,6 +6126,41 @@ pub(crate) fn eval_user_op(
 /// constructor; the subquery must return one column (scalar) or the same
 /// number of columns (row-wise). `op` is a builtin `CmpOp` or a
 /// user-defined operator name.
+/// v2.65: PG19 resolves the quantified/IN operator at parse time:
+/// when the subquery's single output column is itself an ARRAY
+/// type, `left OP ANY (subquery)` compares left against whole
+/// array values, and unless left has that same array type there
+/// is no such operator — 42883 "operator does not exist:
+/// <left> <op> <arraytype>" (create_view's
+/// `'foo' = ANY((SELECT array[...]::text[]))` case). Without this
+/// check the engine silently treated the array value as the ANY
+/// list itself.
+pub(crate) fn check_sublink_array_col(
+    left: &Value,
+    sub_col: &ColType,
+    op_sym: &str,
+) -> Result<(), ExecError> {
+    let ColType::Array(elem) = sub_col else {
+        return Ok(());
+    };
+    let arr_name = format!("{}[]", crate::exec::cast::array_elem_type_name(elem));
+    let left_ok = match left {
+        Value::Null => true,
+        Value::Array(a) => {
+            format!("{}[]", crate::exec::cast::array_elem_type_name(&a.elem)) == arr_name
+        }
+        _ => false,
+    };
+    if left_ok {
+        return Ok(());
+    }
+    let lname = value_op_type_name(left).unwrap_or("unknown");
+    Err(exec_err(
+        "42883",
+        format!("operator does not exist: {} {} {}", lname, op_sym, arr_name),
+    ))
+}
+
 pub(crate) fn eval_quantified(
     q: &mut Q,
     scopes: &[Scope],
@@ -6174,6 +6230,22 @@ pub(crate) fn eval_quantified_value(
             "42601",
             "subquery must return only one column".to_string(),
         ));
+    }
+    // v2.65: an array-typed subquery column makes the quantified
+    // comparison an array comparison (42883 unless types match).
+    if !is_row {
+        if let (QuantOp::Cmp(cop), Some((_, cty))) = (op, out.columns.first()) {
+            let sym = match cop {
+                CmpOp::Eq => "=",
+                CmpOp::Ne => "<>",
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+                CmpOp::ImageEq => "*=",
+            };
+            check_sublink_array_col(&left_vals[0], cty, sym)?;
+        }
     }
     // Resolve a user-defined operator once, if needed.
     let user_op: Option<(crate::storage::OperDef, crate::storage::FuncDef)> = match op {
@@ -7066,6 +7138,13 @@ pub(crate) fn regclass_value_oid(q: &mut Q, v: &Value) -> Result<u32, ExecError>
                 // v2.29: index names resolve to their synthetic OID,
                 // mirroring eval_regclass_cast.
                 Ok(*o as u32)
+            } else if let Some(key) = q.eng.db.resolve_view_key(s, q.snap, q.own) {
+                // v2.65: views resolve too, mirroring
+                // eval_regclass_cast (the create_view suite compares
+                // pg_class.oid against 'viewname'::regclass); the
+                // OID is the name hash of the storage key, as in
+                // pg_class's view rows.
+                Ok(crate::exec::catalog::name_oid(&key))
             } else {
                 let t = q
                     .eng

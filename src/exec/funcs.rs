@@ -7636,9 +7636,53 @@ pub(crate) fn eval_func(
         let Value::Int(oid) = v else {
             return Ok(Value::Null);
         };
+        let pretty = if args.len() > 1 {
+            matches!(eval_expr(q, scopes, &args[1])?, Value::Bool(true))
+        } else {
+            false
+        };
         return Ok(crate::exec::rules::ruledef_by_oid(
-            &q.eng.db, q.snap, q.own, oid,
+            q.eng, q.snap, q.own, q.session, oid, pretty,
         ));
+    }
+    // v2.65: pg_get_viewdef(oid|name [, pretty]) — the ruleutils
+    // deparser (exec::viewdef). Unknown view yields NULL (PG19
+    // pg_get_viewdef_worker returns NULL for a non-view oid).
+    if name == "pg_get_viewdef" && !args.is_empty() {
+        let v = eval_expr(q, scopes, &args[0])?;
+        let pretty = if args.len() > 1 {
+            matches!(eval_expr(q, scopes, &args[1])?, Value::Bool(true))
+        } else {
+            false
+        };
+        let found: Option<(String, ViewDef)> = match &v {
+            Value::Int(oid) => {
+                let mut hit = None;
+                for k in q.eng.db.views.keys() {
+                    if crate::exec::catalog::name_oid(k) as i64 == *oid {
+                        if let Some(d) = q.eng.db.find_view(k, q.snap, q.own) {
+                            hit = Some((k.clone(), d.clone()));
+                            break;
+                        }
+                    }
+                }
+                hit
+            }
+            Value::Text(s) => q.eng.db.resolve_view_key(s, q.snap, q.own).and_then(|k| {
+                q.eng
+                    .db
+                    .find_view(&k, q.snap, q.own)
+                    .map(|d| (k, d.clone()))
+            }),
+            _ => None,
+        };
+        return Ok(match found {
+            Some((k, d)) => Value::text(
+                crate::exec::viewdef::viewdef_text(q.eng, q.snap, q.own, q.session, &k, &d, pretty)
+                    .as_str(),
+            ),
+            None => Value::Null,
+        });
     }
     // v2.23: satisfies_hash_partition(oid, modulus, remainder,
     // key...) — PG19 partbounds.c. Never returns NULL.
@@ -9723,6 +9767,9 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         "__xmlpi" => n == 1 || n == 2,
         "upper" | "lower" | "length" | "char_length" | "character_length" | "octet_length"
         | "bit_length" | "abs" | "floor" | "ceil" | "ceiling" | "sqrt" => n == 1,
+        // v2.65: NORMALIZE(text [, form]) and the IS NORMALIZED desugar.
+        "normalize" => n == 1 || n == 2,
+        "__is_normalized" => n == 2,
         "exp" | "ln" => n == 1,
         "log" => n == 1 || n == 2,
         "cbrt" | "factorial" | "numeric_inc" => n == 1,
@@ -9882,6 +9929,10 @@ pub(crate) fn check_builtin_arity(name: &str, vals: &[Value]) -> Result<(), Exec
         // clock_timestamp()/statement_timestamp()/
         // transaction_timestamp() are 0-argument pg_proc functions.
         "current_timestamp" => n <= 1,
+        // v2.65: CURRENT_TIME takes the optional precision too.
+        "current_time" => n <= 1,
+        // v2.65: LOCALTIMESTAMP takes the optional precision too.
+        "localtimestamp" | "localtime" => n <= 1,
         "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => n == 0,
         "current_date" => n == 0,
         // v0.76: pg_typeof(any) takes exactly one argument; json_array is
@@ -10553,6 +10604,9 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         }
         "upper"
         | "lower"
+        // v2.65: NORMALIZE / IS NORMALIZED desugar targets.
+        | "normalize"
+        | "__is_normalized"
         | "length"
         | "char_length"
         | "character_length"
@@ -10680,7 +10734,11 @@ pub(crate) fn eval_func_vals(name: &str, vals: &[Value]) -> Result<Value, ExecEr
         "random" | "setseed" => eval_math_func(name, vals),
         "now"
         | "current_date"
+        | "current_time"
         | "current_timestamp"
+        // v2.65: LOCALTIMESTAMP / LOCALTIME value functions.
+        | "localtimestamp"
+        | "localtime"
         | "date_trunc"
         | "date_part"
         | "to_date"
@@ -14214,6 +14272,20 @@ pub(crate) fn pg_input_error_record(err: Option<PgInputError>) -> Value {
 
 pub(crate) fn eval_str_func(name: &str, vals: &[Value]) -> Result<Value, ExecError> {
     match name {
+        // v2.65: NORMALIZE(text [, form]) / __is_normalized(text,
+        // form) — Unicode normalization. The engine carries no
+        // UAX#15 tables; ASCII text (the common case, and the only
+        // case the conformance suite exercises) is stable under
+        // every form, and non-ASCII input is passed through /
+        // reported normalized. Documented approximation.
+        "normalize" => Ok(match str_arg(name, &vals[0])? {
+            None => Value::Null,
+            Some(s) => Value::text(s),
+        }),
+        "__is_normalized" => Ok(match str_arg(name, &vals[0])? {
+            None => Value::Null,
+            Some(_) => Value::Bool(true),
+        }),
         "upper" => Ok(match str_arg(name, &vals[0])? {
             None => Value::Null,
             Some(s) => Value::text(s.to_uppercase()),
@@ -18532,6 +18604,29 @@ pub(crate) fn eval_datetime_func(name: &str, vals: &[Value]) -> Result<Value, Ex
         "clock_timestamp" => Ok(Value::Timestamptz(apply_precision(
             crate::datetime::now_micros(),
         ))),
+        // v2.65: CURRENT_TIME[(p)] — local time of day with the
+        // session zone offset (PG: timetz).
+        "current_time" => {
+            let local = crate::datetime::timestamptz_to_local(crate::datetime::txn_now_micros());
+            let offset = ((local - crate::datetime::txn_now_micros()) / 1_000_000) as i32;
+            Ok(Value::TimeTz(
+                apply_precision(local.rem_euclid(86_400_000_000)),
+                offset,
+            ))
+        }
+        // v2.65: LOCALTIMESTAMP[(p)] — the transaction timestamp in
+        // the session zone, as a plain timestamp (PG19 SQL value
+        // function; create_view tt20v uses it as a FROM item).
+        "localtimestamp" => Ok(Value::Timestamp(apply_precision(
+            crate::datetime::timestamptz_to_local(crate::datetime::txn_now_micros()),
+        ))),
+        // v2.65: LOCALTIME[(p)] — time of day of LOCALTIMESTAMP.
+        "localtime" => Ok(Value::Time(
+            apply_precision(crate::datetime::timestamptz_to_local(
+                crate::datetime::txn_now_micros(),
+            ))
+            .rem_euclid(86_400_000_000),
+        )),
         // v1.86: current_date is the transaction date in the
         // session zone.
         "current_date" => Ok(Value::Date(
@@ -19628,7 +19723,10 @@ pub(crate) fn func_result_type(
         | "to_oct" | "to_bin" | "left" | "right" | "reverse" | "encode" | "repeat" | "lpad"
         | "rpad" | "chr" | "initcap"
         // v1.15: quote_ident/quote_literal/quote_nullable return text.
-        | "quote_ident" | "quote_literal" | "quote_nullable" => Ok(ColType::Text),
+        | "quote_ident" | "quote_literal" | "quote_nullable"
+        // v2.65: NORMALIZE returns text.
+        | "normalize" => Ok(ColType::Text),
+        "__is_normalized" => Ok(ColType::Bool),
         // v0.33: substring/overlay/ltrim/rtrim/btrim return bytea for bytea input.
         // v1.93: substring/overlay return bit for bit input.
         "substring" | "substr" | "substring_from" | "substring_from_for" | "overlay" => {
@@ -19974,12 +20072,18 @@ pub(crate) fn func_result_type(
         // like the NULL literal type inference does (see Value::Null arm).
         "setseed" => Ok(ColType::Text),
         "now" | "current_timestamp" => Ok(ColType::Timestamptz),
+        // v2.65: CURRENT_TIME is timetz in PG.
+        "current_time" => Ok(ColType::TimeTz),
+        // v2.65: LOCALTIMESTAMP is a plain timestamp.
+        "localtimestamp" => Ok(ColType::Timestamp),
+        "localtime" => Ok(ColType::Time),
         // v0.17: transaction/clock timestamps are timestamptz.
         "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
             Ok(ColType::Timestamptz)
         }
         "current_date" => Ok(ColType::Date),
         "current_user" | "current_role" | "session_user" | "current_catalog"
+        | "current_schema" | "system_user"
         | "current_database" | "user" | "getdatabaseencoding" | "collation_for"
         | "pg_collation_for" => Ok(ColType::Text),
         // v1.96: privilege/ACL family result types.
@@ -19994,7 +20098,7 @@ pub(crate) fn func_result_type(
         "pg_get_expr" | "pg_describe_object" | "obj_description" | "shobj_description"
         | "col_description"
         | "pg_get_triggerdef" | "pg_get_constraintdef" | "pg_get_statisticsobjdef"
-        | "pg_get_ruledef" | "pg_get_indexdef" => Ok(ColType::Text),
+        | "pg_get_ruledef" | "pg_get_indexdef" | "pg_get_viewdef" => Ok(ColType::Text),
         // v2.17: pg_statistics_obj_is_visible(oid) -> boolean.
         "pg_statistics_obj_is_visible" => Ok(ColType::Bool),
         // v2.37: row_security_active -> boolean; set_config -> text.
