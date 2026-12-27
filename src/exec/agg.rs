@@ -281,9 +281,42 @@ pub(crate) fn value_key(v: &Value, out: &mut Vec<u8>) {
 /// is not in select list"). With no GROUP BY at all there is a single
 /// empty set (the v0.47 grand-total behavior).
 pub(crate) fn resolve_grouping_sets(stmt: &SelectStmt) -> Result<Vec<Vec<Expr>>, ExecError> {
-    fn resolve_one(stmt: &SelectStmt, set: &[Expr]) -> Result<Vec<Expr>, ExecError> {
+    resolve_grouping_sets_scoped(stmt, None)
+}
+
+/// v2.66: like `resolve_grouping_sets`, but with the FROM schema a
+/// bare GROUP BY name that is NOT an input column resolves to a
+/// unique output column alias (PG19 parse_agg / transformGroupClause:
+/// input columns win, then output names), substituting the aliased
+/// select expression.
+pub(crate) fn resolve_grouping_sets_scoped(
+    stmt: &SelectStmt,
+    schema: Option<&[QCol]>,
+) -> Result<Vec<Vec<Expr>>, ExecError> {
+    fn resolve_one(
+        stmt: &SelectStmt,
+        set: &[Expr],
+        schema: Option<&[QCol]>,
+    ) -> Result<Vec<Expr>, ExecError> {
         let mut out = Vec::with_capacity(set.len());
         for g in set {
+            // v2.66: output-alias resolution for bare unqualified names.
+            if let (Expr::Column { table: None, name }, Some(schema)) = (g, schema) {
+                let is_input = schema.iter().any(|c| c.name == *name);
+                if !is_input {
+                    let mut hits = stmt.items.iter().filter_map(|it| match it {
+                        SelectItem::Expr {
+                            expr,
+                            alias: Some(a),
+                        } if a == name => Some(expr),
+                        _ => None,
+                    });
+                    if let (Some(e), None) = (hits.next(), hits.next()) {
+                        out.push(e.clone());
+                        continue;
+                    }
+                }
+            }
             let ordinal = match g {
                 Expr::Literal(Literal::Int(n) | Literal::BigInt(n)) => usize::try_from(*n).ok(),
                 _ => None,
@@ -315,7 +348,7 @@ pub(crate) fn resolve_grouping_sets(stmt: &SelectStmt) -> Result<Vec<Vec<Expr>>,
     }
     stmt.group_by
         .iter()
-        .map(|set| resolve_one(stmt, set))
+        .map(|set| resolve_one(stmt, set, schema))
         .collect()
 }
 
@@ -570,24 +603,74 @@ pub(crate) fn exec_agg(
     // subquery whose argument references the parent query level is
     // 42803, raised before any grouping work.
     check_lateral_agg_args(q, outer, stmt, schema)?;
-    let sets = resolve_grouping_sets(stmt)?;
+    let sets = resolve_grouping_sets_scoped(stmt, Some(schema))?;
     // v0.80: `GROUPING(...)` analysis — fewer than 32 arguments, each
     // matching a grouping expression of this query level (PG19
     // parse_agg.c). Validated once per statement, before any per-set
     // aggregation.
-    validate_grouping_calls(stmt, schema, &sets)?;
+    validate_grouping_calls(stmt, schema, &sets, outer)?;
     // v1.93: PG19 planner GROUP BY capability mix (bit sort-only vs
     // xid hash-only) — 0A000 before any per-set aggregation.
     check_groupby_capability_mix(q, outer, stmt, &sets, schema)?;
     if !stmt.group_by_sets {
         debug_assert!(sets.len() <= 1);
         let set = sets.into_iter().next().unwrap_or_default();
-        return exec_agg_one(q, outer, stmt, &set, schema, rows, out_cols, windows, None);
+        let saved = q.grouping_union.take();
+        let r = exec_agg_one(q, outer, stmt, &set, schema, rows, out_cols, windows, None);
+        q.grouping_union = saved;
+        return r;
     }
+    // v2.66: a bare select column that resolves at this level but is
+    // bound by NO grouping set (directly or via PK functional
+    // dependency) is still 42803 (PG19) — the per-set NULL
+    // substitution only covers columns bound by some other set.
+    {
+        let gscope = Scope {
+            schema,
+            row: &[],
+            prov: None,
+        };
+        for item in &stmt.items {
+            if let SelectItem::Expr {
+                expr: Expr::Column { table, name },
+                ..
+            } = item
+            {
+                let bound_somewhere = sets.iter().any(|s| {
+                    is_group_bound(s, schema, table.as_deref().unwrap_or(""), name)
+                        || fd_bound_in_set(q, schema, s, table.as_deref().unwrap_or(""), name)
+                });
+                if !bound_somewhere && resolve_col(&[gscope], table.as_deref(), name).is_ok() {
+                    return Err(exec_err(
+                        "42803",
+                        format!(
+                            "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                            name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    // v2.66: per-set NULL semantics need the union of all sets visible
+    // to eval_grouped while each set runs.
+    let union: Vec<Expr> = sets.iter().flatten().cloned().collect();
+    let saved = q.grouping_union.take();
     let mut out = Vec::new();
+    let mut result = Ok(());
     for set in &sets {
-        let null_items = unbound_bare_columns(stmt, schema, set);
-        out.extend(exec_agg_one(
+        let mut null_items = unbound_bare_columns(stmt, schema, set);
+        // v2.66: a bare column functionally dependent on this set's
+        // PK grouping columns is NOT a NULL item for this set — it
+        // projects its (group-constant) value via eval_grouped's FD
+        // arm.
+        null_items.retain(|&i| {
+            !matches!(stmt.items.get(i), Some(SelectItem::Expr {
+                expr: Expr::Column { table, name }, ..
+            }) if fd_bound_in_set(q, schema, set, table.as_deref().unwrap_or(""), name))
+        });
+        q.grouping_union = Some(union.clone());
+        match exec_agg_one(
             q,
             outer,
             stmt,
@@ -597,9 +680,16 @@ pub(crate) fn exec_agg(
             out_cols,
             windows,
             Some(&null_items),
-        )?);
+        ) {
+            Ok(rows) => out.extend(rows),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
     }
-    Ok(out)
+    q.grouping_union = saved;
+    result.map(|()| out)
 }
 
 /// v0.78: whether a bare column reference (qual, name) is bound by one
@@ -649,6 +739,43 @@ pub(crate) fn is_group_bound(group_keys: &[Expr], schema: &[QCol], qual: &str, n
 /// expansions, qualify; non-trivial expressions keep the 42803 check.
 /// `SelectItem::Expr` entries are keyed by item index; `*`/`qual.*` by
 /// `usize::MAX - schema_index` (disjoint from item indices).
+/// v2.66: PG19 functional dependency — a column whose table's
+/// PRIMARY KEY columns are all group-bound in `set` is itself bound
+/// (every row of a group agrees on it). The qualifier must name the
+/// base table directly (alias-indirect FD is not attempted).
+pub(crate) fn fd_bound_in_set(
+    q: &Q,
+    schema: &[QCol],
+    set: &[Expr],
+    qual: &str,
+    name: &str,
+) -> bool {
+    let gscope = Scope {
+        schema,
+        row: &[],
+        prov: None,
+    };
+    let Ok((_, ci)) = resolve_col(
+        &[gscope],
+        if qual.is_empty() { None } else { Some(qual) },
+        name,
+    ) else {
+        return false;
+    };
+    let tqual = &schema[ci].qual;
+    let Some(table) = q.eng.db.find_table(tqual, q.snap, &q.all_xids, q.session) else {
+        return false;
+    };
+    let Some(pk) = &table.pkey else {
+        return false;
+    };
+    !pk.cols.is_empty()
+        && pk
+            .cols
+            .iter()
+            .all(|c| is_group_bound(set, schema, tqual, c))
+}
+
 pub(crate) fn unbound_bare_columns(
     stmt: &SelectStmt,
     schema: &[QCol],
@@ -806,6 +933,34 @@ pub(crate) fn exec_agg_one(
     }
     if groups.is_empty() && group_keys.is_empty() {
         groups.push((Vec::new(), Vec::new()));
+    }
+    // v2.66: grouping-sets mode emits groups in key order (PG19's
+    // GroupAggregate / GroupingSets nodes consume sorted input);
+    // first-seen order breaks ORDER BY tie order against PG's
+    // expected output. Plain GROUP BY keeps first-seen order.
+    if null_items.is_some() && groups.len() > 1 {
+        let mut keyed: Vec<(Vec<Value>, Vec<usize>)> = groups;
+        let mut cmp_err: Option<ExecError> = None;
+        keyed.sort_by(|a, b| {
+            if cmp_err.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            for (x, y) in a.0.iter().zip(b.0.iter()) {
+                match compare_values(x, y, false, None) {
+                    Ok(std::cmp::Ordering::Equal) => continue,
+                    Ok(o) => return o,
+                    Err(e) => {
+                        cmp_err = Some(e);
+                        return std::cmp::Ordering::Equal;
+                    }
+                }
+            }
+            a.0.len().cmp(&b.0.len())
+        });
+        if let Some(e) = cmp_err {
+            return Err(e);
+        }
+        groups = keyed;
     }
     // v0.10: HAVING is evaluated BEFORE windows (Postgres: windows see
     // only groups surviving HAVING). Collect surviving group indices.
@@ -1303,6 +1458,15 @@ pub(crate) fn project_group_expanded(
     // `eval_grouped` refused to do).
     let mut fans: Vec<Vec<Value>> = Vec::with_capacity(slots.len());
     for slot in &slots {
+        // v2.66: grouping-sets mode — an SRF call that is a grouping
+        // expression of the level but not of the current set yields a
+        // single NULL for this set (no fan-out, arguments unevaluated).
+        if let Some(union) = &q.grouping_union {
+            if union.iter().any(|u| u == &slot.call) {
+                fans.push(vec![Value::Null]);
+                continue;
+            }
+        }
         let mut avals = Vec::with_capacity(slot.args.len());
         for a in &slot.args {
             avals.push(eval_grouped(
@@ -1836,6 +2000,32 @@ pub(crate) fn eval_grouped(
     }
     if let Expr::Func { name, args } = e {
         if name == "grouping" {
+            // v2.66: a call whose arguments are not grouping
+            // expressions of THIS level may belong to an enclosing
+            // level (GROUPING() inside a subquery) — delegate to the
+            // installed grouping frame when it validates there.
+            let local = args
+                .iter()
+                .all(|a| group_by.iter().any(|k| grouping_arg_matches(schema, a, k)));
+            if !local {
+                // Search the frame stack innermost-first for the
+                // level whose union validates every argument.
+                for (cur_keys, _, union, fschema) in q.grouping_frame.iter().rev() {
+                    if args
+                        .iter()
+                        .all(|a| union.iter().any(|k| grouping_arg_matches(fschema, a, k)))
+                    {
+                        let n = args.len();
+                        let mut mask: i64 = 0;
+                        for (i, a) in args.iter().enumerate() {
+                            if !cur_keys.iter().any(|k| grouping_arg_matches(fschema, a, k)) {
+                                mask |= 1i64 << (n - 1 - i);
+                            }
+                        }
+                        return Ok(Value::Int(mask));
+                    }
+                }
+            }
             let n = args.len();
             let mut mask: i64 = 0;
             for (i, a) in args.iter().enumerate() {
@@ -1854,6 +2044,15 @@ pub(crate) fn eval_grouped(
     for (i, g) in group_by.iter().enumerate() {
         if e == g {
             return Ok(key_vals[i].clone());
+        }
+    }
+    // v2.66: grouping-sets mode — an expression that is a grouping
+    // expression of this query LEVEL but not of the current set
+    // evaluates to NULL for this set (PG19 grouping-set semantics;
+    // applies to select list, HAVING, ORDER BY, window arguments).
+    if let Some(union) = &q.grouping_union {
+        if union.iter().any(|u| u == e) {
+            return Ok(Value::Null);
         }
     }
     match e {
@@ -2004,6 +2203,24 @@ pub(crate) fn eval_grouped(
                     return eval_expr(q, outer, e);
                 }
             }
+            // v2.66: functional dependency — if this column's table
+            // PRIMARY KEY is group-bound in the current set, the
+            // column is group-constant: read it from the group's
+            // first row (PG19 parse_agg FD rule).
+            if fd_bound_in_set(q, schema, group_by, qual, name) {
+                let mut scopes: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
+                scopes.extend_from_slice(outer);
+                scopes.push(gscope);
+                return eval_expr(q, &scopes, e);
+            }
+            // v2.66: grouping-sets mode — a bare column that is a
+            // grouping key of the LEVEL but not of the current set
+            // yields NULL for this set, not 42803.
+            if let Some(union) = &q.grouping_union {
+                if union.iter().any(|k| grouping_arg_matches(schema, e, k)) {
+                    return Ok(Value::Null);
+                }
+            }
             grouped_col_value(gscope, group_by, key_vals, qual, name)
         }
         // v0.73: whole-row refs evaluate against the group's first row,
@@ -2060,7 +2277,18 @@ pub(crate) fn eval_grouped(
             let mut scopes: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
             scopes.extend_from_slice(outer);
             scopes.push(gscope);
-            eval_expr(q, &scopes, e)
+            // v2.66: GROUPING() inside the subquery resolves against
+            // THIS level's grouping sets — install the frame for the
+            // scalar evaluation path.
+            let union = q
+                .grouping_union
+                .clone()
+                .unwrap_or_else(|| group_by.to_vec());
+            q.grouping_frame
+                .push((group_by.to_vec(), key_vals.to_vec(), union, schema.to_vec()));
+            let r = eval_expr(q, &scopes, e);
+            q.grouping_frame.pop();
+            r
         }
         Expr::Literal(lit) => Ok(lit.clone().into_value()),
         Expr::Param(n) => Err(exec_err("42P02", format!("there is no parameter ${}", n))),

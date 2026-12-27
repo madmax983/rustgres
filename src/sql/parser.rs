@@ -19834,6 +19834,11 @@ impl Parser {
     pub(crate) fn parse_group_by(&mut self) -> Result<(Vec<Vec<Expr>>, bool), SqlError> {
         // PG allows `GROUP BY DISTINCT ...` (dedups identical sets).
         let distinct = self.eat_keyword("distinct");
+        // v2.66: `GROUP BY ALL ...` is PG19's explicit default modifier
+        // (no dedup) — accept and ignore.
+        if !distinct {
+            self.eat_keyword("all");
+        }
         let mut sets: Vec<Vec<Expr>> = vec![Vec::new()];
         let mut is_sets = distinct;
         loop {
@@ -19842,8 +19847,15 @@ impl Parser {
             let mut next = Vec::with_capacity(sets.len() * elem_sets.len());
             for prefix in &sets {
                 for elem in &elem_sets {
+                    // v2.66: PG dedups expressions WITHIN a combined
+                    // set (ROLLUP(a,b), ROLLUP(a,c) crosses to a set
+                    // holding `a` once, not twice).
                     let mut combined = prefix.clone();
-                    combined.extend(elem.iter().cloned());
+                    for e in elem {
+                        if !combined.contains(e) {
+                            combined.push(e.clone());
+                        }
+                    }
                     next.push(combined);
                 }
             }
@@ -19877,52 +19889,38 @@ impl Parser {
         if is_rollup {
             self.next(); // rollup
             self.expect(Token::LParen, "'('")?;
-            let mut exprs = Vec::new();
-            loop {
-                exprs.push(self.parse_or()?);
-                if *self.peek() == Token::Comma {
-                    self.next();
-                    continue;
-                }
-                break;
-            }
+            let elems = self.parse_grouping_expr_list()?;
             self.expect(Token::RParen, ")")?;
-            // ROLLUP (a, b) -> (a,b), (a), ().
-            let mut sets = Vec::with_capacity(exprs.len() + 1);
-            for k in (0..=exprs.len()).rev() {
-                sets.push(exprs[..k].to_vec());
+            // ROLLUP (a, b) -> (a,b), (a), (). A parenthesized element
+            // counts as ONE rollup step (v2.66).
+            let mut sets = Vec::with_capacity(elems.len() + 1);
+            for k in (0..=elems.len()).rev() {
+                sets.push(elems[..k].concat());
             }
             return Ok((sets, true));
         }
         if is_cube {
             self.next(); // cube
             self.expect(Token::LParen, "(")?;
-            let mut exprs = Vec::new();
-            loop {
-                exprs.push(self.parse_or()?);
-                if *self.peek() == Token::Comma {
-                    self.next();
-                    continue;
-                }
-                break;
-            }
+            let elems = self.parse_grouping_expr_list()?;
             self.expect(Token::RParen, ")")?;
-            // CUBE (a, b) -> (a,b), (a), (b), ().
+            // CUBE (a, b) -> (a,b), (a), (b), (). A parenthesized
+            // element is one cube dimension (v2.66).
             // v0.78: cap at 16 elements (65536 sets); beyond that the
             // exponential expansion is a footgun, so fail loudly rather
             // than silently dropping columns.
-            if exprs.len() > 16 {
+            if elems.len() > 16 {
                 return Err(err(
                     "syntax error: CUBE with more than 16 elements is not supported",
                 ));
             }
-            let n = exprs.len();
+            let n = elems.len();
             let mut sets = Vec::with_capacity(1 << n);
             for mask in (0..(1u32 << n)).rev() {
                 let mut set = Vec::new();
-                for (i, e) in exprs.iter().enumerate().take(n) {
+                for (i, e) in elems.iter().enumerate().take(n) {
                     if mask & (1 << (n - 1 - i)) != 0 {
-                        set.push(e.clone());
+                        set.extend(e.iter().cloned());
                     }
                 }
                 sets.push(set);
@@ -19952,7 +19950,114 @@ impl Parser {
             self.next(); // ')'
             return Ok((vec![Vec::new()], true));
         }
+        if *self.peek() == Token::LParen && self.paren_starts_grouping_list() {
+            // v2.66: a parenthesized grouping element `(e1, ..., en)`
+            // (PG19 gram.y grouping_element: '(' grouping_element_list
+            // ')') — its members splice into ONE combined element via
+            // the same cross product the top-level list uses, so
+            // `GROUPING SETS ((a,b),(a))` yields sets {a,b} and {a}
+            // instead of one Row-expression key per set.
+            self.next();
+            let mut sets: Vec<Vec<Expr>> = vec![Vec::new()];
+            loop {
+                let (elem_sets, _) = self.parse_grouping_element()?;
+                let mut next = Vec::with_capacity(sets.len() * elem_sets.len());
+                for prefix in &sets {
+                    for elem in &elem_sets {
+                        let mut combined = prefix.clone();
+                        for e in elem {
+                            if !combined.contains(e) {
+                                combined.push(e.clone());
+                            }
+                        }
+                        next.push(combined);
+                    }
+                }
+                sets = next;
+                if *self.peek() == Token::Comma {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
+            self.expect(Token::RParen, ")")?;
+            return Ok((sets, true));
+        }
         Ok((vec![vec![self.parse_or()?]], false))
+    }
+
+    /// v2.66: does the `(` at the cursor open a grouping-element
+    /// LIST rather than a parenthesized expression? True when the
+    /// parens contain a comma at their own depth (`(a, b)`), or wrap
+    /// exactly one nested list (`((a, b))`). `(b + 1) / 2` is an
+    /// expression and must fall through to parse_or.
+    pub(crate) fn paren_starts_grouping_list(&self) -> bool {
+        let mut depth = 0i32;
+        let mut comma_at_depth1 = false;
+        let mut first_inner: Option<&Token> = None;
+        let mut close_idx = None;
+        for (i, t) in self.tokens.iter().enumerate().skip(self.pos) {
+            match t {
+                Token::LParen => {
+                    depth += 1;
+                    if depth == 2 && first_inner.is_none() {
+                        first_inner = Some(t);
+                    }
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                Token::Comma if depth == 1 => comma_at_depth1 = true,
+                _ => {
+                    if depth == 1 && first_inner.is_none() {
+                        first_inner = Some(t);
+                    }
+                }
+            }
+        }
+        if comma_at_depth1 {
+            return true;
+        }
+        // `((...))`: outer parens wrap exactly one parenthesized
+        // group and nothing else.
+        if matches!(first_inner, Some(Token::LParen)) {
+            if let Some(ci) = close_idx {
+                return matches!(self.tokens.get(ci.wrapping_sub(1)), Some(Token::RParen));
+            }
+        }
+        false
+    }
+
+    /// v2.66: the argument list of ROLLUP(...) / CUBE(...): a comma
+    /// list of grouping elements, each returned as its own Vec<Expr>
+    /// so a parenthesized sub-list `(a, b)` stays ONE rollup step /
+    /// cube dimension (PG19 gram.y). A sub-element expanding to more
+    /// than one set is flattened by concatenating its fullest set.
+    pub(crate) fn parse_grouping_expr_list(&mut self) -> Result<Vec<Vec<Expr>>, SqlError> {
+        let mut elems = Vec::new();
+        loop {
+            if *self.peek() == Token::LParen {
+                let (elem_sets, _) = self.parse_grouping_element()?;
+                let fullest = elem_sets
+                    .iter()
+                    .max_by_key(|s| s.len())
+                    .cloned()
+                    .unwrap_or_default();
+                elems.push(fullest);
+            } else {
+                elems.push(vec![self.parse_or()?]);
+            }
+            if *self.peek() == Token::Comma {
+                self.next();
+                continue;
+            }
+            break;
+        }
+        Ok(elems)
     }
 
     /// v0.78: deduplicate identical grouping sets, preserving first-seen

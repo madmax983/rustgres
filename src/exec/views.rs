@@ -448,6 +448,8 @@ pub(crate) fn exec_create_view(
             ctes: Vec::new(),
             wctx: None,
             srf_vals: Vec::new(),
+            grouping_union: None,
+            grouping_frame: Vec::new(),
             priv_scopes: Vec::new(),
             priv_role_override: None,
             hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
@@ -829,6 +831,8 @@ pub(crate) fn exec_refresh_matview(
             ctes: Vec::new(),
             wctx: None,
             srf_vals: Vec::new(),
+            grouping_union: None,
+            grouping_frame: Vec::new(),
             priv_scopes: Vec::new(),
             priv_role_override: None,
             hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(

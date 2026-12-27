@@ -2048,6 +2048,8 @@ pub(crate) fn exec_alter_one(
                     ctes: Vec::new(),
                     wctx: None,
                     srf_vals: Vec::new(),
+                    grouping_union: None,
+                    grouping_frame: Vec::new(),
                     priv_scopes: Vec::new(),
                     priv_role_override: None,
                     hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
@@ -3666,6 +3668,8 @@ pub(crate) fn alter_column_type_ext(
                     ctes: Vec::new(),
                     wctx: None,
                     srf_vals: Vec::new(),
+                    grouping_union: None,
+                    grouping_frame: Vec::new(),
                     priv_scopes: Vec::new(),
                     priv_role_override: None,
                     hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
@@ -8629,6 +8633,8 @@ fn validate_check_rows(
         ctes: Vec::new(),
         wctx: None,
         srf_vals: Vec::new(),
+        grouping_union: None,
+        grouping_frame: Vec::new(),
         priv_scopes: Vec::new(),
         priv_role_override: None,
         hashed_exists: Rc::new(RefCell::new(HashMap::new())),

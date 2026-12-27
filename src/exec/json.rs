@@ -5416,6 +5416,8 @@ pub(crate) fn eval_json_array_subq_ctor(
             ctes: q.ctes.clone(),
             wctx: None,
             srf_vals: Vec::new(),
+            grouping_union: None,
+            grouping_frame: Vec::new(),
             priv_scopes: q.priv_scopes.clone(),
             priv_role_override: q.priv_role_override.clone(),
             hashed_exists: q.hashed_exists.clone(),

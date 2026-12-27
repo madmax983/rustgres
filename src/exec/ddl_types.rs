@@ -2381,6 +2381,8 @@ fn revalidate_domains_for_alter(
                     ctes: Vec::new(),
                     wctx: None,
                     srf_vals: Vec::new(),
+                    grouping_union: None,
+                    grouping_frame: Vec::new(),
                     priv_scopes: Vec::new(),
                     priv_role_override: None,
                     hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
@@ -2880,6 +2882,8 @@ fn domain_check_holds(
         ctes: Vec::new(),
         wctx: None,
         srf_vals: Vec::new(),
+        grouping_union: None,
+        grouping_frame: Vec::new(),
         priv_scopes: Vec::new(),
         priv_role_override: None,
         hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),

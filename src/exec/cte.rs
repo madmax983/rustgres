@@ -1549,6 +1549,7 @@ pub(crate) fn validate_grouping_calls(
     stmt: &SelectStmt,
     schema: &[QCol],
     sets: &[Vec<Expr>],
+    outer: &[Scope],
 ) -> Result<(), ExecError> {
     let mut calls: Vec<&[Expr]> = Vec::new();
     for item in &stmt.items {
@@ -1581,6 +1582,22 @@ pub(crate) fn validate_grouping_calls(
                 .flatten()
                 .any(|k| grouping_arg_matches(schema, a, k));
             if !ok {
+                // v2.66: a bare column that does not resolve at THIS
+                // level is an outer reference — the call associates
+                // with an enclosing level (whose own validation and
+                // grouping frame handle it), not with this one.
+                if let Expr::Column { table, name } = a {
+                    let gscope = Scope {
+                        schema,
+                        row: &[],
+                        prov: None,
+                    };
+                    if resolve_col(&[gscope], table.as_deref(), name).is_err()
+                        && resolve_col(outer, table.as_deref(), name).is_ok()
+                    {
+                        continue;
+                    }
+                }
                 return Err(exec_err(
                     "42803",
                     "arguments to GROUPING must be grouping expressions of the associated query level",

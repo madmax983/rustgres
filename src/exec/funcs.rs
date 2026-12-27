@@ -925,6 +925,8 @@ pub(crate) fn run_func_body(
         ctes: q.ctes.clone(),
         wctx: None,
         srf_vals: Vec::new(),
+        grouping_union: None,
+        grouping_frame: q.grouping_frame.clone(),
         priv_scopes: q.priv_scopes.clone(),
         hashed_exists: q.hashed_exists.clone(),
         immutable_fn_cache: q.immutable_fn_cache.clone(),
@@ -4774,6 +4776,8 @@ pub(crate) fn run_plpgsql_body(
         ctes: q.ctes.clone(),
         wctx: None,
         srf_vals: Vec::new(),
+        grouping_union: None,
+        grouping_frame: q.grouping_frame.clone(),
         priv_scopes: q.priv_scopes.clone(),
         hashed_exists: q.hashed_exists.clone(),
         immutable_fn_cache: q.immutable_fn_cache.clone(),
@@ -8274,6 +8278,35 @@ pub(crate) fn eval_func(
     // query without GROUP BY, inside a nested query level, or in a spot
     // validation missed — PG19 rejects all of these at analysis (42803).
     if name == "grouping" {
+        // v2.66: inside a scalar subquery, GROUPING() resolves
+        // against the enclosing grouped level's frame (installed by
+        // eval_grouped): validate args against the level's union of
+        // sets, mask from the level's current set.
+        for (cur_keys, _key_vals, union, fschema) in q.grouping_frame.iter().rev() {
+            if args.len() > 31 {
+                return Err(exec_err(
+                    "54023",
+                    "GROUPING must have fewer than 32 arguments",
+                ));
+            }
+            if !args.iter().all(|a| {
+                union
+                    .iter()
+                    .any(|k| crate::exec::cte::grouping_arg_matches(fschema, a, k))
+            }) {
+                continue;
+            }
+            let mut mask: i64 = 0;
+            for (i, a) in args.iter().enumerate() {
+                if !cur_keys
+                    .iter()
+                    .any(|k| crate::exec::cte::grouping_arg_matches(fschema, a, k))
+                {
+                    mask |= 1i64 << (args.len() - 1 - i);
+                }
+            }
+            return Ok(Value::Int(mask));
+        }
         return Err(exec_err(
             "42803",
             "arguments to GROUPING must be grouping expressions of the associated query level",

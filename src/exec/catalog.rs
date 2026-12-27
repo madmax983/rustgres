@@ -3572,6 +3572,21 @@ pub(crate) struct Q<'a, 'b> {
     /// outside the fan-out. Saved/restored across subquery boundaries
     /// (a subquery is its own query level).
     pub(crate) srf_vals: Vec<(Expr, Value)>,
+    /// v2.66: grouping-set evaluation context — while `exec_agg` runs
+    /// one grouping set of a grouping-sets query, this holds the
+    /// union of ALL resolved sets of the level. `eval_grouped` uses
+    /// it for PG19's per-set NULL semantics: an expression (or bare
+    /// column) that is a grouping expression of the level but not of
+    /// the current set evaluates to NULL instead of raising 42803.
+    /// Saved/restored around each set and cleared at subquery levels.
+    pub(crate) grouping_union: Option<Vec<Expr>>,
+    /// v2.66: the enclosing grouped level's frame for GROUPING()
+    /// calls inside scalar subqueries: (current set keys, current
+    /// key values, union of the level's sets, level schema). PG19
+    /// resolves such calls against the associated (outer) query
+    /// level's grouping sets. Installed by `eval_grouped` around
+    /// subquery evaluation; read by the scalar `grouping` arm.
+    pub(crate) grouping_frame: Vec<(Vec<Expr>, Vec<Value>, Vec<Expr>, Vec<QCol>)>,
     /// v0.11: acting role, for privilege checks during scans and
     /// sequence-function evaluation.
     pub(crate) role: &'a str,
