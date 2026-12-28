@@ -1261,7 +1261,16 @@ pub(crate) fn execute_inner(
             *or_replace,
             old_table.clone(),
             new_table.clone(),
-        ),
+        )
+        .inspect(|_| {
+            // v2.67: CREATE TRIGGER takes ShareRowExclusiveLock on
+            // the table (PG19 trigger.c).
+            if let Some(oid) =
+                lock_relation_oid(&eng.db, ctx.snap, ctx.own, ctx.session, table)
+            {
+                record_relation_lock(ctx.session, ctx.own, oid, LOCK_SHARE_ROW_EXCLUSIVE);
+            }
+        }),
         Stmt::CommentOnTrigger { name, table } => {
             // v2.14: PG19 validates the trigger exists (42704); the
             // comment itself is not stored.

@@ -2883,6 +2883,30 @@ pub(crate) fn exec_alter_index(
     if_exists: bool,
     action: &crate::sql::AlterIndexAction,
 ) -> Result<ExecResult, ExecError> {
+    // v2.67: pg_locks bookkeeping (PG19: renaming an index takes
+    // ShareUpdateExclusiveLock on it; the table/view fallback inside
+    // records AccessExclusiveLock itself).
+    let r = exec_alter_index_inner(eng, ctx, name, if_exists, action);
+    if r.is_ok() {
+        use crate::sql::AlterIndexAction as AIA;
+        let (target, mode) = match action {
+            AIA::RenameTo { new_name } => (new_name.as_str(), LOCK_SHARE_UPDATE_EXCLUSIVE),
+            _ => (name, LOCK_SHARE_UPDATE_EXCLUSIVE),
+        };
+        if let Some(oid) = lock_relation_oid(&eng.db, ctx.snap, ctx.own, ctx.session, target) {
+            record_relation_lock(ctx.session, ctx.own, oid, mode);
+        }
+    }
+    r
+}
+
+fn exec_alter_index_inner(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    if_exists: bool,
+    action: &crate::sql::AlterIndexAction,
+) -> Result<ExecResult, ExecError> {
     use crate::sql::AlterIndexAction;
     let found = eng
         .db
@@ -2900,6 +2924,28 @@ pub(crate) fn exec_alter_index(
             return Ok(ExecResult::Command {
                 tag: "ALTER INDEX".to_string(),
             });
+        }
+        // v2.67: PG19's ALTER INDEX ... RENAME TO goes through
+        // RenameRelation, which accepts ANY relation kind (the
+        // regress suite renames tables this way). Fall back to the
+        // relation rename path for tables and views.
+        if let AlterIndexAction::RenameTo { new_name } = action {
+            if eng
+                .db
+                .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+                .is_some()
+                || eng.db.find_view(name, ctx.snap, ctx.own).is_some()
+            {
+                let r = alter_rename_to(eng, ctx, name, new_name);
+                if r.is_ok() {
+                    if let Some(oid) =
+                        lock_relation_oid(&eng.db, ctx.snap, ctx.own, ctx.session, new_name)
+                    {
+                        record_relation_lock(ctx.session, ctx.own, oid, LOCK_ACCESS_EXCLUSIVE);
+                    }
+                }
+                return r;
+            }
         }
         return Err(exec_err(
             "42P01",

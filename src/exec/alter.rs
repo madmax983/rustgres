@@ -927,6 +927,25 @@ pub(crate) fn exec_alter_stmt(
     if_exists: bool,
     only: bool,
 ) -> Result<ExecResult, ExecError> {
+    // v2.67: pg_locks bookkeeping — record PG19's lock levels for
+    // each action, but only when the whole statement succeeded.
+    let r = exec_alter_stmt_inner(eng, ctx, name, actions, if_exists, only);
+    if r.is_ok() {
+        for action in actions {
+            record_alter_locks(eng, ctx, name, action);
+        }
+    }
+    r
+}
+
+fn exec_alter_stmt_inner(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    actions: &[AlterAction],
+    if_exists: bool,
+    only: bool,
+) -> Result<ExecResult, ExecError> {
     let is_table = eng
         .db
         .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)

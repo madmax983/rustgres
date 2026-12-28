@@ -2517,6 +2517,8 @@ pub(crate) fn is_pgstat_func(name: &str) -> bool {
                 | "pg_stat_clear_snapshot"
                 | "pg_stat_have_stats"
                 | "pg_backend_pid"
+                | "pg_current_xact_id"
+                | "pg_current_xact_id_if_assigned"
                 | "current_schemas"
                 | "shobj_description"
         )
@@ -2584,6 +2586,12 @@ fn eval_pgstat_func_inner(
         }
         // ---- backend identity ----
         "pg_backend_pid" => Ok(Value::Int(2000 + (q.session % 100000) as i64)),
+        // v2.67: pg_current_xact_id (PG19: assigns/returns the
+        // current transaction's xid; every statement here already
+        // runs under an xid, so it is simply q.own). The
+        // if_assigned form never assigns in PG — this engine always
+        // has one, so it returns the same value.
+        "pg_current_xact_id" | "pg_current_xact_id_if_assigned" => Ok(Value::Int(q.own as i64)),
         "pg_stat_get_backend_pid" => {
             let beid = oid_of(&q.eng.db, &arg(0)).unwrap_or(-1);
             Ok(match beid {

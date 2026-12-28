@@ -1709,6 +1709,16 @@ pub(crate) fn plan_from_item(
                     output: scan_output("pg_class", None, &[], where_, &[]),
                 });
             }
+            // v2.67: pg_locks is virtual (locks.rs).
+            if name == "pg_locks" && eng.db.find_table(name, snap, &[own], session).is_none() {
+                return Ok(PlanNode::SeqScan {
+                    table: "pg_locks".to_string(),
+                    alias: None,
+                    filter: None,
+                    rows: 3,
+                    output: scan_output("pg_locks", None, &[], where_, &[]),
+                });
+            }
             // v0.88: pg_attribute is virtual (bounded catalog subset).
             if name == "pg_attribute" && eng.db.find_table(name, snap, &[own], session).is_none() {
                 return Ok(PlanNode::SeqScan {

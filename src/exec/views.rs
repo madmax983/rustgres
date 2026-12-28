@@ -366,6 +366,7 @@ pub(crate) fn exec_create_view(
                 | "pg_inherits"
                 | "pg_largeobject"
                 | "pg_largeobject_metadata"
+                | "pg_locks"
                 | "pg_namespace"
                 | "pg_policies"
                 | "pg_policy"
@@ -1102,12 +1103,12 @@ pub(crate) fn exec_alter_view_reloptions(
                         "security_barrier" => {
                             reset_view_reloption(eng, ctx, name, "security_barrier");
                         }
-                        other => {
-                            return Err(exec_err(
-                                "22023",
-                                format!("unrecognized parameter \"{}\"", other),
-                            ));
-                        }
+                        // v2.67: PG19's RESET path does not error
+                        // on options the view kind does not know
+                        // (the alter_table lock-levels section
+                        // RESETs autovacuum_enabled on a view
+                        // successfully; only SET validates).
+                        _ => {}
                     }
                 }
             }

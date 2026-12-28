@@ -4769,6 +4769,24 @@ pub(crate) fn build_source(
                 let (_, rows) = pg_class_scan(&q.eng.db, q.snap, q.own, q.session);
                 return Ok((apply_aliases(schema)?, rows));
             }
+            // v2.67: pg_locks is virtual (the lock-manager view over
+            // the per-session registry in locks.rs).
+            if name == "pg_locks"
+                && q.eng
+                    .db
+                    .find_table(name, q.snap, &q.all_xids, q.session)
+                    .is_none()
+            {
+                let (schema, rows) = pg_locks_scan(q);
+                let schema: Vec<QCol> = schema
+                    .into_iter()
+                    .map(|mut c| {
+                        c.qual = qual.clone();
+                        c
+                    })
+                    .collect();
+                return Ok((apply_aliases(schema)?, rows));
+            }
             // v2.06: pg_constraint is virtual too (bounded catalog subset).
             if name == "pg_constraint"
                 && q.eng

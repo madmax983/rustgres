@@ -20215,6 +20215,8 @@ pub(crate) fn func_result_type(
         "pg_stat_get_db_numbackends" | "pg_backend_pid" | "pg_stat_get_backend_pid" => {
             Ok(ColType::Int)
         }
+        // v2.67: pg_current_xact_id returns xid (PG19).
+        "pg_current_xact_id" | "pg_current_xact_id_if_assigned" => Ok(ColType::Xid),
         "pg_stat_get_numscans" | "pg_stat_get_tuples_returned" | "pg_stat_get_tuples_fetched"
         | "pg_stat_get_tuples_inserted" | "pg_stat_get_tuples_updated"
         | "pg_stat_get_tuples_deleted" | "pg_stat_get_tuples_hot_updated"

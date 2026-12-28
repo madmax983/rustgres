@@ -457,6 +457,8 @@ pub(crate) fn catalog_column_names(q: &Q, name: &str) -> Option<Vec<String>> {
             Some(names(schema))
         }
         "pg_class" => Some(names(pg_class_schema())),
+        // v2.67: pg_locks is virtual too (locks.rs).
+        "pg_locks" => Some(names(pg_locks_schema())),
         "pg_attribute" => Some(names(pg_attribute_schema())),
         // v2.33: the statistics catalogs / views.
         "pg_statistic" => Some(names(pg_statistic_schema())),

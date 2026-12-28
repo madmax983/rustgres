@@ -97,6 +97,7 @@ mod json;
 mod jsonpath;
 mod jsontable;
 mod locality;
+mod locks;
 mod merge;
 mod mvest;
 mod opclass;
@@ -480,6 +481,9 @@ mod v265_tests;
 #[path = "test_mods/v266_tests.rs"]
 mod v266_tests;
 #[cfg(test)]
+#[path = "test_mods/v267_tests.rs"]
+mod v267_tests;
+#[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;
 
@@ -513,6 +517,7 @@ pub(crate) use indexes::*;
 pub(crate) use info_schema::*;
 pub(crate) use join::*;
 pub(crate) use json::*;
+pub(crate) use locks::*;
 pub(crate) use merge::*;
 pub(crate) use mvest::*;
 pub(crate) use opclass::*;
