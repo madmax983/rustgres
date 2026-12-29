@@ -406,13 +406,25 @@ impl Wal {
 
     /// v0.13: read every committed frame at/after `from_lsn`, in order.
     /// Returns (frame_lsn, txn_id, records). The walsender uses this to
-    /// stream changes to a replication slot's confirmed position.
+    /// stream changes to a replication slot's confirmed position, once
+    /// per poll tick -- including idle ticks where nothing is new, so
+    /// this must not cost more than `from_lsn`'s distance from the end
+    /// of the file.
+    ///
+    /// A frame's LSN *is* its physical byte offset (`base_lsn +
+    /// (phys - WAL_HEADER_LEN)`, monotonically increasing with `phys`),
+    /// and every `from_lsn` the walsender passes is itself either 0 or
+    /// a previously returned frame boundary -- so the target position
+    /// can be seeked to directly instead of linear-scanning (and fully
+    /// decoding, to find each frame's length) every earlier frame just
+    /// to discard it.
     pub fn read_frames_since(
         &mut self,
         from_lsn: u64,
     ) -> std::io::Result<Vec<(u64, u64, Vec<WalRecord>)>> {
         let mut out = Vec::new();
-        self.file.seek(SeekFrom::Start(WAL_HEADER_LEN))?;
+        let start = WAL_HEADER_LEN + from_lsn.saturating_sub(self.base_lsn);
+        self.file.seek(SeekFrom::Start(start.min(self.len)))?;
         loop {
             let phys = self.file.stream_position()?;
             // The live generation is always current-format (open()
@@ -422,9 +434,6 @@ impl Wal {
                 Some(f) => f,
             };
             let frame_lsn = self.base_lsn + (phys - WAL_HEADER_LEN);
-            if frame_lsn < from_lsn {
-                continue;
-            }
             out.push((frame_lsn, frame.txn_id, frame.records));
         }
         Ok(out)
