@@ -413,6 +413,14 @@ pub(crate) fn exec_create(
     }
     if let Some(tname) = &typed_of {
         eng.db.typed_tables.insert(name.to_string(), tname.clone());
+    } else {
+        // v2.69 (cluster B5): typed_tables entries are not pruned by
+        // DROP TABLE / DROP TYPE CASCADE (see ddl_types.rs), so a
+        // plain table created under a name a dropped typed table
+        // once held would inherit its typed status (42P16 on ALTER
+        // COLUMN TYPE, 42809 on ATTACH). A fresh non-typed CREATE
+        // clears the stale entry.
+        eng.db.typed_tables.remove(name);
     }
     // v1.96: PG19 type-USAGE checks (aclchk at parse time): column
     // types (incl. LIKE-copied ones), CHECK/DEFAULT cast targets and

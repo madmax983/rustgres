@@ -3241,6 +3241,9 @@ pub enum AlterAction {
         col_type: ColType,
         named_type: Option<String>,
         using_expr: Option<Expr>,
+        /// v2.69: `TYPE t COLLATE c` / `SET DATA TYPE t COLLATE c`
+        /// (PG19 opt_collate_clause on AT_AlterColumnType).
+        collate: Option<String>,
     },
     /// v1.96: ALTER TABLE name OF TYPE type_name (typed-table
     /// association; validates USAGE + column shape match).
@@ -3579,6 +3582,11 @@ pub(crate) struct ParsedColDef {
     /// `COMPRESSION DEFAULT` right after the type name. Raw name;
     /// validated in exec (`default` = no explicit method).
     pub(crate) compression: Option<String>,
+    /// v2.69: the column's declared `STORAGE mode` (PG19
+    /// opt_column_storage), resolved to a toast_storage byte by the
+    /// parser (`default` = the type default). Before v2.69 the
+    /// parser validated the mode and silently dropped it.
+    pub(crate) storage: Option<u8>,
     /// v2.21: the column's declared `COLLATE name` (last component),
     /// when written. Validated for existence at exec (42704).
     pub(crate) collate: Option<String>,
@@ -4246,9 +4254,9 @@ pub(crate) fn build_table_def(
             def.serial.push(c.serial);
             // v0.41: raw COMPRESSION option travels with the column.
             def.compression.push(c.compression.clone());
-            // v0.72: no column-level STORAGE syntax yet; LIKE ...
-            // INCLUDING STORAGE fills this at exec.
-            def.storage.push(None);
+            // v0.72: LIKE ... INCLUDING STORAGE fills this at exec;
+            // v2.69: the column's own declared STORAGE mode too.
+            def.storage.push(c.storage);
             // v2.03: generated-column slot (filled in pass 2).
             def.gen_cols.push(None);
             // v2.28: identity slots (filled in pass 2).

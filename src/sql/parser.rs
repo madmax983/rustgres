@@ -2941,6 +2941,7 @@ impl Parser {
             composite_name: None,
             serial: None,
             compression: None,
+            storage: None,
             collate,
             cons,
         })
@@ -3311,6 +3312,12 @@ impl Parser {
                 });
             }
         }
+        // v2.69: resolve the declared STORAGE mode to its byte
+        // (validated above; `default` maps to the type default).
+        let storage = storage_mode.as_ref().map(|mode| {
+            crate::storage::toast_storage::parse(mode, col_type.default_toast_storage())
+                .unwrap_or(crate::storage::toast_storage::PLAIN)
+        });
         Ok(ParsedColDef {
             name,
             col_type,
@@ -3319,6 +3326,7 @@ impl Parser {
             composite_name,
             serial,
             compression,
+            storage,
             collate: collate_name,
             cons,
         })
@@ -5170,6 +5178,11 @@ impl Parser {
                 self.next();
                 self.expect_keyword("type")?;
                 let (col_type, named_type) = self.parse_col_type()?;
+                let collate = if self.eat_keyword("collate") {
+                    Some(self.parse_coll_name()?)
+                } else {
+                    None
+                };
                 let using_expr = if self.eat_keyword("using") {
                     Some(self.parse_or()?)
                 } else {
@@ -5180,11 +5193,17 @@ impl Parser {
                     col_type,
                     named_type,
                     using_expr,
+                    collate,
                 });
             }
             // v1.96: ALTER COLUMN c TYPE t [USING expr].
             if self.eat_keyword("type") {
                 let (col_type, named_type) = self.parse_col_type()?;
+                let collate = if self.eat_keyword("collate") {
+                    Some(self.parse_coll_name()?)
+                } else {
+                    None
+                };
                 let using_expr = if self.eat_keyword("using") {
                     Some(self.parse_or()?)
                 } else {
@@ -5195,6 +5214,7 @@ impl Parser {
                     col_type,
                     named_type,
                     using_expr,
+                    collate,
                 });
             }
             if self.eat_keyword("set") {

@@ -1532,8 +1532,22 @@ pub(crate) fn ensure_toast_table_eager(
     {
         return;
     }
-    let toast_oid = eng.db.alloc_oid();
     let toast_name = toast_table_name(main_table.oid);
+    // v2.69 (cluster B4): a toast table dropped only at the link
+    // level (reltoastrelid zeroed by a rewrite that left every
+    // column PLAIN) still exists under its deterministic name;
+    // re-link to it instead of colliding with a fresh CREATE.
+    if let Some(existing) = eng
+        .db
+        .tables
+        .get(&toast_name)
+        .and_then(|vs| vs.last())
+        .filter(|t| t.dropped_xmax == 0)
+    {
+        main_table.toast_relid = existing.oid;
+        return;
+    }
+    let toast_oid = eng.db.alloc_oid();
     let tt = new_toast_table(toast_oid, &ctx.role, ctx.own);
     eng.db
         .tables

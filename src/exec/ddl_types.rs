@@ -2549,6 +2549,16 @@ pub(crate) fn exec_create_domain(
                     }
                 }
             }
+            // v2.69 (cluster B2): a domain over a TABLE's rowtype
+            // (incl. temp tables, e.g. `create domain d as recur1[]`)
+            // — the rowtype is an implicit composite type in PG19.
+            None if eng
+                .db
+                .find_table(bn, ctx.snap, &ctx.all_xids, ctx.session)
+                .is_some() =>
+            {
+                (base.clone(), Some(bn.to_string()), None)
+            }
             _ => {
                 return Err(exec_err("42704", format!("type \"{}\" does not exist", bn)));
             }

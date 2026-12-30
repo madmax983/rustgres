@@ -28,6 +28,23 @@ thread_local! {
     /// attribute-non-local (PG19 attislocal = false, attinhcount 1).
     static ADD_COLUMN_PROPAGATING: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// v2.69 (cluster B1): converted values for every ALTER COLUMN
+    /// TYPE action of a multi-action ALTER TABLE, precomputed by
+    /// exec_alter_flags against the ORIGINAL table image. PG19
+    /// transforms all USING expressions against the original tupdesc
+    /// and rewrites the table once, so a later action's USING must
+    /// see the original values of columns an earlier action already
+    /// retyped (the `another` case: f2's USING f1 * 10 reads the
+    /// original int f1, not f1's new text value). Keyed by
+    /// (table, column); values align with the table's rows order.
+    static ALTER_TYPE_PRECOMPUTED: std::cell::RefCell<
+        std::collections::HashMap<(String, String), Vec<Value>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// v2.69 (cluster B5): the COLLATE clause of the ALTER COLUMN
+    /// TYPE action currently executing, as (table, column, collation);
+    /// consumed by alter_column_type_ext for the named table only.
+    static ALTER_TYPE_COLLATE: std::cell::RefCell<Option<(String, String, String)>> =
+        std::cell::RefCell::new(None);
 }
 
 /// v2.27: direct INHERITS children of `name` (plain inheritance
@@ -238,6 +255,12 @@ pub(crate) fn alter_set_storage(
     }
     let mut next = t;
     next.col_storage[col_idx] = storage;
+    // v2.69 (cluster B4): PG19's ATExecSetStorage creates the toast
+    // table when the new strategy makes one necessary and none
+    // exists yet (the test_storage SET STORAGE DEFAULT re-add).
+    if storage != toast_storage::PLAIN && next.toast_relid == 0 {
+        ensure_toast_table_eager(eng, ctx, name, &mut next);
+    }
     // v0.37: creating the toast table itself is lazy (on first toast);
     // SET STORAGE only records the strategy, like PG.
     alter_swap(eng, ctx, name, None, next, None)?;
@@ -1015,6 +1038,145 @@ pub(crate) fn exec_alter_flags(
     actions: &[AlterAction],
     only: bool,
 ) -> Result<ExecResult, ExecError> {
+    // v2.69 (cluster B1): with two or more ALTER COLUMN TYPE actions
+    // in one statement, precompute every conversion against the
+    // original table image before any action mutates the schema.
+    let type_actions = actions
+        .iter()
+        .filter(|a| matches!(a, AlterAction::AlterColumnType { .. }))
+        .count();
+    let precomputed_here =
+        type_actions >= 2 && ALTER_TYPE_PRECOMPUTED.with(|c| c.borrow().is_empty());
+    if precomputed_here {
+        let map = precompute_alter_type_values(eng, ctx, name, actions)?;
+        ALTER_TYPE_PRECOMPUTED.with(|c| *c.borrow_mut() = map);
+    }
+    let res = exec_alter_flags_inner(eng, ctx, name, actions, only);
+    if precomputed_here {
+        ALTER_TYPE_PRECOMPUTED.with(|c| c.borrow_mut().clear());
+    }
+    res
+}
+
+/// v2.69 (cluster B1): evaluate every ALTER COLUMN TYPE conversion
+/// of a multi-action ALTER TABLE against the table as it exists
+/// BEFORE the statement runs, mirroring PG19's single rewrite over
+/// the original tupdesc. Mirrors the conversion semantics of
+/// alter_column_type_ext's live-row branch (USING expression, then
+/// domain / named-type / plain assignment cast handling).
+fn precompute_alter_type_values(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    actions: &[AlterAction],
+) -> Result<std::collections::HashMap<(String, String), Vec<Value>>, ExecError> {
+    let mut out: std::collections::HashMap<(String, String), Vec<Value>> =
+        std::collections::HashMap::new();
+    let Some(t) = eng
+        .db
+        .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
+        .cloned()
+    else {
+        return Ok(out);
+    };
+    let schema: Vec<QCol> = t
+        .columns
+        .iter()
+        .map(|(n, ty)| QCol {
+            qual: name.to_string(),
+            name: n.clone(),
+            ty: ty.clone(),
+            hidden: false,
+            src_ord: 0,
+        })
+        .collect();
+    for action in actions {
+        let AlterAction::AlterColumnType {
+            name: col,
+            col_type,
+            named_type,
+            using_expr,
+            collate: _,
+        } = action
+        else {
+            continue;
+        };
+        let Some(idx) = t.columns.iter().position(|(n, _)| n == col) else {
+            continue;
+        };
+        let named_is_domain = match named_type {
+            Some(n) => matches!(eng.db.find_type(n), Some(st) if st.domain.is_some()),
+            None => false,
+        };
+        let mut vals: Vec<Value> = Vec::with_capacity(t.rows.len());
+        for rv in &t.rows {
+            let old = rv.values.get(idx).cloned().unwrap_or(Value::Null);
+            let converted = if let Some(u) = using_expr {
+                let mut lock_ids = Vec::new();
+                let mut q = Q {
+                    eng: &mut *eng,
+                    snap: ctx.snap,
+                    own: ctx.own,
+                    all_xids: ctx.all_xids.clone(),
+                    session: ctx.session,
+                    role: ctx.role,
+                    read_only: false,
+                    depth: 0,
+                    lock_ids: &mut lock_ids,
+                    ctes: Vec::new(),
+                    wctx: None,
+                    srf_vals: Vec::new(),
+                    grouping_union: None,
+                    grouping_frame: Vec::new(),
+                    priv_scopes: Vec::new(),
+                    priv_role_override: None,
+                    hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
+                        std::collections::HashMap::new(),
+                    )),
+                    immutable_fn_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                        std::collections::HashMap::new(),
+                    )),
+                    plan_fold_memo: std::rc::Rc::new(std::cell::RefCell::new(
+                        std::collections::HashMap::new(),
+                    )),
+                    hashed_in: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                    pending_updates: None,
+                    write: None,
+                };
+                let frame = Scope {
+                    schema: &schema,
+                    row: &rv.values,
+                    prov: None,
+                };
+                let v = eval_expr(&mut q, &[frame], u)?;
+                if matches!(v, Value::Null) {
+                    v
+                } else if named_is_domain {
+                    eval_cast_named(&mut q, &v, named_type.as_ref().unwrap())?
+                } else if named_type.is_some() {
+                    v
+                } else {
+                    eval_cast(&v, *col_type)?
+                }
+            } else if matches!(old, Value::Null) || named_type.is_some() {
+                old
+            } else {
+                eval_cast(&old, *col_type)?
+            };
+            vals.push(converted);
+        }
+        out.insert((name.to_string(), col.clone()), vals);
+    }
+    Ok(out)
+}
+
+fn exec_alter_flags_inner(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    name: &str,
+    actions: &[AlterAction],
+    only: bool,
+) -> Result<ExecResult, ExecError> {
     for action in actions {
         // v2.36: foreign-table restrictions + metadata maintenance.
         let mkey = foreign_meta_key(&eng.db, name);
@@ -1243,6 +1405,22 @@ pub(crate) fn exec_alter_one(
             // (and cast targets in its CHECK/DEFAULT clauses).
             if let Some(n) = named_type {
                 check_type_usage(eng, ctx, n)?;
+            }
+            // v2.69 (cluster B2): PG19 CheckAttributeType (heap.c) —
+            // a column whose type is, or recursively contains, the
+            // table's own rowtype is 42P16 "composite type <t> cannot
+            // be made a member of itself". Containment walks arrays,
+            // domains, CREATE TYPE composites and table rowtypes.
+            if let Some(n) = named_type {
+                if type_contains_rowtype(eng, n, name) {
+                    return Err(exec_err(
+                        "42P16",
+                        format!(
+                            "composite type {} cannot be made a member of itself",
+                            name.rsplit('.').next().unwrap_or(name)
+                        ),
+                    ));
+                }
             }
             for c in checks {
                 check_expr_cast_usages(eng, ctx, &c.expr)?;
@@ -1477,7 +1655,18 @@ pub(crate) fn exec_alter_one(
             col_type,
             named_type,
             using_expr,
+            collate,
         } => {
+            // v2.69 (cluster B5): a COLLATE clause on the type
+            // change rides a thread-local into alter_column_type_ext
+            // (its signature is shared by the propagation paths).
+            let prev_collate = ALTER_TYPE_COLLATE.with(|c| {
+                c.replace(
+                    collate
+                        .clone()
+                        .map(|cn| (name.to_string(), col.clone(), cn)),
+                )
+            });
             let res = alter_column_type(
                 eng,
                 ctx,
@@ -1576,6 +1765,7 @@ pub(crate) fn exec_alter_one(
                     }
                 }
             }
+            ALTER_TYPE_COLLATE.with(|c| *c.borrow_mut() = prev_collate);
             res
         }
         AlterAction::OfType { type_name } => alter_of_type(eng, ctx, name, type_name),
@@ -3199,6 +3389,49 @@ pub(crate) fn alter_column_type_tree(
     Ok(res)
 }
 
+/// v2.69 (cluster B2): does the named type `named` contain the
+/// rowtype of table `target` ( PG19 CheckAttributeType recursion)?
+/// Walks array wrappers, domain bases, CREATE TYPE composites and
+/// table rowtypes (the last two via composite_type_contains).
+pub(crate) fn type_contains_rowtype(eng: &Engine, named: &str, target: &str) -> bool {
+    fn strip<'a>(mut n: &'a str) -> &'a str {
+        n = n.rsplit('.').next().unwrap_or(n).trim();
+        while let Some(s) = n.strip_suffix("[]") {
+            n = s.trim();
+        }
+        n
+    }
+    fn walk(eng: &Engine, named: &str, target: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let base = strip(named);
+        let tgt = strip(target);
+        if base == tgt {
+            return true;
+        }
+        if crate::exec::ddl_types::composite_type_contains(&eng.db, base, tgt, 0) {
+            return true;
+        }
+        if let Some(st) = eng.db.find_type(base) {
+            if let Some(dom) = &st.domain {
+                if let Some(bn) = &dom.base_named {
+                    if walk(eng, bn, target, depth + 1) {
+                        return true;
+                    }
+                }
+                if let Some(bd) = &dom.base_domain {
+                    if walk(eng, bd, target, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    walk(eng, named, target, 0)
+}
+
 pub(crate) fn alter_column_type(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
@@ -3357,7 +3590,17 @@ pub(crate) fn alter_column_type_ext(
             .next()
             .unwrap_or(n)
             .trim();
-        if crate::sql::coltype_by_name(base).is_err() && !eng.db.types.contains_key(base) {
+        // v2.69 (cluster B2): a table's rowtype is a type too (PG19
+        // typenameTypeId resolves reltypes) — without this, ALTER
+        // TYPE to a composite-typed table's rowtype died 42704
+        // before the recursion check below could fire 42P16.
+        if crate::sql::coltype_by_name(base).is_err()
+            && !eng.db.types.contains_key(base)
+            && eng
+                .db
+                .find_table(base, ctx.snap, &ctx.all_xids, ctx.session)
+                .is_none()
+        {
             return Err(exec_err(
                 "42704",
                 format!("type \"{}\" does not exist", base),
@@ -3508,6 +3751,32 @@ pub(crate) fn alter_column_type_ext(
     }
     let mut next = t.clone();
     next.columns[idx].1 = *col_type;
+    // v2.69 (cluster B5): apply the action's COLLATE clause (PG19
+    // ATExecAlterColumnType sets attcollation with the type change).
+    {
+        let collate = ALTER_TYPE_COLLATE.with(|c| {
+            c.borrow().as_ref().and_then(|(tn, cn, coll)| {
+                if tn == name && cn == col {
+                    Some(coll.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(cn) = collate {
+            crate::exec::collate::validate_collation_name(&eng.db, &cn)?;
+            if !crate::sql::col_type_collatable(col_type, named_type) {
+                return Err(exec_err(
+                    "42804",
+                    format!(
+                        "collations are not supported by type {}",
+                        crate::sql::col_type_pg_name(col_type, named_type)
+                    ),
+                ));
+            }
+            next.set_col_collation(idx, Some(cn));
+        }
+    }
     if idx < next.composite_types.len() {
         next.composite_types[idx] = None;
     }
@@ -3652,7 +3921,14 @@ pub(crate) fn alter_column_type_ext(
     let meta_new = TableMeta::of(&next);
     let mut new_rows: Vec<crate::storage::RowVersion> = Vec::with_capacity(t.rows.len());
     let mut live_new: Vec<Vec<Value>> = Vec::new();
-    for rv in &t.rows {
+    // v2.69 (cluster B1): multi-action ALTER conversions precomputed
+    // against the original table image by exec_alter_flags.
+    let precomp: Option<Vec<Value>> = ALTER_TYPE_PRECOMPUTED.with(|c| {
+        c.borrow()
+            .get(&(name.to_string(), col.to_string()))
+            .cloned()
+    });
+    for (row_idx, rv) in t.rows.iter().enumerate() {
         let mut cells = rv.values.to_vec();
         if !row_visible(rv, ctx.snap, &ctx.all_xids) {
             // Dead versions keep the historical widening-only map.
@@ -3672,7 +3948,13 @@ pub(crate) fn alter_column_type_ext(
         }
         if let Some(cell) = cells.get_mut(idx) {
             let old = cell.clone();
-            let converted = if let Some(u) = using_expr {
+            let converted = if let Some(pc) = &precomp {
+                // Row order is stable across the actions of one
+                // ALTER statement (type changes and column drops do
+                // not insert or remove rows), so the precomputed
+                // value for this row position is authoritative.
+                pc.get(row_idx).cloned().unwrap_or(old.clone())
+            } else if let Some(u) = using_expr {
                 let mut lock_ids = Vec::new();
                 let mut q = Q {
                     eng: &mut *eng,
@@ -4328,6 +4610,24 @@ pub(crate) fn alter_add_column_ext(
     // ROLLBACK removes it while alter_swap's AlterTable op restores the
     // old version (whose toast_relid is still 0).
     ensure_toast_table_eager(eng, ctx, name, &mut next);
+    // v2.69 (cluster B4): PG19 — a VOLATILE column default forces a
+    // table rewrite in ATExecAddColumn, and a rewrite drops the toast
+    // table when no column needs one (every attstorage PLAIN). The
+    // test_storage sequence: SET STORAGE PLAIN on the last toastable
+    // column, then ADD COLUMN ... DEFAULT random() — PG's rewrite
+    // leaves reltoastrelid = 0. (A constant default is a fast
+    // default in PG: no rewrite, toast survives.) Runs after the
+    // eager ensure above, whose type-based check would otherwise
+    // immediately re-create the toast table for PLAIN text columns.
+    if next.toast_relid != 0
+        && next
+            .col_storage
+            .iter()
+            .all(|s| *s == crate::storage::toast_storage::PLAIN)
+        && matches!(next.defaults.last(), Some(Some(crate::sql::DefaultExpr::Expr(e))) if expr_is_volatile(&eng.db, e))
+    {
+        next.toast_relid = 0;
+    }
     alter_swap(eng, ctx, name, None, next, Some(new_rows))?;
     for (ix_name, cols, nnd, inc) in new_indexes {
         if eng.db.is_temp_table(ctx.session, name) {
