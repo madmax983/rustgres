@@ -2,6 +2,109 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `priv_role_override`'s per-subquery `String` clone inside a view's definer-rights scope — negative result — 2026-12-30
+
+### Workload
+
+v2.63 (ROWSECURITY RESIDUE) changed six sub-`Q` construction sites in
+`src/exec/eval.rs` (the `Expr::ScalarSub`/`Expr::ArraySubquery`/
+`Expr::Exists`/`eval_hashed_in`'s fallback/`eval_in_value`/
+`eval_quantified_value` arms) from `priv_role_override: None` to
+`priv_role_override: q.priv_role_override.clone()`, so a correlated
+subquery evaluated while expanding a view's body (`join.rs`'s
+`build_source`, which sets `q.priv_role_override = Some(view.owner
+.clone())` for the whole view-body `run_select` whenever the view is
+not `security_invoker` — the default for `CREATE VIEW` with no `WITH`
+clause) inherits the override instead of silently losing definer
+rights partway through the view. No harness had exercised this path.
+New harness, `benches/profile_view_exists.py` (self-contained
+launch-under-valgrind pattern, same as `profile_exists_filtered.py`):
+a view whose own `WHERE` clause is a correlated `EXISTS` with an extra
+predicate (defeating `eval_hashed_exists`'s hashed fast path, so every
+row falls through to the general per-row path this harness targets):
+
+```sql
+CREATE VIEW customers_v AS
+    SELECT c.id, c.name FROM customers c WHERE EXISTS
+    (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.status = 'open')
+SELECT * FROM customers_v
+```
+
+-- the "reporting view whose own definition is a row-level filter"
+shape (as opposed to a filter layered on top of a plain view, which
+does *not* reach this code: by the time the outer `WHERE` runs, the
+view's own `run_select` has already returned and `priv_role_override`
+has been restored). `customers`=800, fixed `orders`=600, 5 rounds,
+driven through the real wire-protocol simple-query path.
+
+### Profile
+
+DHAT (valgrind 3.22.0), baseline commit, customers=800 queries=5: the
+`priv_role_override: q.priv_role_override.clone()` call inside the
+`Expr::Exists` arm (`eval.rs:3887`) is its own distinct allocation
+site -- confirming the override is indeed `Some` (a real `String`
+clone, not a free no-op `None` clone) for every one of the 4,000 EXISTS
+evaluations (800 customers * 5 rounds) this workload runs. That site
+alone: 4,000 blocks / 32,000 bytes.
+
+Total workload cost: 13,471,400 blocks / 920,102,061 bytes. The
+targeted site is **0.03%** of blocks and **0.00%** of bytes -- nowhere
+near the "is the target >=5% of the profile" relevance bar, let alone
+the 10% floor. The rest of the EXISTS machinery (the subquery's own
+`run_select`: scope construction, `all_xids`/`ctes`/`priv_scopes`
+clones, the inner table scan, row/`QRow` materialization) dominates by
+three orders of magnitude.
+
+### Hypothesis (tested, not shipped)
+
+Change `Q::priv_role_override` from `Option<String>` to
+`Option<Rc<str>>` so the six clone sites become refcount bumps instead
+of heap allocations; the few sites that *install* the override
+(`join.rs`'s view expansion, `funcs.rs`'s `SECURITY DEFINER` path,
+`explain.rs`/`explain_dml.rs`'s analysis-time mirrors, `viewdml.rs`'s
+auto-updatable-view rewrite) switch from `v.owner.clone()` to
+`Rc::from(v.owner.as_str())`; the three sites that need an owned
+`String` out of it (`cte.rs`, `privfuncs.rs` x2) switch to
+`.as_deref().unwrap_or(q.role).to_string()`. All call sites compile
+unchanged otherwise (`Rc<str>: Clone + Deref<Target = str>`, so
+`.clone()` and `.as_deref()` keep their existing syntax).
+
+### Measurement (change applied, then reverted)
+
+Same harness, same machine, same session:
+
+| counter | before | after | delta |
+|---|---|---|---|
+| Callgrind Ir (customers=200, queries=3) | 6,889,456,751 | 6,887,589,010 | -0.027% |
+| DHAT total bytes (customers=800, queries=5) | 920,102,061 | 920,070,141 | -0.0035% |
+| DHAT total blocks (customers=800, queries=5) | 13,471,400 | 13,467,400 | -0.0297% |
+
+The block delta (4,000, exactly one `Rc`-ified clone's worth per EXISTS
+evaluation) confirms the mechanism is real and isolated to the
+targeted sites -- but none of the three counters come close to
+clearing their floor (5% `Ir`, 10% DHAT bytes, 10% DHAT blocks). The
+clone this fix removes is one `String` holding a role name (a handful
+of bytes) against a workload whose cost is three orders of magnitude
+larger; `cargo build` succeeded with the change applied (type-checks
+cleanly through every call site), but it was never worth running the
+full test suite against, since the DHAT delta alone was already
+conclusive.
+
+Per the impact floor, the change was reverted (this commit carries
+only the new harness and this writeup; `git diff` against the parent
+commit touches no `.rs` file). Recording this so a future round
+doesn't re-spend a profiling cycle rediscovering the same
+`priv_role_override` clone under the same or a similar
+view-with-internal-subquery workload.
+
+**Reproduce**:
+```bash
+cargo build
+python3 benches/profile_view_exists.py --tool callgrind --customers 200 --rounds 3
+python3 benches/profile_view_exists.py --tool dhat --customers 800 --rounds 5
+python3 benches/profile_view_exists.py --tool callgrind --sizes --rounds 5
+```
+
 ## Bolt: tsquery `@>`/`<@` re-parses its literal operand and deep-clones its tree on every row — fix — 2026-12-22
 
 ### Workload
