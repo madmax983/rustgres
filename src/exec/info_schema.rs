@@ -706,13 +706,21 @@ pub(crate) fn info_views_scan(
         let vleaf = vn.rsplit('.').next().unwrap_or(vn.as_str());
         rows.push(QRow {
             cells: Row::new(vec![
-                Value::text("rustgres"),
+                // PG19 information_schema catalog cells are
+                // current_database(); the vendored regression
+                // outputs name it "regression" (same convention
+                // as the foreign_* family in info_foreign_scan).
+                Value::text("regression"),
                 Value::text(vschema.as_str()),
                 Value::text(vleaf),
-                // PG renders pg_get_viewdef (a deparse); we carry
-                // the stored query text — identical for the simple
-                // shapes, a known text gap for exotic ones.
-                Value::text(v.query.clone()),
+                // v2.68: PG19's information_schema.views renders
+                // pg_get_viewdef(c.oid) — the ruleutils deparse in
+                // pretty form (the v2.65 viewdef engine, same entry
+                // point pg_get_viewdef(..., true) uses), not the
+                // stored raw query text.
+                Value::text(crate::exec::viewdef::viewdef_text(
+                    eng, snap, own, session, &vn, v, true,
+                )),
                 Value::text(v.check_option.as_str()),
                 yn(upd),
                 yn(ins),

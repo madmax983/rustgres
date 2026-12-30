@@ -1469,6 +1469,34 @@ fn rename_from_deep(
 fn rename_base_expr(e: &Expr, av: &AutoView, target_qual: &str, oldnew: Option<&str>) -> Expr {
     match e {
         Expr::Column { table, name } => {
+            // v2.68 (Cluster W): a BARE reference whose name is the
+            // base relation itself is a whole-row reference to the
+            // base row (e.g. `uv_iocu_tab::text` in a view's
+            // targetlist) — the parser leaves it as an unqualified
+            // column and the evaluator's whole-row fallback binds
+            // it to whichever scope carries that qualifier, which
+            // in an ON CONFLICT DO UPDATE is the TARGET (existing)
+            // row even when the expression was renamed into the
+            // EXCLUDED scope. Rewrite it to an explicit WholeRow
+            // of the destination scope. A real base column of the
+            // same name wins (parse analysis resolves columns
+            // before whole-row Vars), so mapped columns are left
+            // alone.
+            if table.is_none() {
+                let leaf = av.base.rsplit('.').next().unwrap_or(&av.base);
+                if name == leaf
+                    && !av
+                        .cols
+                        .iter()
+                        .any(|c| matches!(c, VCol::Base(b) if b == name))
+                {
+                    return Expr::WholeRow {
+                        qual: oldnew
+                            .map(|q| q.to_string())
+                            .unwrap_or_else(|| target_qual.to_string()),
+                    };
+                }
+            }
             let new_table = if let Some(q) = oldnew {
                 Some(q.to_string())
             } else {
@@ -1678,18 +1706,113 @@ impl Ren<'_> {
             }),
         }
     }
+    /// v2.68 (Cluster W): the VIEW row for one base-space scope, as
+    /// a ROW(...) construction over that scope: base-mapped columns
+    /// read the scope's base columns, expression columns evaluate
+    /// their defining expression over the scope (PG19
+    /// rewriteTargetView: a whole-row reference to the view expands
+    /// to the view's targetlist applied to the base row — it must
+    /// NOT collapse to a whole-row Var of the base relation, whose
+    /// rowtype lacks the view's constant/expression columns and
+    /// column order). `scope` is the target qualifier for the
+    /// primary row, or "old" / "new" / "excluded".
+    pub(crate) fn whole_row_expr(&self, scope: &str) -> Expr {
+        let oldnew = if scope == "old" || scope == "new" {
+            Some(scope)
+        } else {
+            None
+        };
+        let mut elems = Vec::with_capacity(self.av.cols.len());
+        for c in &self.av.cols {
+            elems.push(match c {
+                VCol::Base(b) => Expr::Column {
+                    table: Some(scope.to_string()),
+                    name: b.clone(),
+                },
+                VCol::Subst(se) => rename_base_expr(se, self.av, scope, oldnew),
+                VCol::Blocked(Some(bn), _) => Expr::Column {
+                    table: Some(scope.to_string()),
+                    name: bn.clone(),
+                },
+                VCol::Blocked(None, _) => Expr::Literal(Literal::Null),
+            });
+        }
+        Expr::Row(elems)
+    }
+
+    /// `scope.* IS NULL`-style guard: true when every base-mapped
+    /// column of the scope row is NULL, i.e. the scope row is the
+    /// absent image (OLD for an INSERT, NEW for a DELETE in MERGE
+    /// RETURNING). PG's old/new are then the NULL datum, and each
+    /// projected field is NULL — an expression column must not
+    /// evaluate its constant/expression over the all-NULL row.
+    /// (Same all-NULL heuristic as eval_wholerow: a genuine row
+    /// whose base columns are all NULL is indistinguishable here.)
+    fn scope_all_null_cond(&self, scope: &str) -> Option<Expr> {
+        let mut cond: Option<Expr> = None;
+        let mut seen: Vec<&str> = Vec::new();
+        for c in &self.av.cols {
+            let b = match c {
+                VCol::Base(b) => Some(b.as_str()),
+                VCol::Blocked(Some(bn), _) => Some(bn.as_str()),
+                _ => None,
+            };
+            if let Some(b) = b {
+                if seen.contains(&b) {
+                    continue;
+                }
+                seen.push(b);
+                let isn = Expr::IsNull {
+                    expr: Box::new(Expr::Column {
+                        table: Some(scope.to_string()),
+                        name: b.to_string(),
+                    }),
+                    neg: false,
+                };
+                cond = Some(match cond {
+                    None => isn,
+                    Some(prev) => Expr::And(Box::new(prev), Box::new(isn)),
+                });
+            }
+        }
+        cond
+    }
+
+    /// Wrap `inner` so it yields NULL when the old/new scope row
+    /// is the absent image (see scope_all_null_cond).
+    fn guard_absent_image(&self, scope: &str, inner: Expr) -> Expr {
+        match self.scope_all_null_cond(scope) {
+            Some(cond) => Expr::Case {
+                operand: None,
+                whens: vec![(Box::new(cond), Box::new(Expr::Literal(Literal::Null)))],
+                else_: Some(Box::new(inner)),
+            },
+            None => inner,
+        }
+    }
+
+    /// A whole-row reference in view space -> the view row over
+    /// the matching base-space scope (Cluster W).
+    fn whole_row_for(&self, qual: &str) -> Option<Expr> {
+        if self.is_view_qual(qual) {
+            Some(self.whole_row_expr(&self.target_qual.clone()))
+        } else if qual == "excluded" {
+            Some(self.whole_row_expr("excluded"))
+        } else if qual == "old" || qual == "new" {
+            let row = self.whole_row_expr(qual);
+            Some(self.guard_absent_image(qual, row))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn expr(&self, e: &Expr) -> Result<Expr, ExecError> {
         match e {
             Expr::Column { table, name } => self.col(table, name),
-            Expr::WholeRow { qual } => {
-                if self.is_view_qual(qual) {
-                    Ok(Expr::WholeRow {
-                        qual: self.target_qual.clone(),
-                    })
-                } else {
-                    Ok(e.clone())
-                }
-            }
+            Expr::WholeRow { qual } => match self.whole_row_for(qual) {
+                Some(x) => Ok(x),
+                None => Ok(e.clone()),
+            },
             // v2.61: subquery bodies are a nested scope, but
             // CORRELATED references qualified by the view name /
             // alias still denote this view's columns and must be
@@ -1837,8 +1960,15 @@ impl Ren<'_> {
     fn level_deep(&self, e: &Expr, bound: &[String], no_from: bool) -> Result<Expr, ExecError> {
         match e {
             Expr::Column { table, name } => match table {
-                Some(q) if self.is_view_qual(q) => self.col(table, name),
                 Some(q) if bound.iter().any(|b| b == q) => Ok(e.clone()),
+                Some(q) if self.is_view_qual(q) => self.col(table, name),
+                // v2.68 (Cluster W): old./new./excluded.-qualified
+                // refs inside a subquery still denote THIS hop's
+                // pseudo-rows — a prior hop's whole-row expansion
+                // (old.aa over the outer view) must be re-mapped
+                // through this view's columns (old.a over the
+                // base), or the base executor dies 42703.
+                Some(q) if q == "old" || q == "new" || q == "excluded" => self.col(table, name),
                 Some(_) => Ok(e.clone()),
                 None => {
                     // At a FROM-less level an unqualified ref can
@@ -1852,15 +1982,10 @@ impl Ren<'_> {
                     }
                 }
             },
-            Expr::WholeRow { qual } => {
-                if self.is_view_qual(qual) {
-                    Ok(Expr::WholeRow {
-                        qual: self.target_qual.clone(),
-                    })
-                } else {
-                    Ok(e.clone())
-                }
-            }
+            Expr::WholeRow { qual } => match self.whole_row_for(qual) {
+                Some(x) => Ok(x),
+                None => Ok(e.clone()),
+            },
             Expr::ScalarSub(s) => Ok(Expr::ScalarSub(Box::new(self.select_deep(s, bound)?))),
             Expr::ArraySubquery(s) => {
                 Ok(Expr::ArraySubquery(Box::new(self.select_deep(s, bound)?)))
@@ -3348,6 +3473,61 @@ fn apply_view_defaults_insert(
                         }
                     }
                 }
+                // v2.68 (Cluster D): PG19 rewriteTargetListIU adds
+                // targetlist entries for the view defaults of the
+                // columns BEYOND the supplied N (omitted trailing
+                // columns), so a positional VALUES row must grow
+                // explicit targets for base-mapped columns past N
+                // that carry a view default — otherwise the base
+                // INSERT fills them with the BASE defaults (or
+                // NULL) and the view default never reaches the row.
+                // (VALUES rows only; the SELECT form keeps the
+                // placeholder-only behavior above.)
+                if sel_o.is_none() {
+                    let n = rows_o.iter().map(|r| r.len()).max().unwrap_or(0);
+                    if n <= av.view_cols.len() {
+                        let mut targets: Vec<InsertTarget> = (0..n)
+                            .map(|i| InsertTarget {
+                                name: av.view_cols[i].0.clone(),
+                                indirection: Vec::new(),
+                            })
+                            .collect();
+                        let mut extra: Vec<InsertValue> = Vec::new();
+                        for i in n..av.view_cols.len() {
+                            if let Some(d) = &vdefs[i] {
+                                if matches!(av.cols[i], VCol::Base(_)) {
+                                    targets.push(InsertTarget {
+                                        name: av.view_cols[i].0.clone(),
+                                        indirection: Vec::new(),
+                                    });
+                                    extra.push(InsertValue::Expr(default_to_expr(d)));
+                                }
+                            }
+                        }
+                        if !extra.is_empty() {
+                            for r in rows_o.iter_mut() {
+                                while r.len() < n {
+                                    r.push(InsertValue::Default);
+                                }
+                                // A row shorter than N leaves the
+                                // missing positions as DEFAULT, which
+                                // reads the view default at that
+                                // position (handled above for the
+                                // pre-growth rows; redo for padded
+                                // positions).
+                                for i in 0..n {
+                                    if matches!(r[i], InsertValue::Default) {
+                                        if let Some(Some(d)) = vdefs.get(i) {
+                                            r[i] = InsertValue::Expr(default_to_expr(d));
+                                        }
+                                    }
+                                }
+                                r.extend(extra.iter().cloned());
+                            }
+                            cols_o = Some(targets);
+                        }
+                    }
+                }
             } else {
                 let mut targets = Vec::new();
                 let mut vals = Vec::new();
@@ -4159,6 +4339,232 @@ fn merge_view_qual(av: &AutoView, target_qual: &str) -> Option<Expr> {
     Some(qualify(&renamed, target_qual))
 }
 
+/// v2.68 (Cluster W): rewrite bare `old` / `new` identifiers and
+/// surviving whole-row references in a translated MERGE RETURNING
+/// expression into the VIEW row over the old/new (or target)
+/// scope. The Ren leaves bare old/new inside scalar subqueries
+/// untouched (its deep rename only follows view-qualified refs),
+/// and merge.rs's own rewrite only knows the BASE row — e.g.
+/// `(SELECT new FROM (VALUES ((SELECT new))))` died 42703 because
+/// no scope has a column literally named "new". `shadow_*` track
+/// subquery levels that bind their own old/new range variable.
+fn merge_whole_rowize(ren: &Ren, e: &Expr, shadow_old: bool, shadow_new: bool) -> Expr {
+    let bare = |name: &str, shadow: bool| -> Option<Expr> {
+        if shadow || ren.av.view_cols.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        let row = ren.whole_row_expr(name);
+        Some(ren.guard_absent_image(name, row))
+    };
+    match e {
+        Expr::Column { table: None, name } if name == "old" => {
+            bare("old", shadow_old).unwrap_or_else(|| e.clone())
+        }
+        Expr::Column { table: None, name } if name == "new" => {
+            bare("new", shadow_new).unwrap_or_else(|| e.clone())
+        }
+        Expr::WholeRow { qual } if qual == "old" || qual == "new" => {
+            let shadow = if qual == "old" {
+                shadow_old
+            } else {
+                shadow_new
+            };
+            bare(qual, shadow).unwrap_or_else(|| e.clone())
+        }
+        Expr::WholeRow { qual } if qual == &ren.target_qual => ren.whole_row_expr(qual),
+        Expr::ScalarSub(s) => Expr::ScalarSub(Box::new(merge_whole_rowize_select(
+            ren, s, shadow_old, shadow_new,
+        ))),
+        Expr::ArraySubquery(s) => Expr::ArraySubquery(Box::new(merge_whole_rowize_select(
+            ren, s, shadow_old, shadow_new,
+        ))),
+        Expr::JsonArraySubq {
+            query,
+            format_json,
+            ret,
+            ret_ty,
+        } => Expr::JsonArraySubq {
+            query: Box::new(merge_whole_rowize_select(
+                ren, query, shadow_old, shadow_new,
+            )),
+            format_json: *format_json,
+            ret: ret.clone(),
+            ret_ty: *ret_ty,
+        },
+        Expr::Exists { sub, neg } => Expr::Exists {
+            sub: Box::new(merge_whole_rowize_select(ren, sub, shadow_old, shadow_new)),
+            neg: *neg,
+        },
+        Expr::InSub { expr, sub, neg } => Expr::InSub {
+            expr: Box::new(merge_whole_rowize(ren, expr, shadow_old, shadow_new)),
+            sub: Box::new(merge_whole_rowize_select(ren, sub, shadow_old, shadow_new)),
+            neg: *neg,
+        },
+        Expr::Quantified {
+            left,
+            op,
+            quant,
+            sub,
+        } => Expr::Quantified {
+            left: Box::new(merge_whole_rowize(ren, left, shadow_old, shadow_new)),
+            op: op.clone(),
+            quant: *quant,
+            sub: Box::new(merge_whole_rowize_select(ren, sub, shadow_old, shadow_new)),
+        },
+        _ => map_children(e, &mut |c| {
+            Ok(merge_whole_rowize(ren, c, shadow_old, shadow_new))
+        })
+        .unwrap_or_else(|_| e.clone()),
+    }
+}
+
+fn merge_whole_rowize_select(
+    ren: &Ren,
+    sel: &SelectStmt,
+    shadow_old: bool,
+    shadow_new: bool,
+) -> SelectStmt {
+    let mut bound: Vec<String> = Vec::new();
+    select_bound_quals(sel, &mut bound);
+    let so = shadow_old || bound.iter().any(|q| q == "old");
+    let sn = shadow_new || bound.iter().any(|q| q == "new");
+    let m = |e: &Expr| merge_whole_rowize(ren, e, so, sn);
+    let mut out = sel.clone();
+    out.items = sel
+        .items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Expr { expr, alias } => {
+                // v2.68: `(SELECT old)` / `(SELECT new)` keep the
+                // pseudo-row's name as the output column name —
+                // the ROW(...) construction would otherwise
+                // describe as "row".
+                let alias = match (alias, expr) {
+                    (None, Expr::Column { table: None, name })
+                        if name == "old" || name == "new" =>
+                    {
+                        Some(name.clone())
+                    }
+                    (None, Expr::WholeRow { qual }) if qual == "old" || qual == "new" => {
+                        Some(qual.clone())
+                    }
+                    _ => alias.clone(),
+                };
+                SelectItem::Expr {
+                    expr: m(expr),
+                    alias,
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    out.where_ = sel.where_.as_ref().map(|w| m(w));
+    out.having = sel.having.as_ref().map(|h| m(h));
+    out.distinct_on = sel.distinct_on.iter().map(|d| m(d)).collect();
+    out.group_by = sel
+        .group_by
+        .iter()
+        .map(|set| set.iter().map(|g| m(g)).collect())
+        .collect();
+    out.order_by = sel
+        .order_by
+        .iter()
+        .map(|t| OrderTerm {
+            expr: m(&t.expr),
+            desc: t.desc,
+            nulls_first: t.nulls_first,
+        })
+        .collect();
+    out.from = sel
+        .from
+        .iter()
+        .map(|f| merge_whole_rowize_from(ren, f, so, sn))
+        .collect();
+    out.with = sel
+        .with
+        .iter()
+        .map(|c| {
+            let mut c2 = c.clone();
+            c2.body = match &c.body {
+                CteBody::Simple(s) => CteBody::Simple(merge_whole_rowize_select(ren, s, so, sn)),
+                CteBody::Union { left, right, all } => CteBody::Union {
+                    left: Box::new(merge_whole_rowize_select(ren, left, so, sn)),
+                    right: Box::new(merge_whole_rowize_select(ren, right, so, sn)),
+                    all: *all,
+                },
+                other => other.clone(),
+            };
+            c2
+        })
+        .collect();
+    if let Some(so_ast) = &sel.set_op {
+        let mut s2 = (**so_ast).clone();
+        s2.left = Box::new(merge_whole_rowize_select(ren, &so_ast.left, so, sn));
+        for br in s2.chain.iter_mut() {
+            let right = br.right.clone();
+            br.right = Box::new(merge_whole_rowize_select(ren, &right, so, sn));
+        }
+        out.set_op = Some(Box::new(s2));
+    }
+    out
+}
+
+fn merge_whole_rowize_from(ren: &Ren, item: &FromItem, so: bool, sn: bool) -> FromItem {
+    match item {
+        FromItem::Derived {
+            sub,
+            alias,
+            col_aliases,
+            lateral,
+        } => FromItem::Derived {
+            sub: Box::new(merge_whole_rowize_select(ren, sub, so, sn)),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+            lateral: *lateral,
+        },
+        FromItem::Values {
+            rows,
+            alias,
+            col_aliases,
+            lateral,
+        } => FromItem::Values {
+            rows: rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| merge_whole_rowize(ren, e, so, sn))
+                        .collect()
+                })
+                .collect(),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+            lateral: *lateral,
+        },
+        FromItem::Join {
+            left,
+            kind,
+            right,
+            on,
+            using,
+            natural,
+            using_alias,
+            alias,
+            col_aliases,
+        } => FromItem::Join {
+            left: Box::new(merge_whole_rowize_from(ren, left, so, sn)),
+            kind: *kind,
+            right: Box::new(merge_whole_rowize_from(ren, right, so, sn)),
+            on: on.as_ref().map(|e| merge_whole_rowize(ren, e, so, sn)),
+            using: using.clone(),
+            natural: *natural,
+            using_alias: using_alias.clone(),
+            alias: alias.clone(),
+            col_aliases: col_aliases.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_merge_auto_view(
     eng: &mut Engine,
@@ -4523,7 +4929,18 @@ pub(crate) fn exec_merge_auto_view(
                     table: Some(scope_qual.to_string()),
                     name: b.clone(),
                 },
-                VCol::Subst(se) => rename_base_expr(se, &av, &ren_r.target_qual, oldnew),
+                VCol::Subst(se) => {
+                    let e = rename_base_expr(se, &av, &ren_r.target_qual, oldnew);
+                    // v2.68 (Cluster W): in the old/new scopes an
+                    // expression column of the ABSENT image (OLD
+                    // of an INSERT, NEW of a DELETE) is NULL, not
+                    // the expression evaluated over the all-NULL
+                    // row ('Const' must not appear).
+                    match oldnew {
+                        Some(scope) => ren_r.guard_absent_image(scope, e),
+                        None => e,
+                    }
+                }
                 VCol::Blocked(Some(bn), _) => Expr::Column {
                     table: Some(scope_qual.to_string()),
                     name: bn.clone(),
@@ -4542,7 +4959,9 @@ pub(crate) fn exec_merge_auto_view(
     for item in returning {
         match item {
             SelectItem::Expr { expr, alias } => t_returning.push(SelectItem::Expr {
-                expr: ren_r.expr(expr)?,
+                // v2.68 (Cluster W): bare old/new (incl. inside
+                // scalar subqueries) become the VIEW row.
+                expr: merge_whole_rowize(&ren_r, &ren_r.expr(expr)?, false, false),
                 alias: pin_col_name(expr, alias),
             }),
             SelectItem::All => t_returning.extend(expand_scope(&ren_r.target_qual.clone(), None)),

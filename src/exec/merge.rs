@@ -132,21 +132,82 @@ pub(crate) fn exec_merge(
             "MERGE is not supported for relations with rules.",
         ));
     }
-    // --- v2.18: MERGE into an auto-updatable view — translate the
-    // target references onto the base relation and recurse (PG19
-    // rewriteTargetView for CMD_MERGE). Views with INSTEAD OF
-    // triggers keep the pre-v2.18 gate below (a partial trigger set
-    // is PG's 0A000 "cannot merge into view" shape; a full set is
-    // not implemented).
+    // --- v2.18/v2.68: MERGE into a view — PG19 rewriteHandler.c
+    // decides per view level (RewriteQuery + view_has_instead_trigger
+    // for CMD_MERGE + rewriteTargetView):
+    //   * every action kind present (DO NOTHING needs none) has an
+    //     INSTEAD OF trigger on THIS view -> the MERGE stays on the
+    //     view; the executor fires the per-action triggers
+    //     (exec_merge_instead_view).
+    //   * some but not all present kinds have a trigger: on an
+    //     auto-updatable view that is rewriteTargetView's 0A000
+    //     "cannot merge into view" (mixing auto and trigger actions
+    //     is not supported); on a non-auto view PG reports the first
+    //     trigger-less action via error_view_not_updatable with the
+    //     view's not-updatable reason.
+    //   * no present kind has a trigger -> the auto rewrite
+    //     translates one level onto the base relation and recurses
+    //     (exec_merge_auto_view); the recursion re-decides there, so
+    //     a view over a trigger-carrying view lands in the first
+    //     case at the inner level.
     if eng
         .db
         .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
         .is_none()
         && is_plain_view(eng, ctx, table)
-        && [trig_event::INSERT, trig_event::UPDATE, trig_event::DELETE]
-            .iter()
-            .all(|ev| instead_triggers_for(eng, ctx, table, *ev).is_empty())
     {
+        // Action kinds present, in written order (DO NOTHING and
+        // duplicate kinds collapsed).
+        let mut kinds: Vec<u8> = Vec::new();
+        for w in whens {
+            let ev = match &w.action {
+                MergeAction::Insert { .. } => Some(trig_event::INSERT),
+                MergeAction::Update { .. } => Some(trig_event::UPDATE),
+                MergeAction::Delete => Some(trig_event::DELETE),
+                MergeAction::DoNothing => None,
+            };
+            if let Some(ev) = ev {
+                if !kinds.contains(&ev) {
+                    kinds.push(ev);
+                }
+            }
+        }
+        let covered = |ev: u8| !instead_triggers_for(eng, ctx, table, ev).is_empty();
+        if !kinds.is_empty() && kinds.iter().all(|ev| covered(*ev)) {
+            return exec_merge_instead_view(
+                eng, ctx, table, alias, source, on, whens, returning, with,
+            );
+        }
+        if kinds.iter().any(|ev| covered(*ev)) {
+            match classify_view(eng, ctx, table)? {
+                ViewClass::Auto(_) => {
+                    let base = table.rsplit('.').next().unwrap_or(table);
+                    let mut e = exec_err_detail(
+                        "0A000",
+                        format!("cannot merge into view \"{}\"", base),
+                        "MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.",
+                    );
+                    e.hint = Some(
+                        "To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."
+                            .to_string(),
+                    );
+                    return Err(e);
+                }
+                ViewClass::NotAuto(reason) => {
+                    let ev = kinds
+                        .iter()
+                        .find(|ev| !covered(**ev))
+                        .copied()
+                        .unwrap_or(trig_event::INSERT);
+                    let name = match ev {
+                        trig_event::INSERT => "INSERT",
+                        trig_event::UPDATE => "UPDATE",
+                        _ => "DELETE",
+                    };
+                    return Err(err_view_not_updatable(table, name, &reason));
+                }
+            }
+        }
         return exec_merge_auto_view(eng, ctx, table, alias, source, on, whens, returning, with);
     }
     // --- static validation: target, clause shapes ----------------------
@@ -1724,11 +1785,533 @@ pub(crate) fn exec_merge(
             ctx,
             table,
             &qual,
-            &meta,
             &tgt_schema,
             &src_schema,
             &null_src,
             &acts,
+            returning,
+            &ctes,
+        )?
+    };
+    Ok(ExecResult::Dml {
+        tag: format!("MERGE {}", total),
+        columns: ret_cols,
+        rows: ret_rows,
+    })
+}
+
+// ===========================================================================
+// v2.68 (Cluster M): MERGE into a view whose INSTEAD OF triggers cover
+// every action kind present. PG19 RewriteQuery leaves such a view as
+// the result relation (view_has_instead_trigger for CMD_MERGE), and
+// nodeModifyTable.c's ExecMerge fires the per-action INSTEAD OF
+// triggers (ExecIRInsertTriggers / ExecIRUpdateTriggers /
+// ExecIRDeleteTriggers). Planning mirrors exec_merge's table path —
+// the source is joined against the view's rows on the statement
+// snapshot, WHEN clauses fire in written order (first true wins),
+// a second action on one target row is 21000 — but planned rows live
+// in VIEW column space and the apply phase fires the view's INSTEAD
+// OF trigger chain per action through the same machinery plain view
+// DML uses (fire_instead_chain). The trigger-returned row replaces
+// the planned image, so RETURNING (projected by
+// project_merge_returning over the view schema) sees the final
+// NEW/OLD, and a NULL return suppresses the action. This view's own
+// WITH CHECK OPTION is enforced on the trigger-returned row for
+// INSERT/UPDATE actions, as in the plain view DML executors.
+// ===========================================================================
+
+/// Build one MERGE INSERT row in VIEW column space: VALUES
+/// expressions over the source row; an explicit DEFAULT and omitted
+/// columns take the VIEW's default or NULL (PG19
+/// rewriteTargetListIU for trigger-updatable views — base-table
+/// defaults do not leak into NEW; cf. Cluster D).
+#[allow(clippy::too_many_arguments)]
+fn build_merge_insert_view_row(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    cols: &[(String, ColType)],
+    vdefs: &[Option<DefaultExpr>],
+    icols: &Option<Vec<String>>,
+    values: &Option<Vec<Expr>>,
+    src_schema: &[QCol],
+    srow: &Row,
+    ctes: &[Rc<CteBinding>],
+) -> Result<Vec<Value>, ExecError> {
+    let mut vals = vec![Value::Null; cols.len()];
+    let mut explicit = vec![false; cols.len()];
+    if let Some(exprs) = values {
+        let targets: Vec<usize> = match icols {
+            Some(names) => names
+                .iter()
+                .map(|c| {
+                    cols.iter()
+                        .position(|(n, _)| n == c)
+                        .expect("validated by caller")
+                })
+                .collect(),
+            None => (0..exprs.len()).collect(),
+        };
+        for (expr, &ci) in exprs.iter().zip(targets.iter()) {
+            explicit[ci] = true;
+            if is_bare_default_expr(expr) {
+                if let Some(d) = &vdefs[ci] {
+                    let (cname, ctype) = &cols[ci];
+                    vals[ci] = eval_default(
+                        eng,
+                        ctx.snap,
+                        ctx.own,
+                        ctx.session,
+                        ctx.role,
+                        d,
+                        ctype,
+                        cname,
+                    )?;
+                }
+                continue;
+            }
+            let v = eval_m(eng, ctx, src_schema, srow, expr, ctes)?;
+            let (cname, ctype) = &cols[ci];
+            vals[ci] = coerce_value(v, ctype, cname)?;
+        }
+    }
+    for (ci, d) in vdefs.iter().enumerate() {
+        if !explicit[ci] {
+            if let Some(d) = d {
+                let (cname, ctype) = &cols[ci];
+                vals[ci] = eval_default(
+                    eng,
+                    ctx.snap,
+                    ctx.own,
+                    ctx.session,
+                    ctx.role,
+                    d,
+                    ctype,
+                    cname,
+                )?;
+            }
+        }
+    }
+    Ok(vals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_merge_instead_view(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    view: &str,
+    alias: &Option<String>,
+    source: &[FromItem],
+    on: &Expr,
+    whens: &[MergeWhen],
+    returning: &[SelectItem],
+    with: &[CteDef],
+) -> Result<ExecResult, ExecError> {
+    crate::exec::views::check_view_access_restricted(view)?;
+    let qual = alias.clone().unwrap_or_else(|| view.to_string());
+    let cols = view_columns_of(eng, ctx, view)?;
+    // SET / INSERT column existence + duplicate SET targets (42703 /
+    // 42701), mirroring exec_merge's static validation against the
+    // view's columns.
+    for w in whens {
+        match &w.action {
+            MergeAction::Update { sets } => {
+                let mut seen = HashSet::new();
+                for (name, _) in sets {
+                    if !seen.insert(name.clone()) {
+                        return Err(exec_err(
+                            "42701",
+                            format!("multiple assignments to same column \"{}\"", name),
+                        ));
+                    }
+                    if !cols.iter().any(|(n, _)| n == name) {
+                        return Err(exec_err(
+                            "42703",
+                            format!(
+                                "column \"{}\" of relation \"{}\" does not exist",
+                                name, view
+                            ),
+                        ));
+                    }
+                }
+            }
+            MergeAction::Insert {
+                columns, values, ..
+            } => {
+                if let Some(names) = columns {
+                    let mut seen = HashSet::new();
+                    for c in names {
+                        if !seen.insert(c.clone()) {
+                            return Err(exec_err(
+                                "42701",
+                                format!("column \"{}\" specified more than once", c),
+                            ));
+                        }
+                        if !cols.iter().any(|(n, _)| n == c) {
+                            return Err(exec_err(
+                                "42703",
+                                format!("column \"{}\" of relation \"{}\" does not exist", c, view),
+                            ));
+                        }
+                    }
+                    if let Some(vs) = values {
+                        if vs.len() > names.len() {
+                            return Err(exec_err(
+                                "42601",
+                                "INSERT has more expressions than target columns".to_string(),
+                            ));
+                        }
+                        if vs.len() < names.len() {
+                            return Err(exec_err(
+                                "42601",
+                                "INSERT has more target columns than expressions".to_string(),
+                            ));
+                        }
+                    }
+                } else if let Some(vs) = values {
+                    if vs.len() > cols.len() {
+                        return Err(exec_err(
+                            "42601",
+                            "INSERT has more expressions than target columns".to_string(),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // The view's column defaults (Cluster D semantics for NEW).
+    let vdefs: Vec<Option<DefaultExpr>> = {
+        let mut d = eng
+            .db
+            .find_view(view, ctx.snap, ctx.own)
+            .map(|v| v.col_defaults.clone())
+            .unwrap_or_default();
+        d.resize(cols.len(), None);
+        d
+    };
+    let ctes = materialize_dml_ctes(eng, &mut *ctx, with)?;
+    // --- source rows (same construction as exec_merge) ----------------
+    let (src_schema, src_rows): (Vec<QCol>, Vec<Row>) = {
+        let mut lock_ids = Vec::new();
+        let mut q = Q {
+            eng: &mut *eng,
+            snap: ctx.snap,
+            own: ctx.own,
+            all_xids: ctx.all_xids.clone(),
+            session: ctx.session,
+            role: ctx.role,
+            read_only: ctx.read_only,
+            depth: 0,
+            lock_ids: &mut lock_ids,
+            ctes: ctes.clone(),
+            wctx: None,
+            srf_vals: Vec::new(),
+            grouping_union: None,
+            grouping_frame: Vec::new(),
+            priv_scopes: Vec::new(),
+            priv_role_override: None,
+            hashed_exists: Rc::new(RefCell::new(HashMap::new())),
+            immutable_fn_cache: Rc::new(RefCell::new(HashMap::new())),
+            plan_fold_memo: Rc::new(RefCell::new(HashMap::new())),
+            hashed_in: Rc::new(RefCell::new(Vec::new())),
+            pending_updates: None,
+            write: Some(qwrite_from_ctx(
+                &mut *ctx.writes,
+                ctx.write_xid,
+                ctx.level,
+                ctx.default_toast_compression,
+            )),
+        };
+        let (s, rows) = build_from(&mut q, &[], source, None, false, false, false, None, None)?;
+        (s, rows.into_iter().map(|r| r.cells).collect())
+    };
+    // --- target rows: the view's rows in view column space -----------
+    let tgt_schema: Vec<QCol> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, (n, ty))| QCol {
+            qual: qual.clone(),
+            name: n.clone(),
+            ty: *ty,
+            hidden: false,
+            src_ord: i as u32,
+        })
+        .collect();
+    let vis: Vec<Row> = view_scan_all(eng, ctx, view)?;
+    let mut comb_schema = tgt_schema.clone();
+    comb_schema.extend(src_schema.iter().cloned());
+    let null_src: Vec<Value> = vec![Value::Null; src_schema.len()];
+    // --- plan -----------------------------------------------------------
+    let mut acts: Vec<MAct> = Vec::new();
+    let mut matched: Vec<bool> = vec![false; vis.len()];
+    let mut acted: Vec<bool> = vec![false; vis.len()];
+    for srow in &src_rows {
+        let mut any_match = false;
+        for vi in 0..vis.len() {
+            let tvals: &[Value] = &vis[vi][..];
+            let mut cvals: Vec<Value> = tvals.to_vec();
+            cvals.extend(srow.iter().cloned());
+            let on_v = eval_m(eng, ctx, &comb_schema, &cvals, on, &ctes)?;
+            if !truthy(&on_v) {
+                continue;
+            }
+            any_match = true;
+            matched[vi] = true;
+            for w in whens.iter().filter(|w| w.kind == MergeMatchKind::Matched) {
+                let fire = match &w.condition {
+                    None => true,
+                    Some(c) => truthy(&eval_m(eng, ctx, &comb_schema, &cvals, c, &ctes)?),
+                };
+                if !fire {
+                    continue;
+                }
+                match &w.action {
+                    MergeAction::DoNothing => {}
+                    MergeAction::Delete => {
+                        if acted[vi] {
+                            return Err(exec_err(
+                                "21000",
+                                "MERGE command cannot affect row a second time".to_string(),
+                            ));
+                        }
+                        acted[vi] = true;
+                        acts.push(MAct::Delete {
+                            leaf: view.to_string(),
+                            id: vi as u64,
+                            xmax: 0,
+                            old: Row::new(tvals.to_vec()),
+                            src: Some(srow.clone()),
+                        });
+                    }
+                    MergeAction::Update { sets } => {
+                        if acted[vi] {
+                            return Err(exec_err(
+                                "21000",
+                                "MERGE command cannot affect row a second time".to_string(),
+                            ));
+                        }
+                        let mut new_values = tvals.to_vec();
+                        for (name, expr) in sets {
+                            let ci = cols
+                                .iter()
+                                .position(|(n, _)| n == name)
+                                .expect("validated above");
+                            let v = eval_m(eng, ctx, &comb_schema, &cvals, expr, &ctes)?;
+                            let (cname, ctype) = &cols[ci];
+                            new_values[ci] = coerce_value(v, ctype, cname)?;
+                        }
+                        acted[vi] = true;
+                        acts.push(MAct::Update {
+                            leaf: view.to_string(),
+                            id: vi as u64,
+                            xmax: 0,
+                            old: Row::new(tvals.to_vec()),
+                            new: Row::new(new_values),
+                            src: Some(srow.clone()),
+                        });
+                    }
+                    MergeAction::Insert { .. } => {
+                        unreachable!("parser enforces kind/action pairing")
+                    }
+                }
+                break;
+            }
+        }
+        if !any_match {
+            for w in whens
+                .iter()
+                .filter(|w| w.kind == MergeMatchKind::NotMatchedByTarget)
+            {
+                let fire = match &w.condition {
+                    None => true,
+                    Some(c) => truthy(&eval_m(eng, ctx, &src_schema, srow, c, &ctes)?),
+                };
+                if !fire {
+                    continue;
+                }
+                if let MergeAction::Insert {
+                    columns: icols,
+                    values,
+                    ..
+                } = &w.action
+                {
+                    let row = build_merge_insert_view_row(
+                        eng,
+                        ctx,
+                        &cols,
+                        &vdefs,
+                        icols,
+                        values,
+                        &src_schema,
+                        srow,
+                        &ctes,
+                    )?;
+                    acts.push(MAct::Insert {
+                        dst: view.to_string(),
+                        new: Row::new(row),
+                        src: srow.clone(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    // NOT MATCHED BY SOURCE: target rows no source row joined to.
+    for vi in 0..vis.len() {
+        if matched[vi] {
+            continue;
+        }
+        let tvals: &[Value] = &vis[vi][..];
+        for w in whens
+            .iter()
+            .filter(|w| w.kind == MergeMatchKind::NotMatchedBySource)
+        {
+            let fire = match &w.condition {
+                None => true,
+                Some(c) => truthy(&eval_m(eng, ctx, &tgt_schema, tvals, c, &ctes)?),
+            };
+            if !fire {
+                continue;
+            }
+            match &w.action {
+                MergeAction::DoNothing => {}
+                MergeAction::Delete => {
+                    acts.push(MAct::Delete {
+                        leaf: view.to_string(),
+                        id: vi as u64,
+                        xmax: 0,
+                        old: Row::new(tvals.to_vec()),
+                        src: None,
+                    });
+                }
+                MergeAction::Update { sets } => {
+                    let mut new_values = tvals.to_vec();
+                    for (name, expr) in sets {
+                        let ci = cols
+                            .iter()
+                            .position(|(n, _)| n == name)
+                            .expect("validated above");
+                        let v = eval_m(eng, ctx, &tgt_schema, tvals, expr, &ctes)?;
+                        let (cname, ctype) = &cols[ci];
+                        new_values[ci] = coerce_value(v, ctype, cname)?;
+                    }
+                    acts.push(MAct::Update {
+                        leaf: view.to_string(),
+                        id: vi as u64,
+                        xmax: 0,
+                        old: Row::new(tvals.to_vec()),
+                        new: Row::new(new_values),
+                        src: None,
+                    });
+                }
+                MergeAction::Insert { .. } => {
+                    unreachable!("parser enforces kind/action pairing")
+                }
+            }
+            break;
+        }
+    }
+    // --- apply: fire the INSTEAD OF trigger chain per action, in
+    // planned order; the returned row replaces the planned image and
+    // a NULL return suppresses the action (PG19 ExecIR*Triggers).
+    let ins_defs = instead_triggers_for(eng, ctx, view, trig_event::INSERT);
+    let upd_defs = instead_triggers_for(eng, ctx, view, trig_event::UPDATE);
+    let del_defs = instead_triggers_for(eng, ctx, view, trig_event::DELETE);
+    let mut kept: Vec<MAct> = Vec::with_capacity(acts.len());
+    for a in acts {
+        match a {
+            MAct::Insert { dst, new, src } => {
+                let r = fire_instead_chain(
+                    eng,
+                    ctx,
+                    view,
+                    &cols,
+                    &ins_defs,
+                    trig_event::INSERT,
+                    Some(new.to_vec()),
+                    None,
+                )?;
+                if let Some(final_row) = r {
+                    enforce_view_check_option(eng, ctx, view, &cols, &final_row)?;
+                    kept.push(MAct::Insert {
+                        dst,
+                        new: Row::new(final_row),
+                        src,
+                    });
+                }
+            }
+            MAct::Update {
+                leaf,
+                id,
+                xmax,
+                old,
+                new,
+                src,
+            } => {
+                let r = fire_instead_chain(
+                    eng,
+                    ctx,
+                    view,
+                    &cols,
+                    &upd_defs,
+                    trig_event::UPDATE,
+                    Some(new.to_vec()),
+                    Some(old.to_vec()),
+                )?;
+                if let Some(final_row) = r {
+                    enforce_view_check_option(eng, ctx, view, &cols, &final_row)?;
+                    kept.push(MAct::Update {
+                        leaf,
+                        id,
+                        xmax,
+                        old,
+                        new: Row::new(final_row),
+                        src,
+                    });
+                }
+            }
+            MAct::Delete {
+                leaf,
+                id,
+                xmax,
+                old,
+                src,
+            } => {
+                let r = fire_instead_chain(
+                    eng,
+                    ctx,
+                    view,
+                    &cols,
+                    &del_defs,
+                    trig_event::DELETE,
+                    None,
+                    Some(old.to_vec()),
+                )?;
+                if let Some(final_row) = r {
+                    kept.push(MAct::Delete {
+                        leaf,
+                        id,
+                        xmax,
+                        old: Row::new(final_row),
+                        src,
+                    });
+                }
+            }
+        }
+    }
+    let total = kept.len() as u64;
+    let (ret_cols, ret_rows) = if returning.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        project_merge_returning(
+            eng,
+            ctx,
+            view,
+            &qual,
+            &tgt_schema,
+            &src_schema,
+            &null_src,
+            &kept,
             returning,
             &ctes,
         )?
@@ -2148,7 +2731,6 @@ fn project_merge_returning(
     ctx: &mut StmtCtx,
     table: &str,
     qual: &str,
-    meta: &TableMeta,
     tgt_schema: &[QCol],
     src_schema: &[QCol],
     null_src: &[Value],
@@ -2156,7 +2738,6 @@ fn project_merge_returning(
     returning: &[SelectItem],
     ctes: &[Rc<CteBinding>],
 ) -> Result<(Vec<(String, ColType)>, Vec<Row>), ExecError> {
-    let _ = meta;
     let (cols, expanded) = describe_merge_returning_with_schemas(
         eng, ctx, table, qual, tgt_schema, src_schema, returning,
     )?;

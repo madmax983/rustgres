@@ -5682,7 +5682,20 @@ pub(crate) fn build_source(
                 }
                 // v0.72: expand top-level set-returning calls (PG19 ROWS
                 // FROM: `VALUES (generate_series(1,3))` is three rows).
-                eval_rows.extend(expand_values_srf_row(q, &[], row)?);
+                // v2.68: VALUES itself is uncorrelated (direct refs
+                // keep the empty scope), but a SUBQUERY inside a row
+                // is a new query level that correlates with the
+                // levels outside the VALUES — e.g. MERGE RETURNING
+                // `(SELECT new FROM (VALUES ((SELECT new))))`, whose
+                // inner subquery reads the merge's new-row scope.
+                // Rows containing a subquery therefore evaluate
+                // with the outer scopes as the subquery's context.
+                let row_scopes: &[Scope] = if row.iter().any(expr_has_subquery) {
+                    outer
+                } else {
+                    &[]
+                };
+                eval_rows.extend(expand_values_srf_row(q, row_scopes, row)?);
             }
             let schema: Vec<QCol> = (0..ncols)
                 .map(|i| {

@@ -2805,7 +2805,7 @@ fn returning_over_view_row(
 /// by the trigger chain must satisfy the view query's WHERE.
 /// Only the view's own qual is evaluated (LOCAL semantics; the
 /// stored flag does not record cascaded-ness).
-fn enforce_view_check_option(
+pub(crate) fn enforce_view_check_option(
     eng: &mut Engine,
     ctx: &mut StmtCtx,
     view: &str,
@@ -2911,6 +2911,21 @@ pub(crate) fn exec_insert_into_view(
     crate::exec::views::check_view_access_restricted(view)?;
     let defs = instead_triggers_for(eng, ctx, view, trig_event::INSERT);
     let cols = view_columns_of(eng, ctx, view)?;
+    // v2.68 (Cluster D): PG19 rewriteHandler.c — for trigger-
+    // (and rule-) updatable views, every DEFAULT item is replaced
+    // by the VIEW's default, or explicitly NULL when the view has
+    // none; omitted columns likewise take the view default or
+    // NULL. Base-table defaults must NOT leak into the NEW row
+    // handed to INSTEAD OF triggers.
+    let vdefs: Vec<Option<DefaultExpr>> = {
+        let mut d = eng
+            .db
+            .find_view(view, ctx.snap, ctx.own)
+            .map(|v| v.col_defaults.clone())
+            .unwrap_or_default();
+        d.resize(cols.len(), None);
+        d
+    };
     // Build the proposed rows against the view's columns.
     let mut proposed: Vec<Vec<Value>> = Vec::new();
     if let Some(sel) = select {
@@ -2948,7 +2963,25 @@ pub(crate) fn exec_insert_into_view(
         let out = run_select(&mut q, sel, &[])?;
         for r in out.rows {
             let mut vals: Vec<Value> = r[..].to_vec();
+            let given = vals.len();
             vals.resize(cols.len(), Value::Null);
+            // Columns past the SELECT's arity are omitted: view
+            // default or NULL (Cluster D).
+            for (ci, d) in vdefs.iter().enumerate().skip(given) {
+                if let Some(d) = d {
+                    let (cname, ctype) = &cols[ci];
+                    vals[ci] = eval_default(
+                        &mut *q.eng,
+                        ctx.snap,
+                        ctx.own,
+                        ctx.session,
+                        ctx.role,
+                        d,
+                        ctype,
+                        cname,
+                    )?;
+                }
+            }
             proposed.push(vals);
         }
     } else {
@@ -3005,8 +3038,10 @@ pub(crate) fn exec_insert_into_view(
                 ));
             }
             let mut vals = vec![Value::Null; cols.len()];
+            let mut explicit = vec![false; cols.len()];
             for (v, &ci) in row.iter().zip(targets.iter()) {
                 let (_, ctype) = &cols[ci];
+                explicit[ci] = true;
                 vals[ci] = match v {
                     InsertValue::Lit(l) => coerce_literal(l, ctype, &cols[ci].0)?,
                     InsertValue::Param(n) => {
@@ -3016,8 +3051,43 @@ pub(crate) fn exec_insert_into_view(
                         let val = eval_expr(&mut q, &[], e)?;
                         coerce_value(val, ctype, &cols[ci].0)?
                     }
-                    InsertValue::Default => Value::Null,
+                    // Cluster D: explicit DEFAULT reads the VIEW
+                    // default, or NULL — never the base default.
+                    InsertValue::Default => match &vdefs[ci] {
+                        Some(d) => {
+                            let d = d.clone();
+                            eval_default(
+                                &mut *q.eng,
+                                ctx.snap,
+                                ctx.own,
+                                ctx.session,
+                                ctx.role,
+                                &d,
+                                ctype,
+                                &cols[ci].0,
+                            )?
+                        }
+                        None => Value::Null,
+                    },
                 };
+            }
+            // Cluster D: omitted columns take the view default.
+            for (ci, d) in vdefs.iter().enumerate() {
+                if !explicit[ci] {
+                    if let Some(d) = d {
+                        let (cname, ctype) = &cols[ci];
+                        vals[ci] = eval_default(
+                            &mut *q.eng,
+                            ctx.snap,
+                            ctx.own,
+                            ctx.session,
+                            ctx.role,
+                            d,
+                            ctype,
+                            cname,
+                        )?;
+                    }
+                }
             }
             proposed.push(vals);
         }

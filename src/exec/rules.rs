@@ -1674,7 +1674,21 @@ fn scan_view_rows(
 }
 
 enum InsertSource {
-    Rows(Vec<Vec<Value>>),
+    /// v2.68 (Cluster D): two row images for a VIEW target.
+    /// `new_rows` is the NEW pseudo-row rule actions see: view
+    /// column defaults where the view defines them, NULL where it
+    /// does not — base-table defaults must NOT leak into NEW
+    /// (PG19 rewriteHandler.c: for rule-/trigger-updatable views
+    /// every DEFAULT is replaced by the view's default or NULL).
+    /// `orig_rows` is the image the kept original statement is
+    /// reconstructed from: there the auto-updatable rewrite
+    /// applies, so an omitted/DEFAULT column with no view default
+    /// still lands on the base column's default. For plain tables
+    /// the two images are identical.
+    Rows {
+        new_rows: Vec<Vec<Value>>,
+        orig_rows: Vec<Vec<Value>>,
+    },
     /// The source form can't be materialized safely (indirection
     /// targets, parameters): delegate when only ALSO rules exist,
     /// error when INSTEAD semantics are required.
@@ -1734,6 +1748,20 @@ fn materialize_insert_rows(
     // column's default (PG: a view column inherits the default of
     // the base column it maps to; NEW in a rule action sees the
     // filled value).
+    // v2.68 (Cluster D): the view's OWN defaults only — the NEW
+    // pseudo-row image uses these and nothing else (no base
+    // inheritance; see InsertSource::Rows).
+    let raw_view_defaults: Vec<Option<DefaultExpr>> = if is_view {
+        let mut d: Vec<Option<DefaultExpr>> = eng
+            .db
+            .find_view(table, ctx.snap, ctx.own)
+            .map(|v| v.col_defaults.clone())
+            .unwrap_or_default();
+        d.resize(cols.len(), None);
+        d
+    } else {
+        Vec::new()
+    };
     let view_defaults: Vec<Option<DefaultExpr>> = if is_view {
         let mut d: Vec<Option<DefaultExpr>> = eng
             .db
@@ -1766,7 +1794,8 @@ fn materialize_insert_rows(
     } else {
         Vec::new()
     };
-    let mut filled: Vec<(Vec<Value>, Vec<bool>)> = Vec::new();
+    // (values, explicit, was_default) per source row.
+    let mut filled: Vec<(Vec<Value>, Vec<bool>, Vec<bool>)> = Vec::new();
     {
         let mut q = Q {
             eng: &mut *eng,
@@ -1817,7 +1846,7 @@ fn materialize_insert_rows(
                     values[ci] = coerce_value(srow[k].clone(), ctype, cname)?;
                     explicit[ci] = true;
                 }
-                filled.push((values, explicit));
+                filled.push((values, explicit, vec![false; cols.len()]));
             }
         } else {
             let expanded = expand_insert_srf_rows(&mut q, rows)?;
@@ -1835,9 +1864,13 @@ fn materialize_insert_rows(
                     }
                     let mut values = vec![Value::Null; cols.len()];
                     let mut explicit = vec![false; cols.len()];
+                    let mut was_default = vec![false; cols.len()];
                     for (k, v) in erow.iter().enumerate() {
                         let ci = target_cols[k];
                         let (cname, ctype) = &cols[ci];
+                        if matches!(v, InsertValue::Default) {
+                            was_default[ci] = true;
+                        }
                         values[ci] = match v {
                             InsertValue::Lit(l) => coerce_literal(l, ctype, cname)?,
                             InsertValue::Param(_) => return Ok(InsertSource::Fallback),
@@ -1882,13 +1915,43 @@ fn materialize_insert_rows(
                         };
                         explicit[ci] = true;
                     }
-                    filled.push((values, explicit));
+                    filled.push((values, explicit, was_default));
                 }
             }
         }
     }
     let mut out = Vec::with_capacity(filled.len());
-    for (mut values, explicit) in filled {
+    let mut out_new = Vec::with_capacity(filled.len());
+    for (mut values, explicit, was_default) in filled {
+        // v2.68 (Cluster D): the NEW image for a view — explicit
+        // values stand; DEFAULT placeholders and omitted columns
+        // take the view's OWN default or NULL (computed from the
+        // pre-fill values, before base-inherited defaults are
+        // applied to the original-statement image below).
+        if is_view {
+            let mut nv = values.clone();
+            for i in 0..cols.len() {
+                if !explicit[i] || was_default[i] {
+                    nv[i] = match raw_view_defaults.get(i) {
+                        Some(Some(d)) => {
+                            let d = d.clone();
+                            eval_default(
+                                eng,
+                                ctx.snap,
+                                ctx.own,
+                                ctx.session,
+                                ctx.role,
+                                &d,
+                                &cols[i].1,
+                                &cols[i].0,
+                            )?
+                        }
+                        _ => Value::Null,
+                    };
+                }
+            }
+            out_new.push(nv);
+        }
         if let Some(m) = &meta {
             for i in 0..cols.len() {
                 if !explicit[i] {
@@ -1936,7 +1999,13 @@ fn materialize_insert_rows(
         }
         out.push(values);
     }
-    Ok(InsertSource::Rows(out))
+    if !is_view {
+        out_new = out.clone();
+    }
+    Ok(InsertSource::Rows {
+        new_rows: out_new,
+        orig_rows: out,
+    })
 }
 
 /// Column positions used when re-issuing kept INSERT rows as a
@@ -2430,9 +2499,12 @@ fn fire_insert_impl(
 ) -> Result<ExecResult, ExecError> {
     let cols = rel_columns(eng, ctx, table)?;
     let instead_exist = rules.iter().any(|r| r.instead);
-    let src_rows =
+    let (src_rows, orig_rows) =
         match materialize_insert_rows(eng, ctx, table, &cols, columns, rows, select, with)? {
-            InsertSource::Rows(r) => r,
+            InsertSource::Rows {
+                new_rows,
+                orig_rows,
+            } => (new_rows, orig_rows),
             InsertSource::Fallback => {
                 if instead_exist {
                     return Err(exec_err(
@@ -2522,7 +2594,10 @@ fn fire_insert_impl(
             .map(|&i| {
                 recon_cols
                     .iter()
-                    .map(|&ci| InsertValue::Expr(value_literal_expr(&src_rows[i][ci])))
+                    // v2.68 (Cluster D): the kept original statement
+                    // reconstructs from the ORIG image (base
+                    // defaults inherited), not the NEW image.
+                    .map(|&ci| InsertValue::Expr(value_literal_expr(&orig_rows[i][ci])))
                     .collect()
             })
             .collect();
