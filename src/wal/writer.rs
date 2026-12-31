@@ -1628,6 +1628,7 @@ pub(crate) fn load_checkpoint(dir: &Path) -> std::io::Result<(Engine, u64)> {
                 gist,
                 exclusion,
                 excl_ops,
+                invalid: false,
             });
             if planner_usable {
                 for r in &t.rows {

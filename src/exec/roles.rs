@@ -3679,6 +3679,15 @@ pub(crate) fn exec_reindex(
                     ));
                 }
             }
+            // v2.70 (D2): REINDEX of a failed-CIC leftover rebuilds
+            // it: revalidate the index expressions over the current
+            // rows — a fresh data error keeps it invalid and errors
+            // the REINDEX; success clears the invalid flag.
+            if idx.def.invalid {
+                let def = idx.def.clone();
+                super::indexes::revalidate_index_exprs(eng, ctx, &def)?;
+                super::indexes::set_index_invalid(eng, ctx, n, false);
+            }
         }
         's' => {
             let n = name.as_deref().unwrap_or("");

@@ -1951,6 +1951,18 @@ pub(crate) fn exec_alter_one(
                     .and_then(|t| t.partition.as_ref())
                     .map(|p| p.children.clone())
                     .unwrap_or_default();
+                // v2.70 (D1): PG19 — ALTER TABLE ONLY <partitioned>
+                // ADD PRIMARY KEY / UNIQUE does NOT propagate to the
+                // partitions: the parent index stays INVALID until a
+                // matching child index is attached with ALTER INDEX
+                // ... ATTACH PARTITION, and each child may ADD its
+                // own constraint meanwhile (replica_identity's
+                // test_replica_identity4). CHECK/NOT NULL ONLY adds
+                // on a partitioned parent already errored above;
+                // FK ONLY already errored above.
+                if only && !check_like {
+                    children.clear();
+                }
                 if check_like && !no_inherit_add {
                     for c in direct_inheritance_children(eng, ctx, name) {
                         if !children.contains(&c) {
@@ -6521,14 +6533,20 @@ pub(crate) fn alter_drop_constraint_internal(
     }
     if !found {
         if let Some(pos) = next.uniques.iter().position(|u| u.name == con) {
-            backing_index = Some(constraint_index_name(name, con, is_child));
+            backing_index = Some(constraint_index_name(
+                name,
+                &next.uniques[pos],
+                false,
+                is_child,
+            ));
             next.uniques.remove(pos);
             found = true;
         }
     }
     if !found {
         if next.pkey.as_ref().is_some_and(|p| p.name == con) {
-            backing_index = Some(constraint_index_name(name, con, is_child));
+            let pk = next.pkey.as_ref().expect("checked above");
+            backing_index = Some(constraint_index_name(name, pk, true, is_child));
             next.pkey = None;
             found = true;
         }
@@ -8051,6 +8069,52 @@ pub(crate) fn alter_rename_to(
                         }
                     }
                 }
+            }
+        }
+    }
+    // v2.70 (D1): partition links follow a rename too — a renamed
+    // partition child must replace its entry in the parent's
+    // children list, and a renamed partitioned parent must update
+    // every child's parent link (likewise plain INHERITS links).
+    // Without this, DROP TABLE on the parent later resolves the
+    // child by its pre-rename name (42P01 "table \"part_attmp1\"
+    // does not exist" after ALTER TABLE part_attmp1 RENAME TO
+    // part_at2tmp1).
+    if !is_temp {
+        let keys: Vec<String> = eng.db.tables.keys().cloned().collect();
+        for k in keys {
+            if k == name {
+                continue;
+            }
+            let Some(ot) = eng
+                .db
+                .find_table(&k, ctx.snap, &ctx.all_xids, ctx.session)
+                .cloned()
+            else {
+                continue;
+            };
+            let mut onext = ot.clone();
+            let mut changed = false;
+            if let Some(p) = &mut onext.partition {
+                for c in &mut p.children {
+                    if c == name {
+                        *c = new_name.to_string();
+                        changed = true;
+                    }
+                }
+                if p.parent.as_deref() == Some(name) {
+                    p.parent = Some(new_name.to_string());
+                    changed = true;
+                }
+            }
+            for inh in &mut onext.inherits {
+                if inh == name {
+                    *inh = new_name.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                alter_swap(eng, ctx, &k, None, onext, None)?;
             }
         }
     }

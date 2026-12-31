@@ -399,14 +399,24 @@ fn v229_expression_index_build_evaluates_rows() {
     assert_eq!(e.code, "22012");
     let e = err(&mut eng, "CREATE INDEX CONCURRENTLY bad2 ON t ((a/b))");
     assert_eq!(e.code, "22012");
-    // No index was left behind by the failed builds.
+    // The plain failed build leaves nothing behind; the CONCURRENTLY
+    // one leaves bad2 behind INVALID (PG19; v2.70 cluster D2 — this
+    // assertion previously encoded the un-modeled behavior).
     assert_eq!(
         one(
             &mut eng,
             "SELECT count(*) FROM pg_class WHERE relname IN ('bad', 'bad2')"
         ),
-        vec!["0"]
+        vec!["1"]
     );
+    assert_eq!(
+        one(
+            &mut eng,
+            "SELECT indisvalid FROM pg_class JOIN pg_index ON indexrelid = oid WHERE relname = 'bad2'"
+        ),
+        vec!["f"]
+    );
+    ok(&mut eng, "DROP INDEX bad2");
     ok(&mut eng, "DELETE FROM t");
     ok(&mut eng, "CREATE INDEX good ON t ((a/b))");
     // Capability errors are NOT build errors in the catalog-only

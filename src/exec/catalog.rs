@@ -802,9 +802,9 @@ fn vec_text(items: &[i64]) -> Value {
 /// partitioned) is valid only when every direct partition child of
 /// its table carries a linked child index — an ON ONLY creation
 /// starts invalid and becomes valid as children attach (PG19
-/// indexcmds.c / ATExecAttachPartition index machinery). Leaf and
-/// standalone indexes are always valid in this engine (CIC build
-/// failures leave no invalid leftovers here).
+/// indexcmds.c / ATExecAttachPartition index machinery).
+/// v2.70 (D2): a stored `invalid` flag (failed CREATE INDEX
+/// CONCURRENTLY leftover) reads invalid until REINDEX clears it.
 pub(crate) fn index_is_valid(
     db: &Database,
     snap: &Snapshot,
@@ -813,6 +813,9 @@ pub(crate) fn index_is_valid(
     defs: &[IndexDef],
     d: &IndexDef,
 ) -> bool {
+    if d.invalid {
+        return false;
+    }
     let Some(t) = db.find_table(&d.table, snap, &[own], session) else {
         return true;
     };
@@ -823,8 +826,16 @@ pub(crate) fn index_is_valid(
         return true;
     }
     p.children.iter().all(|child| {
-        defs.iter()
-            .any(|cd| &cd.table == child && cd.parent_index.as_deref() == Some(d.name.as_str()))
+        defs.iter().any(|cd| {
+            &cd.table == child
+                && cd.parent_index.as_deref() == Some(d.name.as_str())
+                // v2.70 (D2): a linked child that is itself invalid
+                // (CIC leftover, or an intermediate whose own
+                // children are incomplete) keeps the parent invalid
+                // (PG19 IndexSetOid / ValidatePartialIndex family).
+                && !cd.invalid
+                && index_is_valid(db, snap, own, session, defs, cd)
+        })
     })
 }
 
@@ -886,7 +897,7 @@ pub(crate) fn pg_index_scan(
         let mut indisprimary = false;
         let mut deferrable = false;
         if let Some(pk) = &t.pkey {
-            if super::partition::constraint_index_name(&d.table, &pk.name, is_child_table) == d.name
+            if super::partition::constraint_index_name(&d.table, pk, true, is_child_table) == d.name
             {
                 indisprimary = true;
                 deferrable = pk.deferrable;
@@ -894,7 +905,7 @@ pub(crate) fn pg_index_scan(
         }
         if !indisprimary {
             for u in &t.uniques {
-                if super::partition::constraint_index_name(&d.table, &u.name, is_child_table)
+                if super::partition::constraint_index_name(&d.table, u, false, is_child_table)
                     == d.name
                 {
                     deferrable = u.deferrable;
@@ -8122,8 +8133,16 @@ pub(crate) fn pg_constraint_scan(
             // constraint name verbatim.
             let ix_name = if *ct == b'x' {
                 cname.to_string()
+            } else if *ct == b'p' {
+                match t.pkey.as_ref().filter(|pk| pk.name.as_str() == &**cname) {
+                    Some(pk) => super::partition::constraint_index_name(tname, pk, true, is_child),
+                    None => cname.to_string(),
+                }
             } else {
-                super::partition::constraint_index_name(tname, cname, is_child)
+                match t.uniques.iter().find(|u| u.name.as_str() == &**cname) {
+                    Some(u) => super::partition::constraint_index_name(tname, u, false, is_child),
+                    None => cname.to_string(),
+                }
             };
             if let Some(oid) = oids.get(&ix_name) {
                 let mut cells: Vec<Value> = rows[i].cells.iter().cloned().collect();

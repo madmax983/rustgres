@@ -94,33 +94,60 @@ pub(crate) fn unique_def_of(t: &Table, con_name: &str) -> Option<UniqueDef> {
     t.uniques.iter().find(|u| u.name == con_name).cloned()
 }
 
+/// v2.70 (D1): the copy of unique/PK def `u` carried by an ancestor
+/// table `t`, matched by SHAPE (kind + key columns) — since v2.70 a
+/// partition child's copy of an auto-named constraint is re-chosen
+/// from the child table (pu_1_i_key vs the root's pu_i_key), so
+/// name-based matching across a partition link no longer works.
+/// Mirrors locality::ConRef's shape matching for UNIQUE/PK.
+pub(crate) fn unique_def_shape_match(t: &Table, u: &UniqueDef, is_pk: bool) -> Option<UniqueDef> {
+    if is_pk {
+        t.pkey.as_ref().filter(|pk| pk.cols == u.cols).cloned()
+    } else {
+        t.uniques.iter().find(|x| x.cols == u.cols).cloned()
+    }
+}
+
 /// v2.07: the topmost partition ancestor of `table` that carries the
 /// unique/PK constraint `con_name` (the table itself when it is not a
 /// partition child, or when an ancestor does not carry the name).
 /// Deferred revalidation is queued against — and scans from — this
 /// root, mirroring PG's partitioned unique index spanning the tree.
-pub(crate) fn unique_constraint_root(
+/// v2.70 (D1): the root walk formerly in `unique_constraint_root`,
+/// extended to also return the
+/// constraint's name AT the root — a partition child's copy may be
+/// re-chosen from the child table, so the queued revalidation must
+/// carry the root's own name for `fire_unique` to resolve it there.
+pub(crate) fn unique_constraint_root_named(
     eng: &Engine,
     snap: &Snapshot,
     owns: &[u64],
     session: u64,
     table: &str,
     con_name: &str,
-) -> String {
+) -> (String, String) {
     let mut cur = table.to_string();
+    let mut cur_name = con_name.to_string();
     loop {
         let Some(t) = eng.db.find_table(&cur, snap, owns, session) else {
-            return cur;
+            return (cur, cur_name);
         };
         let Some(parent) = t.partition.as_ref().and_then(|p| p.parent.clone()) else {
-            return cur;
+            return (cur, cur_name);
         };
         let Some(pt) = eng.db.find_table(&parent, snap, owns, session) else {
-            return cur;
+            return (cur, cur_name);
         };
-        if unique_def_of(pt, con_name).is_none() {
-            return cur;
-        }
+        // The current level's def (by name) shape-matches the
+        // parent's copy; the parent's name becomes the tracked name.
+        let Some(cdef) = unique_def_of(&t, &cur_name) else {
+            return (cur, cur_name);
+        };
+        let is_pk = t.pkey.as_ref().is_some_and(|pk| pk.name == cur_name);
+        let Some(pdef) = unique_def_shape_match(pt, &cdef, is_pk) else {
+            return (cur, cur_name);
+        };
+        cur_name = pdef.name.clone();
         cur = parent;
     }
 }
@@ -149,17 +176,28 @@ pub(crate) fn unique_mode_deferred(
         return false;
     }
     // Mode overrides: this table first, then each partition ancestor.
+    // v2.70 (D1): the tracked def is re-resolved by shape at each
+    // ancestor — its name may have been re-chosen from the child
+    // table (pu_1_i_key), while SET CONSTRAINTS recorded the mode
+    // under the name the user named on the ancestor (pu_i_key).
     let mut cur = canon(eng, table);
+    let mut cur_u = u.clone();
     loop {
-        if let Some(m) = st.modes.get(&(cur.clone(), u.name.clone())) {
+        if let Some(m) = st.modes.get(&(cur.clone(), cur_u.name.clone())) {
             return *m;
         }
-        let parent = eng
-            .db
-            .find_table(&cur, snap, owns, session)
-            .and_then(|t| t.partition.as_ref().and_then(|p| p.parent.clone()));
-        match parent {
-            Some(p) => cur = p,
+        let step = eng.db.find_table(&cur, snap, owns, session).and_then(|t| {
+            let parent = t.partition.as_ref().and_then(|p| p.parent.clone())?;
+            let pt = eng.db.find_table(&parent, snap, owns, session)?;
+            let is_pk = t.pkey.as_ref().is_some_and(|pk| pk.name == cur_u.name);
+            let pdef = unique_def_shape_match(pt, &cur_u, is_pk)?;
+            Some((parent, pdef))
+        });
+        match step {
+            Some((p, pdef)) => {
+                cur = p;
+                cur_u = pdef;
+            }
             None => return u.initially_deferred,
         }
     }
@@ -285,12 +323,14 @@ pub(crate) fn unique_verdict(
         all.push(pk);
     }
     let u = all.into_iter().find(|u| {
-        u.name == index_name || constraint_index_name(table, &u.name, is_child) == index_name
+        let is_pk = t.pkey.as_ref().is_some_and(|pk| pk.name == u.name);
+        u.name == index_name || constraint_index_name(table, u, is_pk, is_child) == index_name
     });
     match u {
         Some(u) if unique_mode_deferred(eng, snap, owns, session, table, u) => {
-            let root = unique_constraint_root(eng, snap, owns, session, table, &u.name);
-            queue_unique(eng, session, &root, &u.name);
+            let (root, root_name) =
+                unique_constraint_root_named(eng, snap, owns, session, table, &u.name);
+            queue_unique(eng, session, &root, &root_name);
             UniqueVerdict::Queued
         }
         Some(u) => UniqueVerdict::Immediate(u.name.clone()),

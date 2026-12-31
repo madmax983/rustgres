@@ -147,9 +147,15 @@ def main():
         check(st == "ok" and tag == "INSERT 0 2", "seed two leaves", f"tag={tag}")
 
         # --- 1. plain duplicate -> 23505 ---------------------------
+        # PG19 names the LEAF index in this error (nbtinsert.c:
+        # RelationGetRelationName on the index being inserted into);
+        # since v2.70 the child's PK index is p72_p1_pkey, so that is
+        # the name PG reports — not the parent's p72_pt_pkey. (This
+        # expectation previously encoded the pre-v2.70 inherited-name
+        # behavior.)
         r = run(s, "insert into p72_pt values (1, 'dup')")
         check(
-            r[0] == "error" and r[1] == "23505" and "p72_pt_pkey" in r[2],
+            r[0] == "error" and r[1] == "23505" and "p72_p1_pkey" in r[2],
             "plain duplicate into partitioned parent -> 23505",
             f"r={r}",
         )

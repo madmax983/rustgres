@@ -524,7 +524,8 @@ pub(crate) fn ancestor_index_report_name(
                 defs.push(pk);
             }
             for u in defs {
-                if constraint_index_name(anc, &u.name, is_child) == ix.name {
+                let is_pk = t.pkey.as_ref().is_some_and(|pk| pk.name == u.name);
+                if constraint_index_name(anc, u, is_pk, is_child) == ix.name {
                     return u.name.clone();
                 }
             }
@@ -1977,6 +1978,7 @@ pub(crate) fn create_child_index(
         gist: parent_def.gist,
         exclusion: parent_def.exclusion,
         excl_ops: parent_def.excl_ops.clone(),
+        invalid: false,
     };
     let mut ix = Index::new(def.clone());
     if def.planner_usable {
@@ -2118,6 +2120,109 @@ pub(crate) fn index_family_names(eng: &Engine, ctx: &StmtCtx, root: &str) -> Vec
         i += 1;
     }
     out
+}
+
+/// v2.70 (D2): revalidate a stored invalid index's expressions
+/// against its table's visible rows (REINDEX of a CIC leftover):
+/// the first class-22 data error is returned; anything else is
+/// ignored, mirroring the CREATE-time validation pass.
+pub(crate) fn revalidate_index_exprs(
+    eng: &mut Engine,
+    ctx: &mut StmtCtx,
+    def: &IndexDef,
+) -> Result<(), ExecError> {
+    let Some(t) = eng
+        .db
+        .find_table(&def.table, ctx.snap, &ctx.all_xids, ctx.session)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let mut expr_objs: Vec<crate::sql::Expr> = Vec::new();
+    for e in def.exprs.iter().flatten() {
+        if let Ok(parsed) = crate::sql::parse_expr_str(e) {
+            expr_objs.push(parsed);
+        }
+    }
+    if let Some(pred) = &def.predicate {
+        if let Ok(parsed) = crate::sql::parse_expr_str(pred) {
+            expr_objs.push(parsed);
+        }
+    }
+    if expr_objs.is_empty() {
+        return Ok(());
+    }
+    let schema: Vec<QCol> = t
+        .columns
+        .iter()
+        .map(|(n, ty)| QCol {
+            qual: String::new(),
+            name: n.clone(),
+            ty: ty.clone(),
+            hidden: false,
+            src_ord: 0,
+        })
+        .collect();
+    let mut lock_ids = Vec::new();
+    let mut q = Q {
+        eng: &mut *eng,
+        snap: ctx.snap,
+        own: ctx.own,
+        all_xids: ctx.all_xids.clone(),
+        session: ctx.session,
+        role: ctx.role,
+        read_only: false,
+        depth: 0,
+        lock_ids: &mut lock_ids,
+        ctes: Vec::new(),
+        wctx: None,
+        srf_vals: Vec::new(),
+        grouping_union: None,
+        grouping_frame: Vec::new(),
+        priv_scopes: Vec::new(),
+        priv_role_override: None,
+        hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
+        immutable_fn_cache: std::rc::Rc::new(std::cell::RefCell::new(
+            std::collections::HashMap::new(),
+        )),
+        plan_fold_memo: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
+        hashed_in: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+        pending_updates: None,
+        write: None,
+    };
+    for r in &t.rows {
+        if !crate::storage::row_visible(r, ctx.snap, &ctx.all_xids) {
+            continue;
+        }
+        for e in &expr_objs {
+            let frame = Scope {
+                schema: &schema,
+                row: &r.values,
+                prov: None,
+            };
+            if let Err(err) = eval_expr(&mut q, &[frame], e) {
+                if err.code.starts_with("22") {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// v2.70 (D2): set/clear an index's runtime-only invalid flag
+/// in place (permanent map by storage key or bare name; temp map
+/// by name).
+pub(crate) fn set_index_invalid(eng: &mut Engine, ctx: &StmtCtx, name: &str, invalid: bool) {
+    if let Some(ix) = eng.db.indexes.values_mut().find(|ix| ix.def.name == name) {
+        ix.def.invalid = invalid;
+        return;
+    }
+    if let Some(m) = eng.db.temp_indexes.get_mut(&ctx.session) {
+        if let Some(ix) = m.get_mut(name) {
+            ix.def.invalid = invalid;
+        }
+    }
 }
 
 pub(crate) fn exec_create_index(
@@ -2477,9 +2582,9 @@ pub(crate) fn exec_create_index(
     // errors (whole-row vars 42703, UDF RAISE P0001, ...) belong to
     // the catalog-only model and are ignored, matching how the
     // engine treats expression indexes everywhere else. (For
-    // CONCURRENTLY, PG would additionally leave an invalid index
-    // behind on a data error — not modeled; statement outcome
-    // matches.)
+    // CONCURRENTLY, PG additionally leaves an invalid index behind
+    // on a data error — modeled since v2.70 (D2) at the error site
+    // below.)
     if mv_rows.is_none() && exprs.iter().any(|e| e.is_some()) {
         if let Some(t) = eng
             .db
@@ -2552,6 +2657,55 @@ pub(crate) fn exec_create_index(
                         };
                         if let Err(err) = eval_expr(&mut q, &[frame], e) {
                             if err.code.starts_with("22") {
+                                // v2.70 (D2): PG19 CREATE INDEX
+                                // CONCURRENTLY leaves an INVALID
+                                // index behind on a data error (the
+                                // catalog row is committed by CIC's
+                                // own transactions). Model it as a
+                                // direct map insertion with NO write
+                                // op: the failing statement's abort
+                                // must not undo it, and the invalid
+                                // flag is runtime-only (see
+                                // IndexDef::invalid).
+                                if concurrently {
+                                    let n = cols.len();
+                                    let def = IndexDef {
+                                        name: name.to_string(),
+                                        table: table.to_string(),
+                                        cols: cols.clone(),
+                                        col_names: col_names.clone(),
+                                        unique,
+                                        internal: false,
+                                        created_xmin: ctx.write_xid,
+                                        dropped_xmax: 0,
+                                        desc: descs.clone(),
+                                        nulls_first: nulls_firsts.clone(),
+                                        exprs: exprs.clone(),
+                                        collates: vec![None; n],
+                                        opclasses: vec![None; n],
+                                        predicate: predicate.map(|s| s.to_string()),
+                                        planner_usable: false,
+                                        nulls_not_distinct: nulls_not_distinct,
+                                        parent_index: None,
+                                        include_names: include.to_vec(),
+                                        include_cols: Vec::new(),
+                                        without_overlaps: false,
+                                        gist,
+                                        exclusion: false,
+                                        excl_ops: Vec::new(),
+                                        invalid: true,
+                                    };
+                                    let ix = Index::new(def);
+                                    if is_temp {
+                                        eng.db
+                                            .temp_indexes
+                                            .entry(ctx.session)
+                                            .or_default()
+                                            .insert(name.to_string(), ix);
+                                    } else {
+                                        eng.db.indexes.insert(storage_key.clone(), ix);
+                                    }
+                                }
                                 return Err(err);
                             }
                         }
@@ -2662,6 +2816,7 @@ pub(crate) fn exec_create_index(
         gist,
         exclusion: false,
         excl_ops: Vec::new(),
+        invalid: false,
     });
     if planner_usable && mv_rows.is_some() {
         // Matview build: keys come from the rows computed above;

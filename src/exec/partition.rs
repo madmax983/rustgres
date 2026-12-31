@@ -1454,32 +1454,75 @@ pub(crate) fn attach_partition(
         });
         if let Some(dname) = default_child {
             if dname != child_name {
-                let dt = eng
-                    .db
-                    .find_table(&dname, ctx.snap, &ctx.all_xids, ctx.session)
-                    .expect("default child resolved above")
-                    .clone();
-                for rv in dt
-                    .rows
-                    .iter()
-                    .filter(|rv| row_visible(rv, ctx.snap, &ctx.all_xids))
+                // v2.70 (D3): scan the default partition's whole
+                // subtree — an intermediate default partition holds
+                // no rows itself; the violating row lives in one of
+                // its leaves (the part5_def_p1 case), and PG19 names
+                // THAT leaf relation in the error.
+                let mut dtables: Vec<(String, Vec<(String, ColType)>, Vec<Row>)> = Vec::new();
                 {
-                    let prow = remap_row_to_parent(&dt.columns, &parent_cols, &rv.values);
-                    let key =
-                        eval_table_part_key(eng, ctx, parent_name, &pinfo, &parent_cols, &prow)?;
-                    let row_hash = if pinfo.method == crate::storage::PartMethod::Hash {
-                        Some(partition_row_hash(eng, ctx, &pinfo, &parent_cols, &key)?)
-                    } else {
-                        None
-                    };
-                    if bound_contains_hash(&pinfo.method, &bound, &key, row_hash) {
-                        return Err(exec_err(
-                            "23514",
-                            format!(
-                                "updated partition constraint for default partition \"{}\" would be violated by some row",
-                                dname.rsplit('.').next().unwrap_or(&dname)
-                            ),
+                    let dt = eng
+                        .db
+                        .find_table(&dname, ctx.snap, &ctx.all_xids, ctx.session)
+                        .expect("default child resolved above")
+                        .clone();
+                    dtables.push((
+                        dname.clone(),
+                        dt.columns.clone(),
+                        dt.rows
+                            .iter()
+                            .filter(|rv| row_visible(rv, ctx.snap, &ctx.all_xids))
+                            .map(|rv| rv.values.clone())
+                            .collect(),
+                    ));
+                    let leaves =
+                        collect_partition_leaves(&eng.db, &dname, ctx.snap, ctx.own, ctx.session);
+                    for leaf in leaves {
+                        if leaf == dname {
+                            continue;
+                        }
+                        let Some(lt) =
+                            eng.db
+                                .find_table(&leaf, ctx.snap, &ctx.all_xids, ctx.session)
+                        else {
+                            continue;
+                        };
+                        dtables.push((
+                            leaf,
+                            lt.columns.clone(),
+                            lt.rows
+                                .iter()
+                                .filter(|rv| row_visible(rv, ctx.snap, &ctx.all_xids))
+                                .map(|rv| rv.values.clone())
+                                .collect(),
                         ));
+                    }
+                }
+                for (tname, tcols, trows) in &dtables {
+                    for values in trows {
+                        let prow = remap_row_to_parent(tcols, &parent_cols, values);
+                        let key = eval_table_part_key(
+                            eng,
+                            ctx,
+                            parent_name,
+                            &pinfo,
+                            &parent_cols,
+                            &prow,
+                        )?;
+                        let row_hash = if pinfo.method == crate::storage::PartMethod::Hash {
+                            Some(partition_row_hash(eng, ctx, &pinfo, &parent_cols, &key)?)
+                        } else {
+                            None
+                        };
+                        if bound_contains_hash(&pinfo.method, &bound, &key, row_hash) {
+                            return Err(exec_err(
+                                "23514",
+                                format!(
+                                    "updated partition constraint for default partition \"{}\" would be violated by some row",
+                                    tname.rsplit('.').next().unwrap_or(tname)
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -6594,11 +6637,25 @@ pub(crate) fn create_table_from_def(
                     .map(|u| {
                         let mut u = u.clone();
                         u.is_local = false;
+                        // v2.70 (D1): auto-generated names are
+                        // re-chosen from the child table (PG19).
+                        u.name = pg_child_con_name(
+                            parent_name.rsplit('.').next().unwrap_or(&parent_name),
+                            name.rsplit('.').next().unwrap_or(name),
+                            &u,
+                            false,
+                        );
                         u
                     })
                     .collect();
                 def.pkey = parent.pkey.clone().map(|mut p| {
                     p.is_local = false;
+                    p.name = pg_child_con_name(
+                        parent_name.rsplit('.').next().unwrap_or(&parent_name),
+                        name.rsplit('.').next().unwrap_or(name),
+                        &p,
+                        true,
+                    );
                     p
                 });
                 def.fks = parent
@@ -6810,11 +6867,25 @@ pub(crate) fn create_table_from_def(
                 .map(|u| {
                     let mut u = u.clone();
                     u.is_local = false;
+                    // v2.70 (D1): auto-generated names are
+                    // re-chosen from the child table (PG19).
+                    u.name = pg_child_con_name(
+                        parent_name.rsplit('.').next().unwrap_or(&parent_name),
+                        name.rsplit('.').next().unwrap_or(name),
+                        &u,
+                        false,
+                    );
                     u
                 })
                 .collect();
             def.pkey = parent.pkey.clone().map(|mut p| {
                 p.is_local = false;
+                p.name = pg_child_con_name(
+                    parent_name.rsplit('.').next().unwrap_or(&parent_name),
+                    name.rsplit('.').next().unwrap_or(name),
+                    &p,
+                    true,
+                );
                 p
             });
             def.fks = parent
@@ -7300,7 +7371,10 @@ pub(crate) fn validate_fk_def_tables(
         .iter()
         .chain(parent.pkey.iter())
         .filter(|u| deferred_only(u))
-        .map(|u| constraint_index_name(&fk.ref_table, &u.name, parent_is_child))
+        .map(|u| {
+            let is_pk = parent.pkey.as_ref().is_some_and(|pk| pk.name == u.name);
+            constraint_index_name(&fk.ref_table, u, is_pk, parent_is_child)
+        })
         .collect();
     // v2.15: scan only indexes VISIBLE to this statement — the raw
     // global map also holds dropped indexes (kept for rollback),
@@ -7574,26 +7648,65 @@ fn validate_fk_period(
 /// (`internal` marks it as constraint-owned). Checks for duplicate keys
 /// among live row versions, like CREATE UNIQUE INDEX.
 /// v0.70: backing-index name for a UNIQUE/PKEY constraint. Partition
-/// children get a per-table name (`{table}_{constraint}` — PG names
-/// per-partition indexes after the partition, and the global index
-/// namespace can't hold one `{constraint}` index per sibling); every
-/// other table keeps the historical `{constraint}` name.
-pub(crate) fn constraint_index_name(table: &str, con: &str, is_partition_child: bool) -> String {
-    // v2.05: a constraint created directly on the child already
-    // carries the child's name (`{table}_pkey` from
-    // ChooseConstraintName), so prefixing again produced
-    // `{table}_{table}_pkey` and REPLICA IDENTITY USING INDEX
-    // could never find the backing index (42704). PG names the
-    // backing index after the constraint verbatim; the prefix is
-    // only needed when a parent-named constraint propagates.
-    // v2.55: the prefix uses the table's leaf name — the schema
-    // qualifier rides the index map key (index_storage_key), not
-    // the index name itself.
+/// children get a per-table name — PG names per-partition indexes
+/// after the partition, and the global index namespace can't hold
+/// one `{constraint}` index per sibling; every other table keeps the
+/// historical `{constraint}` name.
+/// v2.70 (cluster D1): the per-table name is PG19's ChooseIndexName
+/// for the child (indexcmds.c DefineIndex recursion), NOT
+/// `{child}_{parent constraint}`: an INHERITED primary key's child
+/// index is `{child}_pkey`, an inherited unique constraint's is
+/// `{child}_{key cols}_key`. A child-LOCAL constraint (created
+/// directly on the child) keeps the v2.05 rule: PG names its backing
+/// index after the constraint verbatim.
+pub(crate) fn constraint_index_name(
+    table: &str,
+    u: &crate::sql::UniqueDef,
+    is_pk: bool,
+    is_partition_child: bool,
+) -> String {
     let leaf = table.rsplit('.').next().unwrap_or(table);
-    if is_partition_child && !con.starts_with(&format!("{leaf}_")) {
-        format!("{leaf}_{con}")
+    if !is_partition_child || u.is_local {
+        return u.name.clone();
+    }
+    if is_pk {
+        format!("{leaf}_pkey")
     } else {
-        con.to_string()
+        format!("{leaf}_{}_key", u.cols.join("_"))
+    }
+}
+
+/// v2.70 (cluster D1): PG19 ChooseConstraintName for a constraint
+/// copy landing on a partition child via PARTITION OF: when the
+/// parent constraint's name was AUTO-generated from the parent
+/// table (`{parent}_pkey` / `{parent}_{cols}_key`, optionally with a
+/// uniquifying digit suffix), the child's copy is re-chosen from
+/// the CHILD table; an explicitly named constraint keeps its name
+/// on every partition (PG19 clones the pg_constraint row name).
+pub(crate) fn pg_child_con_name(
+    parent_leaf: &str,
+    child_leaf: &str,
+    u: &crate::sql::UniqueDef,
+    is_pk: bool,
+) -> String {
+    let auto_base = if is_pk {
+        format!("{parent_leaf}_pkey")
+    } else {
+        format!("{parent_leaf}_{}_key", u.cols.join("_"))
+    };
+    let is_auto = u.name == auto_base
+        || (u.name.len() > auto_base.len()
+            && u.name.starts_with(&auto_base)
+            && u.name[auto_base.len()..]
+                .chars()
+                .all(|c| c.is_ascii_digit()));
+    if !is_auto {
+        return u.name.clone();
+    }
+    if is_pk {
+        format!("{child_leaf}_pkey")
+    } else {
+        format!("{child_leaf}_{}_key", u.cols.join("_"))
     }
 }
 
@@ -7618,9 +7731,18 @@ pub(crate) fn create_constraint_index(
         .find_table(table, ctx.snap, &ctx.all_xids, ctx.session)
         .expect("table still visible; engine lock held throughout");
     // v0.70: per-partition index names for partition children (see
-    // `constraint_index_name`).
+    // `constraint_index_name`). v2.70: the owning def is resolved
+    // from the (already-swapped) table so the PG ChooseIndexName
+    // rule sees cols / is_pk / is_local; an unresolved name falls
+    // back to the verbatim constraint name.
     let is_child = t.partition.as_ref().is_some_and(|p| p.parent.is_some());
-    let ix_name = constraint_index_name(table, cname, is_child);
+    let ix_name = if let Some(pk) = t.pkey.as_ref().filter(|p| p.name == cname) {
+        constraint_index_name(table, pk, true, is_child)
+    } else if let Some(u) = t.uniques.iter().find(|u| u.name == cname) {
+        constraint_index_name(table, u, false, is_child)
+    } else {
+        cname.to_string()
+    };
     // v2.34: temp tables get real backing indexes too, in the
     // session-local map (the v0.22 scan-only enforcement stays as a
     // backstop). PG gives temp relations ordinary indexes; without

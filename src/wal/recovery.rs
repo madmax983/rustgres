@@ -857,6 +857,7 @@ pub fn apply_record(eng: &mut Engine, r: &WalRecord) -> Result<(), String> {
                     gist: *gist,
                     exclusion: *exclusion,
                     excl_ops: excl_ops.clone(),
+            invalid: false,
                 });
                 if planner_usable {
                     for r in &t.rows {

@@ -1462,7 +1462,7 @@ pub(crate) fn exec_merge(
                             table,
                             def,
                         ) {
-                            let root = unique_constraint_root(
+                            let (root, root_name) = unique_constraint_root_named(
                                 eng,
                                 ctx.snap,
                                 &ctx.all_xids,
@@ -1470,7 +1470,7 @@ pub(crate) fn exec_merge(
                                 table,
                                 &def.name,
                             );
-                            queue_unique(eng, ctx.session, &root, &def.name);
+                            queue_unique(eng, ctx.session, &root, &root_name);
                             continue;
                         }
                         return Err(exec_err(

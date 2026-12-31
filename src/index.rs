@@ -325,6 +325,13 @@ pub struct IndexDef {
     /// pg_get_constraintdef's `WITH <op>` clauses and to compare
     /// definitions for ALTER INDEX ... ATTACH PARTITION.
     pub excl_ops: Vec<String>,
+    /// v2.70 (cluster D2): PG19 pg_index.indisvalid=false leftover:
+    /// a CREATE INDEX CONCURRENTLY that fails on a per-row data
+    /// error leaves the index behind INVALID (REINDEX rebuilds it;
+    /// ALTER INDEX ... ATTACH PARTITION may still link it).
+    /// Runtime-only: the checkpoint/WAL serialization does not
+    /// carry the flag (recorded in the v2.70 scope holds).
+    pub invalid: bool,
 }
 
 impl IndexDef {
@@ -364,6 +371,7 @@ impl IndexDef {
             include_cols: Vec::new(),
             exclusion: false,
             excl_ops: Vec::new(),
+            invalid: false,
         }
     }
 }

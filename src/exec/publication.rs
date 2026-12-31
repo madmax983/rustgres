@@ -332,9 +332,10 @@ pub(crate) fn alter_replica_identity(
             {
                 let is_child = t.partition.as_ref().is_some_and(|p| p.parent.is_some());
                 let deferrable_backed = t.uniques.iter().chain(t.pkey.iter()).any(|u| {
+                    let is_pk = t.pkey.as_ref().is_some_and(|pk| pk.name == u.name);
                     u.deferrable
                         && (u.name.eq_ignore_ascii_case(&def.name)
-                            || super::partition::constraint_index_name(name, &u.name, is_child)
+                            || super::partition::constraint_index_name(name, u, is_pk, is_child)
                                 .eq_ignore_ascii_case(&def.name))
                 });
                 if deferrable_backed {
