@@ -12941,3 +12941,120 @@ python3 benches/profile_has_table_privilege.py --tool callgrind --rows 4000 --qu
 python3 benches/profile_has_table_privilege.py --tool callgrind --sizes --queries 10
 python3 benches/profile_has_table_privilege.py --tool dhat --rows 4000 --queries 10
 ```
+
+## ALTER COLUMN TYPE revalidation: O(n^2) duplicate-key scan after a multi-action rewrite (2026-12-31)
+
+### Workload
+
+`benches/profile_alter_column_type_multi.py` (new, committed separately
+with baseline numbers in its own commit): a multi-action `ALTER TABLE
+... ALTER COLUMN TYPE ... USING ...` statement against a table that
+already holds rows -- the ordinary multi-column type-widening migration
+shape:
+
+```sql
+ALTER TABLE t ALTER COLUMN a TYPE bigint USING a::bigint * 1,
+              ALTER COLUMN b TYPE bigint USING b::bigint * 1
+```
+
+against a table with an `id INT PRIMARY KEY` column plus the altered
+columns, over the real wire protocol. `--rows` sizes the table;
+`--actions` sizes the number of `ALTER COLUMN TYPE` clauses in the one
+statement (2, the default, exercises v2.69 cluster B1's precomputed
+path; 1 is a control). This is the code v2.69 (2026-12-30) added --
+never profiled before this round.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_alter_column_type_multi.py --tool callgrind --rows 2000
+python3 benches/profile_alter_column_type_multi.py --tool callgrind --sizes
+python3 benches/profile_alter_column_type_multi.py --tool dhat --rows 2000
+```
+
+### Profile
+
+Callgrind, baseline commit, rows=2000 actions=2: Ir=1,581,402,343.
+`--sizes` sweep (rows=500/1000/2000): Ir=201,264,573 / 531,081,374 /
+1,581,464,749 -- growth of ~2.64x then ~2.98x per 2x step in rows,
+not the ~2x a per-row-linear cost would give, already the signature
+of an O(n^2) component dominating as the table grows.
+
+`callgrind_annotate --inclusive=yes --auto=no` on the baseline log
+(rows=2000, actions=2): `alter_column_type_ext` -- called once per
+`ALTER COLUMN TYPE` action -- is **69.24%** of the whole workload's
+`Ir`. Underneath it, `<[IndexKey]>::contains` (via
+`SliceContains::slice_contains` -> `IndexKey::eq` / `Ord::cmp` ->
+`index_key_cmp`) is **65.49%** of `Ir` on its own, far above the 5%
+floor.
+
+dhat (rows=2000, actions=2): total_bytes=31,249,237,
+total_allocations=234,403.
+
+### Hypothesis
+
+At the end of `alter_column_type_ext`'s per-action row-rewrite, PG's
+semantics require revalidating every unique/primary-key constraint
+against the just-rewritten rows (a type change can collapse distinct
+values onto the same converted value, e.g. `USING a / 1000`). The
+existing code does this with `let mut seen: Vec<IndexKey> = Vec::new()`
+and, for every one of the table's `live_new` rows, `seen.contains(&key)`
+followed by `seen.push(key)` -- an O(n) linear scan over a Vec that
+grows by one on every iteration, so the whole de-dup loop is O(n^2) in
+the table's row count, run once per unique/PK constraint **per ALTER
+COLUMN TYPE action** in the statement (twice here). `IndexKey` already
+implements `Ord` -- it backs the engine's real index storage,
+`Index::tree: BTreeMap<IndexKey, Vec<u64>>`, elsewhere in this same
+file -- so a `BTreeSet<IndexKey>` (`.insert()` returning `false` on a
+duplicate) is a drop-in replacement that turns the same loop into
+O(n log n), an admissible asymptotic-complexity argument.
+
+### Change
+
+`src/exec/alter.rs`, `alter_column_type_ext`'s unique/PK revalidation
+loop: `seen` changes from `Vec<IndexKey>` to
+`std::collections::BTreeSet<IndexKey>`; the body's
+`if seen.contains(&key) { return Err(...) } seen.push(key);` becomes
+`if !seen.insert(key) { return Err(...) }` (`BTreeSet::insert` returns
+`false` when the value was already present, which is exactly the
+duplicate-key case the old code detected via `contains` before
+`push`-ing). No other line changes; the loop's constraint-selection,
+NULL-skip (`NULLS [NOT] DISTINCT`), and error (23505) are untouched.
+
+All 1766 tests pass unchanged. `cargo fmt --all` clean; `cargo clippy
+--all-targets --all-features -- -D warnings`: 1984 findings both
+before and after (verified via `git stash`) -- this change adds none
+and fixes none.
+
+### Measurement
+
+Callgrind (`Ir`), same harness as the baseline:
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 500 | 201,264,573 | 144,122,798 | **-28.39%** |
+| 1,000 | 531,081,374 | 289,583,141 | **-45.47%** |
+| 2,000 | 1,581,464,749 | 583,784,108 | **-63.09%** |
+
+(Single-run pair at rows=2000 used for the kept before/after logs:
+1,581,402,343 -> 583,815,952, **-63.08%**.) The growing delta with `n`
+-- rather than a fixed percentage -- is exactly what replacing an
+O(n^2) term with an O(n log n) one predicts, confirming the mechanism
+rather than just a constant-factor win.
+
+dhat (rows=2000, actions=2): total_bytes 31,249,237 -> 31,249,077
+(flat, as expected -- `BTreeSet<IndexKey>` and `Vec<IndexKey>` hold
+the same number of live keys); total_allocations 234,403 -> 235,051
+(+0.28%, `BTreeSet`'s per-node allocations vs. `Vec`'s amortized
+regrowth -- not the claim here, which rests on the `Ir` asymptotic
+argument above, demonstrated at three input sizes per the impact
+floor's asymptotic-complexity clause).
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_alter_column_type_multi.py --tool callgrind --rows 2000
+python3 benches/profile_alter_column_type_multi.py --tool callgrind --sizes
+python3 benches/profile_alter_column_type_multi.py --tool dhat --rows 2000
+```

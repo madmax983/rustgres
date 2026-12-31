@@ -4043,7 +4043,13 @@ pub(crate) fn alter_column_type_ext(
         if positions.contains(&usize::MAX) {
             continue;
         }
-        let mut seen: Vec<IndexKey> = Vec::new();
+        // `seen` only needs to answer "have I inserted this key
+        // already", so a `BTreeSet` (`IndexKey` already implements
+        // `Ord` for the engine's real `BTreeMap<IndexKey, _>`
+        // indexes) gives the same de-dup in O(n log n) instead of
+        // the O(n) `Vec::contains` scan repeated per row, which made
+        // this whole loop O(n^2) in the table's row count.
+        let mut seen: std::collections::BTreeSet<IndexKey> = std::collections::BTreeSet::new();
         for values in &live_new {
             let key = IndexKey(
                 positions
@@ -4056,7 +4062,7 @@ pub(crate) fn alter_column_type_ext(
             if !def.nulls_not_distinct && key.0.iter().any(|v| matches!(v, Value::Null)) {
                 continue;
             }
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(exec_err(
                     "23505",
                     format!(
@@ -4065,7 +4071,6 @@ pub(crate) fn alter_column_type_ext(
                     ),
                 ));
             }
-            seen.push(key);
         }
     }
     // v2.28: PG19 sequence.c — ALTER COLUMN TYPE on an identity
