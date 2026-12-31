@@ -12941,3 +12941,122 @@ python3 benches/profile_has_table_privilege.py --tool callgrind --rows 4000 --qu
 python3 benches/profile_has_table_privilege.py --tool callgrind --sizes --queries 10
 python3 benches/profile_has_table_privilege.py --tool dhat --rows 4000 --queries 10
 ```
+
+## `fire_child()` deep-clones the whole child table per queued deferred-FK check (2026-12-25)
+
+### Workload
+
+`benches/profile_deferred_fk_insert.py` (new, committed separately
+with baseline numbers in its own commit): a bulk INSERT into a child
+table whose FK is `DEFERRABLE INITIALLY DEFERRED` -- PG's documented
+pattern for loading data without worrying about insert order (load a
+batch of child rows in one transaction, let every row's FK check run
+once at COMMIT instead of failing mid-load on a not-yet-inserted
+parent). Never profiled before. Driver:
+
+```sql
+CREATE TABLE bench_dfk_parent (id int PRIMARY KEY);
+INSERT INTO bench_dfk_parent SELECT g FROM generate_series(1, N) g;
+CREATE TABLE bench_dfk_child (id int PRIMARY KEY,
+  parent_id int REFERENCES bench_dfk_parent(id) DEFERRABLE INITIALLY DEFERRED,
+  val text);
+INSERT INTO bench_dfk_child SELECT g, g, 'val' || g FROM generate_series(1, N) g;
+```
+
+Every one of the `N` inserted rows queues a `PendingFk::Child` entry;
+the implicit COMMIT at the end of the statement calls
+`flush_deferred_fk`, which fires every queued entry individually
+through `fire_child`.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_deferred_fk_insert.py --tool callgrind --rows 1000
+python3 benches/profile_deferred_fk_insert.py --tool callgrind --sizes
+python3 benches/profile_deferred_fk_insert.py --tool dhat --rows 1000
+```
+
+### Profile
+
+Callgrind, baseline commit, rows=1000: Ir=3,043,493,754. `--sizes`
+sweep: rows=250 Ir=249,002,979; rows=500 Ir=840,835,757; rows=1000
+Ir=3,043,668,684 -- clearly superlinear (3.4-3.6x Ir per 2x rows),
+not the linear growth a per-row O(1) check would give.
+
+`callgrind_annotate --inclusive=yes --auto=no` on the rows=1000
+baseline log: `fire_child` is **92.17%** of the whole workload's
+instructions -- far above the 5% floor. Within it,
+`<rustgres::storage::Table as Clone>::clone` (via
+`find_table(...).cloned()`) is **29.42%** inclusive on its own: a
+full deep clone of the entire child table (every row, via
+`Vec<RowVersion>::clone`) just to check whether one row's key is
+still present, run once per queued event.
+
+dhat (rows=1000): total_bytes=117,991,001, total_allocations=1,204,592.
+
+### Hypothesis
+
+`fire_child` only ever reads the child table and calls
+`parent_has_key`/`fk_period_covered`, both of which take `&Engine`
+(they already borrow the referenced/parent table rather than cloning
+it, per the existing comment on `fk_parent_key_exists`: "Borrowed,
+not cloned: `eng` is only ever borrowed immutably here"). `fire_child`
+itself never needs `&mut Engine`, so `find_table(...).cloned()` on
+the *child* side was never required for borrow-checking -- it is pure
+waste, paid once per queued check rather than once per statement.
+Since any number of shared (`&`) borrows can coexist, borrowing the
+child table and reborrowing `eng` as shared for the two downstream
+calls removes the clone entirely.
+
+### Change
+
+`src/exec/deferred.rs`: `fire_child`'s `eng` parameter changes from
+`&mut Engine` to `&Engine` (its one caller, inside
+`flush_deferred_fk`, still holds `&mut Engine` and passes it through
+an implicit shared reborrow -- no caller-side change needed). The
+`find_table(...).cloned()` and `t.fks.iter().find(...).cloned()`
+calls become plain borrows (`t: &Table`, `fk: &FkDef`); the few
+`&t`/`&fk` call sites downstream become `t`/`fk` since they are
+already references. No other caller of `fire_child` exists (grepped
+before editing). All 1705 tests pass unchanged. `cargo fmt --all`
+clean; `cargo clippy --all-targets --all-features -- -D warnings`:
+1897 findings before and after (verified via `git stash`) -- the
+change adds no new findings.
+
+### Measurement
+
+Callgrind (`Ir`), same harness as the baseline:
+
+| rows | base Ir | after Ir | delta |
+|---|---|---|---|
+| 250 | 249,002,979 | 167,397,869 | **-32.77%** |
+| 500 | 840,835,757 | 528,576,768 | **-37.14%** |
+| 1,000 | 3,043,493,754 (single-run baseline) / 3,043,668,684 (sweep) | 1,838,010,319 | **-39.61%** |
+
+`callgrind_annotate --inclusive=yes --auto=no` on the after log
+(rows=1000): `<rustgres::storage::Table as Clone>::clone` no longer
+appears anywhere in the profile. `fire_child`'s own inclusive share
+drops from 92.17% to **87.02%** of a program total that itself
+shrank by 39.6% -- the remaining `fire_child` cost is the inherent
+linear scans over the child table's rows and (via `parent_has_key`)
+the parent table's rows, neither of which this engine indexes.
+
+dhat (rows=1000):
+
+| metric | base | after | delta |
+|---|---|---|---|
+| total bytes allocated | 117,991,001 | 12,762,001 | **-89.18%** |
+| total allocations (blocks) | 1,204,592 | 164,592 | **-86.34%** |
+
+Both the `Ir` delta (floor: >=5%, on a target at 92.17% of the
+profile) and the dhat allocation-count delta (floor: >=10%) clear the
+impact floor independently, by a wide margin.
+
+### Reproduce
+
+```bash
+cargo build
+python3 benches/profile_deferred_fk_insert.py --tool callgrind --rows 1000
+python3 benches/profile_deferred_fk_insert.py --tool callgrind --sizes
+python3 benches/profile_deferred_fk_insert.py --tool dhat --rows 1000
+```
