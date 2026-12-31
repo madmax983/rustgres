@@ -616,7 +616,9 @@ pub(crate) fn exec_agg(
         debug_assert!(sets.len() <= 1);
         let set = sets.into_iter().next().unwrap_or_default();
         let saved = q.grouping_union.take();
-        let r = exec_agg_one(q, outer, stmt, &set, schema, rows, out_cols, windows, None);
+        let r = exec_agg_one(
+            q, outer, stmt, &set, schema, rows, out_cols, windows, None, None,
+        );
         q.grouping_union = saved;
         return r;
     }
@@ -655,6 +657,52 @@ pub(crate) fn exec_agg(
     // v2.66: per-set NULL semantics need the union of all sets visible
     // to eval_grouped while each set runs.
     let union: Vec<Expr> = sets.iter().flatten().cloned().collect();
+    // v2.67: `exec_agg_one`'s per-row loop re-evaluates every grouping
+    // key expression through `eval_expr` (scope resolution included)
+    // once per set, even though CUBE/ROLLUP/GROUPING SETS sets share
+    // the same handful of underlying key expressions across many sets
+    // (e.g. `CUBE(a, b, c)`'s 8 sets reference `a` in 4 of them).
+    // Evaluate each *distinct* key expression exactly once per row
+    // here, then hand each set its own slice below -- unless some
+    // set's key is a SRF, whose row fan-out needs the original
+    // per-set evaluation (kept via `precomputed_keys: None`).
+    let mut distinct_keys: Vec<Expr> = Vec::new();
+    for e in sets.iter().flatten() {
+        if !distinct_keys.contains(e) {
+            distinct_keys.push(e.clone());
+        }
+    }
+    let any_srf_key = distinct_keys
+        .iter()
+        .any(|g| matches!(g, Expr::Func { name, .. } if is_builtin_srf(name)));
+    let row_vals: Option<Vec<Vec<Value>>> = if any_srf_key || distinct_keys.is_empty() {
+        None
+    } else {
+        let mut vals = Vec::with_capacity(rows.len());
+        for row in rows {
+            let frame = Scope {
+                schema,
+                row: &row.cells,
+                prov: Some(&row.prov),
+            };
+            let scopes_storage: Vec<Scope>;
+            let scopes: &[Scope] = if outer.is_empty() {
+                std::slice::from_ref(&frame)
+            } else {
+                let mut buf: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
+                buf.extend_from_slice(outer);
+                buf.push(frame);
+                scopes_storage = buf;
+                &scopes_storage
+            };
+            let mut row_v = Vec::with_capacity(distinct_keys.len());
+            for g in &distinct_keys {
+                row_v.push(eval_expr(q, scopes, g)?);
+            }
+            vals.push(row_v);
+        }
+        Some(vals)
+    };
     let saved = q.grouping_union.take();
     let mut out = Vec::new();
     let mut result = Ok(());
@@ -670,6 +718,17 @@ pub(crate) fn exec_agg(
             }) if fd_bound_in_set(q, schema, set, table.as_deref().unwrap_or(""), name))
         });
         q.grouping_union = Some(union.clone());
+        // v2.67: slice this set's precomputed key values out of the
+        // shared per-row evaluation above, in `set`'s own order.
+        let precomputed_keys: Option<Vec<Vec<Value>>> = row_vals.as_ref().map(|rv| {
+            let positions: Vec<usize> = set
+                .iter()
+                .map(|g| distinct_keys.iter().position(|e| e == g).unwrap())
+                .collect();
+            rv.iter()
+                .map(|row_v| positions.iter().map(|&p| row_v[p].clone()).collect())
+                .collect()
+        });
         match exec_agg_one(
             q,
             outer,
@@ -680,6 +739,7 @@ pub(crate) fn exec_agg(
             out_cols,
             windows,
             Some(&null_items),
+            precomputed_keys,
         ) {
             Ok(rows) => out.extend(rows),
             Err(e) => {
@@ -829,6 +889,11 @@ pub(crate) fn exec_agg_one(
     // v0.78: `Some` only for grouping-set queries: select-item indices
     // (and star columns) that must project NULL instead of 42803.
     null_items: Option<&std::collections::HashSet<usize>>,
+    // v2.67: `Some` only when the caller (exec_agg's grouping-sets
+    // branch) already evaluated this set's key expressions once, up
+    // front, shared across all sets -- see `exec_agg`. Skips the
+    // per-row eval_expr/resolve_col loop below entirely.
+    precomputed_keys: Option<Vec<Vec<Value>>>,
 ) -> Result<Vec<OutRow>, ExecError> {
     // Group rows by their GROUP BY key, remembering first-seen order.
     // v0.47: GROUP BY ordinals resolve to select-list expressions (PG19
@@ -853,59 +918,63 @@ pub(crate) fn exec_agg_one(
     // the per-row GROUP BY key values.
     let mut xrows: Vec<QRow> = Vec::new();
     let mut xkeys: Vec<Vec<Value>> = Vec::new();
-    for row in rows.iter() {
-        let frame = Scope {
-            schema,
-            row: &row.cells,
-            // v1.13: tableoid in GROUP BY keys needs row provenance.
-            prov: Some(&row.prov),
-        };
-        let scopes_storage: Vec<Scope>;
-        let scopes: &[Scope] = if outer.is_empty() {
-            std::slice::from_ref(&frame)
-        } else {
-            let mut buf: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
-            buf.extend_from_slice(outer);
-            buf.push(frame);
-            scopes_storage = buf;
-            &scopes_storage
-        };
-        if !has_srf_keys {
-            // GROUP BY exprs cannot contain aggregates (validated).
-            let mut key_vals = Vec::with_capacity(group_keys.len());
-            for g in group_keys {
-                key_vals.push(eval_expr(q, scopes, g)?);
-            }
-            xkeys.push(key_vals);
-        } else {
-            // v0.47: SRF-in-GROUP-BY expansion (PG19 nodeProjectSet.c
-            // `ExecProjectSRF`): each input row yields one row per SRF
-            // element; the width is the max SRF width, exhausted SRFs
-            // pad NULL, and an all-empty SRF set drops the row. Plain
-            // key expressions repeat their value on every fanned-out row.
-            let mut cols: Vec<Vec<Value>> = Vec::with_capacity(group_keys.len());
-            let mut width = 0;
-            for (ki, g) in group_keys.iter().enumerate() {
-                let vals = eval_group_key_expanded(q, scopes, g)?;
-                if is_srf_key[ki] {
-                    width = width.max(vals.len());
-                }
-                cols.push(vals);
-            }
-            for k in 0..width {
+    if let Some(pk) = precomputed_keys {
+        xkeys = pk;
+    } else {
+        for row in rows.iter() {
+            let frame = Scope {
+                schema,
+                row: &row.cells,
+                // v1.13: tableoid in GROUP BY keys needs row provenance.
+                prov: Some(&row.prov),
+            };
+            let scopes_storage: Vec<Scope>;
+            let scopes: &[Scope] = if outer.is_empty() {
+                std::slice::from_ref(&frame)
+            } else {
+                let mut buf: Vec<Scope> = Vec::with_capacity(outer.len() + 1);
+                buf.extend_from_slice(outer);
+                buf.push(frame);
+                scopes_storage = buf;
+                &scopes_storage
+            };
+            if !has_srf_keys {
+                // GROUP BY exprs cannot contain aggregates (validated).
                 let mut key_vals = Vec::with_capacity(group_keys.len());
-                for (ki, vals) in cols.iter().enumerate() {
-                    if is_srf_key[ki] {
-                        key_vals.push(vals.get(k).cloned().unwrap_or(Value::Null));
-                    } else {
-                        key_vals.push(vals[0].clone());
-                    }
+                for g in group_keys {
+                    key_vals.push(eval_expr(q, scopes, g)?);
                 }
-                xrows.push(QRow {
-                    cells: row.cells.clone(),
-                    prov: row.prov.clone(),
-                });
                 xkeys.push(key_vals);
+            } else {
+                // v0.47: SRF-in-GROUP-BY expansion (PG19 nodeProjectSet.c
+                // `ExecProjectSRF`): each input row yields one row per SRF
+                // element; the width is the max SRF width, exhausted SRFs
+                // pad NULL, and an all-empty SRF set drops the row. Plain
+                // key expressions repeat their value on every fanned-out row.
+                let mut cols: Vec<Vec<Value>> = Vec::with_capacity(group_keys.len());
+                let mut width = 0;
+                for (ki, g) in group_keys.iter().enumerate() {
+                    let vals = eval_group_key_expanded(q, scopes, g)?;
+                    if is_srf_key[ki] {
+                        width = width.max(vals.len());
+                    }
+                    cols.push(vals);
+                }
+                for k in 0..width {
+                    let mut key_vals = Vec::with_capacity(group_keys.len());
+                    for (ki, vals) in cols.iter().enumerate() {
+                        if is_srf_key[ki] {
+                            key_vals.push(vals.get(k).cloned().unwrap_or(Value::Null));
+                        } else {
+                            key_vals.push(vals[0].clone());
+                        }
+                    }
+                    xrows.push(QRow {
+                        cells: row.cells.clone(),
+                        prov: row.prov.clone(),
+                    });
+                    xkeys.push(key_vals);
+                }
             }
         }
     }
