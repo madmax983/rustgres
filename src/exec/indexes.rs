@@ -2244,7 +2244,12 @@ pub(crate) fn exec_create_index(
     gist: bool,
     // v2.44: the access method name (INCLUDE validation).
     method: &str,
+    // v2.71: `WITH (...)` reloptions as written.
+    reloptions: &[(String, String)],
 ) -> Result<ExecResult, ExecError> {
+    // v2.71: PG19 validates index reloptions at DefineIndex time
+    // and stores them in pg_class.reloptions.
+    let normalized_reloptions = crate::exec::alter::validate_reloption_list(reloptions, true)?;
     // v0.11: indexing a table needs its owner (or a superuser).
     require_table_owner(eng, ctx, table)?;
     // v2.44: PG19 DefineIndex (indexcmds.c) — INCLUDE columns
@@ -2416,6 +2421,18 @@ pub(crate) fn exec_create_index(
     };
     // v2.55: the permanent-map storage key for this index.
     let storage_key = eng.db.index_storage_key(table, name);
+    // v2.71: record the index's reloptions under both its leaf
+    // name (the pg_class rendering key) and its storage key.
+    if !normalized_reloptions.is_empty() {
+        crate::exec::alter::record_create_rel_reloptions(&mut eng.db, name, &normalized_reloptions);
+        if storage_key != name {
+            crate::exec::alter::record_create_rel_reloptions(
+                &mut eng.db,
+                &storage_key,
+                &normalized_reloptions,
+            );
+        }
+    }
     let exists = if is_temp {
         eng.db
             .temp_indexes
@@ -3224,12 +3241,25 @@ fn exec_alter_index_inner(
             targets[ci] = *target;
         }
         AlterIndexAction::SetOptions { options } => {
-            validate_index_reloptions(options)?;
+            // v2.71: validate with the unified PG19 validator and
+            // store the result for pg_class.reloptions.
+            let normalized = crate::exec::alter::validate_reloption_list(options, true)?;
+            crate::exec::alter::apply_set_rel_reloptions(&mut eng.db, name, &normalized);
+            let skey = eng.db.index_storage_key(&ix.def.table, name);
+            if skey != name {
+                crate::exec::alter::apply_set_rel_reloptions(&mut eng.db, &skey, &normalized);
+            }
         }
         AlterIndexAction::ResetOptions { options } => {
             let pairs: Vec<(String, String)> =
                 options.iter().map(|o| (o.clone(), String::new())).collect();
             validate_index_reloptions(&pairs)?;
+            // v2.71: remove the named options from the stored list.
+            crate::exec::alter::apply_reset_rel_reloptions(&mut eng.db, name, options)?;
+            let skey = eng.db.index_storage_key(&ix.def.table, name);
+            if skey != name {
+                crate::exec::alter::apply_reset_rel_reloptions(&mut eng.db, &skey, options)?;
+            }
         }
         AlterIndexAction::SetTablespace { tablespace } => {
             // Tablespaces are not modeled as storage locations in

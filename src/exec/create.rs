@@ -385,6 +385,14 @@ pub(crate) fn exec_create(
         }
     }
     let eff_def = create_table_from_def(eng, ctx, name, def, temp)?;
+    // v2.71: record the CREATE-time reloptions for pg_class
+    // (validation already ran inside create_table_from_def).
+    if !def.reloptions.is_empty() {
+        if let Ok(normalized) = crate::exec::alter::validate_create_reloption_list(&def.reloptions)
+        {
+            crate::exec::alter::record_create_rel_reloptions(&mut eng.db, name, &normalized);
+        }
+    }
     // v2.56: PG19 virtual generated-column restrictions, validated
     // against the fully merged (LIKE / INHERITS / PARTITION OF)
     // definition: domain / user-defined column types, UNIQUE / PK /

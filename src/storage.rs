@@ -6677,6 +6677,15 @@ pub struct Database {
     /// options, though the security_invoker flag itself persists
     /// on ViewDef.
     pub view_reloptions: HashMap<String, Vec<(String, String)>, FxBuildHasher>,
+    /// v2.71: explicitly-set relation reloptions (pg_class.reloptions)
+    /// for tables and indexes, keyed by relation storage key (index
+    /// name for indexes), in PG transformRelOptions order — only
+    /// options the user actually set (CREATE ... WITH / ALTER ...
+    /// SET) appear. `toast.*` options ride the owning table's entry
+    /// under their prefixed name and render, stripped, on the toast
+    /// table's pg_class row. Runtime-only like view_reloptions:
+    /// not WAL-logged, not checkpointed.
+    pub rel_reloptions: HashMap<String, Vec<(String, String)>, FxBuildHasher>,
     /// v2.65: session temp sequence names (CREATE TEMP SEQUENCE),
     /// keyed by session id — a view whose query nextval()s one is
     /// itself temporary (PG: dependency on a temporary object).
@@ -7226,6 +7235,7 @@ impl Database {
             ext_stats: Vec::new(),
             views: HashMap::default(),
             view_reloptions: HashMap::default(),
+            rel_reloptions: HashMap::default(),
             temp_sequences: HashMap::default(),
             view_erefs: HashMap::default(),
             rules: HashMap::default(),

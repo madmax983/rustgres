@@ -151,6 +151,73 @@ fn view_is_temp(db: &Database, session: u64, v: &ViewDef) -> bool {
     false
 }
 
+/// v2.71: map of toast-table storage key -> owning table storage
+/// key, built once per pg_class scan (a per-row rescan of the whole
+/// catalog made pg_class quadratic — the v2.71 first cut ground the
+/// full schedule's alter_table suite to a crawl).
+fn toast_parent_map(
+    db: &Database,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if db.rel_reloptions.is_empty() {
+        return map;
+    }
+    for tname in db.tables.keys() {
+        if !db.rel_reloptions.contains_key(tname) {
+            continue;
+        }
+        let Some(t) = db.find_table(tname, snap, &[own], session) else {
+            continue;
+        };
+        map.insert(crate::exec::dml::toast_table_name(t.oid), tname.clone());
+    }
+    map
+}
+
+/// v2.71: render one relation's pg_class.reloptions cell from the
+/// rel_reloptions registry. Heap options render on the table's own
+/// row; `toast.*` options render (prefix stripped) on the toast
+/// table's row. NULL when nothing was ever set.
+fn rel_reloptions_cell(
+    db: &Database,
+    toast_parents: &std::collections::HashMap<String, String>,
+    key: Option<&str>,
+) -> Value {
+    let Some(key) = key else { return Value::Null };
+    if key.starts_with("pg_toast.pg_toast_") {
+        if let Some(parent) = toast_parents.get(key) {
+            if let Some(opts) = db.rel_reloptions.get(parent) {
+                let items: Vec<String> = opts
+                    .iter()
+                    .filter_map(|(n, v)| n.strip_prefix("toast.").map(|b| format!("{}={}", b, v)))
+                    .collect();
+                if !items.is_empty() {
+                    return text_array(items);
+                }
+            }
+        }
+        return Value::Null;
+    }
+    match db.rel_reloptions.get(key) {
+        Some(opts) => {
+            let items: Vec<String> = opts
+                .iter()
+                .filter(|(n, _)| !n.starts_with("toast."))
+                .map(|(n, v)| format!("{}={}", n, v))
+                .collect();
+            if items.is_empty() {
+                Value::Null
+            } else {
+                text_array(items)
+            }
+        }
+        None => Value::Null,
+    }
+}
+
 pub(crate) fn pg_class_scan(
     db: &Database,
     snap: &Snapshot,
@@ -159,6 +226,9 @@ pub(crate) fn pg_class_scan(
 ) -> (Vec<QCol>, Vec<QRow>) {
     let schema = pg_class_schema();
     let mut rows = Vec::new();
+    // v2.71: storage key per row, parallel to `rows`, so the
+    // trailing reloptions cell can be rendered per relation.
+    let mut row_keys: Vec<Option<String>> = Vec::new();
     // Sort by name for deterministic output.
     let mut names: Vec<&String> = db.tables.keys().collect();
     names.sort();
@@ -233,6 +303,7 @@ pub(crate) fn pg_class_scan(
             cells: Row::new(cells),
             prov: Vec::new(),
         });
+        row_keys.push(Some(name.to_string()));
     }
     // v2.35: this session's temp tables are pg_class relations too
     // (relkind 'r'; relnamespace is the temp schema's oid — the
@@ -261,6 +332,7 @@ pub(crate) fn pg_class_scan(
                 cells: Row::new(cells),
                 prov: Vec::new(),
             });
+            row_keys.push(Some(name.to_string()));
         }
     }
     // v2.29: index rows (relkind 'i', or 'I' for a partitioned
@@ -324,6 +396,7 @@ pub(crate) fn pg_class_scan(
                 cells: Row::new(cells),
                 prov: Vec::new(),
             });
+            row_keys.push(Some(d.name.clone()));
         }
     }
     // v1.96: well-known catalog relations with their PG19 oids, so
@@ -365,6 +438,7 @@ pub(crate) fn pg_class_scan(
                 cells: Row::new(cells),
                 prov: Vec::new(),
             });
+            row_keys.push(None);
         }
     }
     // v2.65: view rows (relkind 'v', 'm' for materialized views) —
@@ -374,9 +448,10 @@ pub(crate) fn pg_class_scan(
     // regclass cast resolves for views). Rows built before this
     // point get a NULL reloptions cell appended first (the column
     // is last in the schema).
-    for r in rows.iter_mut() {
+    let toast_parents = toast_parent_map(db, snap, own, session);
+    for (r, key) in rows.iter_mut().zip(row_keys.iter()) {
         let mut cells = r.cells.clone().into_cells();
-        cells.push(Value::Null);
+        cells.push(rel_reloptions_cell(db, &toast_parents, key.as_deref()));
         r.cells = Row::new(cells);
     }
     {
@@ -450,6 +525,7 @@ pub(crate) fn pg_class_scan(
             cells: Row::new(cells),
             prov: Vec::new(),
         });
+        row_keys.push(None);
         // Keep deterministic order.
         rows.sort_by(|a, b| {
             let an = match &a.cells[1] {

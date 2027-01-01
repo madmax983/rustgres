@@ -343,7 +343,21 @@ pub(crate) fn execute_inner(
             for n in names {
                 extstats::drop_stats_for_table(&mut eng.db, n);
             }
+            // v2.71: resolve reloption registry keys before the drop.
+            let drop_keys: Vec<String> = names
+                .iter()
+                .filter_map(|n| eng.db.resolve_table_key(n, ctx.snap, &ctx.all_xids))
+                .collect();
             let r = exec_drop(eng, ctx, names, *if_exists, *cascade);
+            if r.is_ok() {
+                // v2.71: prune stored reloptions for dropped tables.
+                for k in &drop_keys {
+                    eng.db.rel_reloptions.remove(k);
+                }
+                for n in names {
+                    eng.db.rel_reloptions.remove(n);
+                }
+            }
             if r.is_ok() {
                 // v2.36: dropping a foreign table through the plain
                 // DROP TABLE spelling also drops its FDW metadata.
@@ -1597,7 +1611,8 @@ pub(crate) fn execute_inner(
             include,
             gist,
             method,
-        } => exec_create_index(eng, ctx, name, table, columns, *unique, *if_not_exists, predicate.as_deref(), *nulls_not_distinct, *concurrently, *only, include, *gist, method),
+            reloptions,
+        } => exec_create_index(eng, ctx, name, table, columns, *unique, *if_not_exists, predicate.as_deref(), *nulls_not_distinct, *concurrently, *only, include, *gist, method, reloptions),
         Stmt::DropIndex { names, if_exists, concurrently } => exec_drop_index(eng, ctx, names, *if_exists, *concurrently),
         Stmt::Explain {
             stmt, analyze, costs, opts, ..

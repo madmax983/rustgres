@@ -12057,6 +12057,10 @@ pub enum Stmt {
         /// no USING clause), for DefineIndex-time validation
         /// (INCLUDE support is method-dependent in PG19).
         method: String,
+        /// v2.71: `WITH (...)` reloptions as written (bare names
+        /// carry an empty value); exec validates and records them
+        /// for pg_class.reloptions.
+        reloptions: Vec<(String, String)>,
     },
     DropIndex {
         names: Vec<String>,

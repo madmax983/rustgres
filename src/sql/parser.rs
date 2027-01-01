@@ -426,30 +426,6 @@ impl Parser {
         }
     }
 
-    /// v0.37: read a reloption value (`SET (opt = val, ...)`). Accepts an
-    /// identifier, number, or string literal; returns the raw text.
-    /// v0.72: parse a `(opt = val, ...)` reloptions list (shared by
-    /// CREATE TABLE ... WITH (...) and ALTER TABLE ... SET (...)).
-    pub(crate) fn parse_reloptions(&mut self) -> Result<Vec<(String, String)>, SqlError> {
-        self.expect(Token::LParen, "'('")?;
-        let mut options = Vec::new();
-        loop {
-            let opt_name = self.expect_ident()?;
-            self.expect(Token::Eq, "'='")?;
-            // Option values are simple: identifiers, numbers, or
-            // string literals. Read the raw token text.
-            let opt_val = self.expect_reloption_value()?;
-            options.push((opt_name, opt_val));
-            if *self.peek() == Token::Comma {
-                self.next();
-                continue;
-            }
-            break;
-        }
-        self.expect(Token::RParen, "')'")?;
-        Ok(options)
-    }
-
     /// v2.16: lenient reloption list `(name [= value], ...)`: names
     /// may be dotted (`toast.autovacuum_enabled`), the `=` and the
     /// value are both optional (RESET form carries bare names).
@@ -2272,6 +2248,7 @@ impl Parser {
             // not modeled (indexes are catalog/planner structures
             // here), so the list is parsed and discarded; unknown
             // parameter names keep the generic path.
+            let mut index_reloptions: Vec<(String, String)> = Vec::new();
             if self.eat_keyword("with") {
                 self.expect(Token::LParen, "'('")?;
                 loop {
@@ -2335,6 +2312,9 @@ impl Parser {
                             }
                         }
                     }
+                    // v2.71: keep the pair for pg_class.reloptions
+                    // (bare names carry an empty value).
+                    index_reloptions.push((pname, pval.unwrap_or_default()));
                     match self.next() {
                         Token::Comma => continue,
                         Token::RParen => break,
@@ -2375,6 +2355,7 @@ impl Parser {
                 include,
                 gist,
                 method: method_name,
+                reloptions: index_reloptions,
             });
         }
         // v0.9: CREATE SEQUENCE (CREATE VIEW is intercepted before
@@ -2724,7 +2705,7 @@ impl Parser {
         // reloptions). Parsed into the def; exec validates the
         // recognized parameters (fillfactor range) and records them.
         if self.eat_keyword("with") {
-            def.reloptions = self.parse_reloptions()?;
+            def.reloptions = self.parse_reloptions_lenient()?;
         }
         // v2.45: `WITHOUT OIDS` — PG19 still accepts it as a no-op
         // (gram.y OptWith; OIDs were removed in PG12, so there is
@@ -2824,7 +2805,7 @@ impl Parser {
         // PartitionBoundSpec + OptWith: `PARTITION OF p FOR VALUES ...
         // WITH (autovacuum_enabled = false)`).
         let part_reloptions = if self.eat_keyword("with") {
-            self.parse_reloptions()?
+            self.parse_reloptions_lenient()?
         } else {
             Vec::new()
         };

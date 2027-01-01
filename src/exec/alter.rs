@@ -363,9 +363,16 @@ pub(crate) fn pg_reloption_kind(opt: &str) -> Option<&'static str> {
         .unwrap_or(opt)
         .to_ascii_lowercase();
     Some(match base.as_str() {
-        "autovacuum_enabled" | "vacuum_truncate" | "user_catalog_table" | "security_barrier"
-        | "security_invoker" => "bool",
+        "autovacuum_enabled" | "user_catalog_table" | "security_barrier" | "security_invoker" => {
+            "bool"
+        }
+        // v2.71: PG19 vacuum_truncate is RELOPT_TYPE_TERNARY and
+        // vacuum_index_cleanup is RELOPT_TYPE_ENUM (on/off/auto).
+        "vacuum_truncate" => "ternary",
+        "vacuum_index_cleanup" => "enum",
         "autovacuum_vacuum_threshold"
+        | "autovacuum_vacuum_insert_threshold"
+        | "autovacuum_vacuum_max_threshold"
         | "autovacuum_analyze_threshold"
         | "autovacuum_vacuum_cost_limit"
         | "autovacuum_freeze_min_age"
@@ -374,8 +381,14 @@ pub(crate) fn pg_reloption_kind(opt: &str) -> Option<&'static str> {
         | "autovacuum_multixact_freeze_min_age"
         | "autovacuum_multixact_freeze_max_age"
         | "autovacuum_multixact_freeze_table_age"
+        | "autovacuum_parallel_workers"
+        | "log_autovacuum_min_duration"
+        | "log_autoanalyze_min_duration"
+        | "parallel_workers"
+        | "toast_tuple_target"
         | "fillfactor" => "int",
         "autovacuum_vacuum_scale_factor"
+        | "autovacuum_vacuum_insert_scale_factor"
         | "autovacuum_analyze_scale_factor"
         | "autovacuum_vacuum_cost_delay"
         | "vacuum_max_eager_freeze_failure_rate" => "real",
@@ -389,6 +402,338 @@ pub(crate) fn parse_reloption_bool(s: &str) -> Option<bool> {
         "on" | "true" | "yes" | "1" => Some(true),
         "off" | "false" | "no" | "0" => Some(false),
         _ => None,
+    }
+}
+
+/// v2.71: PG19 reloptions.c bounds for the int/real reloptions
+/// (min, max), keyed by base (toast-stripped) name.
+pub(crate) fn pg_reloption_range(opt: &str) -> Option<(f64, f64)> {
+    let base = opt
+        .strip_prefix("toast.")
+        .unwrap_or(opt)
+        .to_ascii_lowercase();
+    Some(match base.as_str() {
+        "fillfactor" => (10.0, 100.0),
+        "autovacuum_vacuum_scale_factor"
+        | "autovacuum_analyze_scale_factor"
+        | "autovacuum_vacuum_insert_scale_factor" => (0.0, 100.0),
+        "autovacuum_vacuum_cost_delay" => (0.0, 100.0),
+        "vacuum_max_eager_freeze_failure_rate" => (0.0, 1.0),
+        "autovacuum_freeze_min_age" | "autovacuum_multixact_freeze_min_age" => {
+            (0.0, 1_000_000_000.0)
+        }
+        "autovacuum_freeze_max_age"
+        | "autovacuum_multixact_freeze_max_age"
+        | "autovacuum_freeze_table_age"
+        | "autovacuum_multixact_freeze_table_age" => (0.0, 2_000_000_000.0),
+        "autovacuum_vacuum_cost_limit" => (-1.0, 10_000.0),
+        "autovacuum_vacuum_max_threshold" => (-1.0, 2_147_483_647.0),
+        "toast_tuple_target" => (
+            crate::storage::toast_consts::TOAST_TUPLE_TARGET_MIN as f64,
+            crate::storage::toast_consts::TOAST_TUPLE_TARGET_MAIN as f64,
+        ),
+        "parallel_workers" => (0.0, 1024.0),
+        "autovacuum_parallel_workers" => (-1.0, 2_147_483_647.0),
+        "log_autovacuum_min_duration" | "log_autoanalyze_min_duration" => (-1.0, 2_147_483_647.0),
+        "gin_pending_list_limit" => (0.0, 2_147_483_647.0),
+        "pages_per_range" => (1.0, 2_147_483_647.0),
+        _ => (0.0, 2_147_483_647.0),
+    })
+}
+
+/// v2.71: full PG19 parseRelOptionsInternal validation of a
+/// reloption list, returning the normalized list to store: a bare
+/// (value-less) name takes the value "true" before validation
+/// (PG19 gram/DefElem semantics), names keep their written
+/// (lower-cased) form, values keep their written text. Errors are
+/// 22023 with PG19's messages. `for_index` selects the index
+/// namespace/kind set (no toast.* namespace; the GiST/GIN/BRIN
+/// extras are index-only).
+pub(crate) fn validate_reloption_list(
+    options: &[(String, String)],
+    for_index: bool,
+) -> Result<Vec<(String, String)>, ExecError> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, raw_val) in options {
+        let lname = name.to_ascii_lowercase();
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&lname)) {
+            return Err(exec_err(
+                "22023",
+                format!("parameter \"{}\" specified more than once", lname),
+            ));
+        }
+        let (ns, base) = match lname.split_once('.') {
+            Some((ns, rest)) => (Some(ns), rest),
+            None => (None, lname.as_str()),
+        };
+        if let Some(ns) = ns {
+            if for_index || ns != "toast" {
+                return Err(exec_err(
+                    "22023",
+                    format!("unrecognized parameter namespace \"{}\"", ns),
+                ));
+            }
+        }
+        let kind = pg_reloption_kind(&lname).or(if for_index {
+            match base {
+                "fastupdate" | "deduplicate_items" | "autosummarize" => Some("bool"),
+                "gin_pending_list_limit" | "pages_per_range" => Some("int"),
+                "buffering" => Some("enum"),
+                _ => None,
+            }
+        } else {
+            None
+        });
+        let Some(kind) = kind else {
+            return Err(exec_err(
+                "22023",
+                format!("unrecognized parameter \"{}\"", lname),
+            ));
+        };
+        // PG19: a name-only option is validated (and stored) with
+        // the value "true".
+        let val = if raw_val.is_empty() {
+            "true"
+        } else {
+            raw_val.as_str()
+        };
+        match kind {
+            "bool" => {
+                if parse_reloption_bool(val).is_none() {
+                    return Err(exec_err(
+                        "22023",
+                        format!("invalid value for boolean option \"{}\": {}", lname, val),
+                    ));
+                }
+            }
+            "ternary" => {
+                let lv = val.to_ascii_lowercase();
+                let ok = parse_reloption_bool(&lv).is_some()
+                    || ["true", "false", "on", "off"]
+                        .iter()
+                        .any(|w| !lv.is_empty() && w.starts_with(&lv));
+                if !ok {
+                    return Err(exec_err(
+                        "22023",
+                        format!("invalid value for ternary option \"{}\": {}", lname, val),
+                    ));
+                }
+            }
+            "enum" => {
+                if parse_reloption_bool(val).is_none() && !val.eq_ignore_ascii_case("auto") {
+                    return Err(exec_err(
+                        "22023",
+                        format!("invalid value for enum option \"{}\": {}", lname, val),
+                    ));
+                }
+            }
+            "int" => match val.parse::<i64>() {
+                Ok(n) => {
+                    let (lo, hi) = pg_reloption_range(&lname).unwrap_or((0.0, 2_147_483_647.0));
+                    if (n as f64) < lo || (n as f64) > hi {
+                        // toast_tuple_target keeps the engine's
+                        // long-standing bounds message (pinned by
+                        // protocol_test37 B3).
+                        if lname == "toast_tuple_target" {
+                            return Err(exec_err(
+                                "22023",
+                                format!(
+                                    "value {} out of bounds for \"toast_tuple_target\" (128..={})",
+                                    val,
+                                    crate::storage::toast_consts::TOAST_TUPLE_TARGET_MAIN
+                                ),
+                            ));
+                        }
+                        return Err(exec_err(
+                            "22023",
+                            format!("value {} out of bounds for option \"{}\"", val, lname),
+                        ));
+                    }
+                }
+                Err(_) => {
+                    if val.parse::<f64>().is_ok() {
+                        return Err(exec_err(
+                            "22023",
+                            format!("value {} out of bounds for option \"{}\"", val, lname),
+                        ));
+                    }
+                    return Err(exec_err(
+                        "22023",
+                        format!("invalid value for integer option \"{}\": {}", lname, val),
+                    ));
+                }
+            },
+            _ => {
+                // "real"
+                match val.parse::<f64>() {
+                    Ok(n) => {
+                        let (lo, hi) = pg_reloption_range(&lname).unwrap_or((0.0, 2_147_483_647.0));
+                        if n < lo || n > hi {
+                            return Err(exec_err(
+                                "22023",
+                                format!("value {} out of bounds for option \"{}\"", val, lname),
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(exec_err(
+                            "22023",
+                            format!(
+                                "invalid value for floating point option \"{}\": {}",
+                                lname, val
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        out.push((lname, val.to_string()));
+    }
+    Ok(out)
+}
+
+/// v2.71: PG19 transformRelOptions' acceptOidsOff filter, applied
+/// on the CREATE TABLE path only (PG19 passes acceptOidsOff = true
+/// for DefineRelation, false for ALTER and CREATE INDEX): a
+/// NULL-namespace `oids` option is silently dropped when false and
+/// errors 0A000 when true. The value follows defGetBoolean: bare
+/// means true, 0/1 and true/false/on/off (case-insensitive) are
+/// accepted, anything else is a 42601. The option is never stored.
+pub(crate) fn filter_oids_option(
+    options: &[(String, String)],
+) -> Result<Vec<(String, String)>, ExecError> {
+    let mut out = Vec::with_capacity(options.len());
+    for (name, val) in options {
+        if name.eq_ignore_ascii_case("oids") {
+            let lv = val.to_ascii_lowercase();
+            let b = if val.is_empty() || lv == "true" || lv == "on" || lv == "1" {
+                true
+            } else if lv == "false" || lv == "off" || lv == "0" {
+                false
+            } else {
+                return Err(exec_err(
+                    "42601",
+                    "oids requires a Boolean value".to_string(),
+                ));
+            };
+            if b {
+                return Err(exec_err(
+                    "0A000",
+                    "tables declared WITH OIDS are not supported".to_string(),
+                ));
+            }
+            continue;
+        }
+        out.push((name.clone(), val.clone()));
+    }
+    Ok(out)
+}
+
+/// v2.71: CREATE TABLE reloption validation = the acceptOidsOff
+/// filter, then full PG19 validation of what remains.
+pub(crate) fn validate_create_reloption_list(
+    options: &[(String, String)],
+) -> Result<Vec<(String, String)>, ExecError> {
+    let filtered = filter_oids_option(options)?;
+    validate_reloption_list(&filtered, false)
+}
+
+/// v2.71: PG19 transformRelOptions for one namespace partition:
+/// old options not mentioned survive in old order, then the new
+/// options land in specification order.
+fn transform_reloption_partition(
+    old: &[(String, String)],
+    new: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = old
+        .iter()
+        .filter(|(n, _)| !new.iter().any(|(nn, _)| nn.eq_ignore_ascii_case(n)))
+        .cloned()
+        .collect();
+    out.extend(new.iter().cloned());
+    out
+}
+
+/// v2.71: apply an ALTER ... SET list to the stored reloptions of
+/// `key` (heap and toast namespaces transform independently, as in
+/// PG19 — the toast options render on the toast relation's row).
+pub(crate) fn apply_set_rel_reloptions(
+    db: &mut crate::storage::Database,
+    key: &str,
+    normalized: &[(String, String)],
+) {
+    let old = db.rel_reloptions.get(key).cloned().unwrap_or_default();
+    let (old_heap, old_toast): (Vec<_>, Vec<_>) =
+        old.into_iter().partition(|(n, _)| !n.starts_with("toast."));
+    let (new_heap, new_toast): (Vec<_>, Vec<_>) = normalized
+        .iter()
+        .cloned()
+        .partition(|(n, _)| !n.starts_with("toast."));
+    let mut merged = Vec::new();
+    if !new_heap.is_empty() || !old_heap.is_empty() {
+        merged.extend(transform_reloption_partition(&old_heap, &new_heap));
+    }
+    if !new_toast.is_empty() || !old_toast.is_empty() {
+        merged.extend(transform_reloption_partition(&old_toast, &new_toast));
+    }
+    if merged.is_empty() {
+        db.rel_reloptions.remove(key);
+    } else {
+        db.rel_reloptions.insert(key.to_string(), merged);
+    }
+}
+
+/// v2.71: apply an ALTER ... RESET list: named options are removed
+/// (per namespace). A name that is neither a known reloption nor
+/// present in the stored list is 22023 (PG19 RESET of an unknown
+/// option errors; RESET of a stored-but-unknown option — the
+/// catalog-hack case — succeeds).
+pub(crate) fn apply_reset_rel_reloptions(
+    db: &mut crate::storage::Database,
+    key: &str,
+    names: &[String],
+) -> Result<(), ExecError> {
+    let stored = db.rel_reloptions.get(key).cloned().unwrap_or_default();
+    for name in names {
+        let lname = name.to_ascii_lowercase();
+        let present = stored.iter().any(|(n, _)| n.eq_ignore_ascii_case(&lname));
+        if !present
+            && pg_reloption_kind(&lname).is_none()
+            && !lname.eq_ignore_ascii_case("parallel_workers")
+        {
+            return Err(exec_err(
+                "22023",
+                format!("unrecognized parameter \"{}\"", lname),
+            ));
+        }
+    }
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let kept: Vec<(String, String)> = stored
+        .into_iter()
+        .filter(|(n, _)| !names.iter().any(|rn| rn.eq_ignore_ascii_case(n)))
+        .collect();
+    if kept.is_empty() {
+        db.rel_reloptions.remove(key);
+    } else {
+        db.rel_reloptions.insert(key.to_string(), kept);
+    }
+    Ok(())
+}
+
+/// v2.71: record a CREATE-time reloption list (already validated
+/// and normalized) for `key`, replacing any previous entry.
+pub(crate) fn record_create_rel_reloptions(
+    db: &mut crate::storage::Database,
+    key: &str,
+    normalized: &[(String, String)],
+) {
+    if normalized.is_empty() {
+        db.rel_reloptions.remove(key);
+    } else {
+        db.rel_reloptions
+            .insert(key.to_string(), normalized.to_vec());
     }
 }
 
@@ -415,89 +760,31 @@ pub(crate) fn alter_set_reloptions(
             "cannot specify storage parameters for a partitioned table".to_string(),
         ));
     }
+    // v2.71: full PG19 validation (kinds, ranges, duplicates,
+    // namespaces, bare-name = true) with the normalized list kept
+    // for storage in pg_class.reloptions.
+    let normalized = validate_reloption_list(options, false)?;
     let mut next = t;
-    for (opt, val) in options {
+    for (opt, val) in &normalized {
         if opt.eq_ignore_ascii_case("toast_tuple_target") {
-            let n: i64 = val.parse().map_err(|_| {
-                exec_err(
-                    "22023",
-                    format!("invalid value for \"toast_tuple_target\": \"{}\"", val),
-                )
-            })?;
-            if n < toast_consts::TOAST_TUPLE_TARGET_MIN as i64
-                || n > toast_consts::TOAST_TUPLE_TARGET_MAIN as i64
-            {
-                return Err(exec_err(
-                    "22023",
-                    format!(
-                        "value {} out of bounds for \"toast_tuple_target\" (128..={})",
-                        n,
-                        toast_consts::TOAST_TUPLE_TARGET_MAIN,
-                    ),
-                ));
+            // Validated as an int in 128..=8160 above.
+            next.toast_target = val.parse::<u32>().unwrap_or(next.toast_target);
+        }
+    }
+    // v2.71: fillfactor also drives the Table field (v1.41).
+    for (opt, val) in &normalized {
+        if opt.eq_ignore_ascii_case("fillfactor") {
+            if let Ok(n) = val.parse::<u8>() {
+                next.fillfactor = n;
             }
-            next.toast_target = n as u32;
-        } else if let Some(kind) = pg_reloption_kind(opt) {
-            // v1.96: the standard PG19 relation reloptions
-            // (reloptions.c): accepted and validated; planner/storage
-            // hints only in this engine, so values are not stored.
-            match kind {
-                "bool" => {
-                    if parse_reloption_bool(val).is_none() {
-                        return Err(exec_err(
-                            "22023",
-                            format!(
-                                "invalid value for boolean reloption \"{}\": \"{}\"",
-                                opt, val
-                            ),
-                        ));
-                    }
-                }
-                "int" => {
-                    if val.parse::<i64>().is_err() {
-                        return Err(exec_err(
-                            "22023",
-                            format!(
-                                "invalid value for integer reloption \"{}\": \"{}\"",
-                                opt, val
-                            ),
-                        ));
-                    }
-                }
-                _ => {
-                    if val.parse::<f64>().is_err() {
-                        return Err(exec_err(
-                            "22023",
-                            format!("invalid value for real reloption \"{}\": \"{}\"", opt, val),
-                        ));
-                    }
-                }
-            }
-        } else if opt.eq_ignore_ascii_case("parallel_workers") {
-            let n: i64 = val.parse().map_err(|_| {
-                exec_err(
-                    "22023",
-                    format!("invalid value for \"parallel_workers\": \"{}\"", val),
-                )
-            })?;
-            if n < 0 {
-                return Err(exec_err(
-                    "22023",
-                    format!("value {} out of bounds for \"parallel_workers\" (>= 0)", n),
-                ));
-            }
-            // Planner hint only; no parallel scan to tune. Accepted
-            // and stored nowhere (like PG, it does not affect results).
-        } else {
-            // PG19 reloptions.c parseRelOptionsInternal: unrecognized
-            // parameters are 22023, not 0A000.
-            return Err(exec_err(
-                "22023",
-                format!("unrecognized parameter \"{}\"", opt),
-            ));
         }
     }
     alter_swap(eng, ctx, name, None, next, None)?;
+    let key = eng
+        .db
+        .resolve_table_key(name, ctx.snap, &ctx.all_xids)
+        .unwrap_or_else(|| name.to_string());
+    apply_set_rel_reloptions(&mut eng.db, &key, &normalized);
     Ok(ExecResult::Command {
         tag: "ALTER TABLE".to_string(),
     })
@@ -3095,23 +3382,20 @@ pub(crate) fn exec_alter_one(
         AlterAction::ResetRelOptions { options } => {
             // v2.16: RESET (opt, ...): the table must exist and
             // every named option must be a known reloption.
+            // v2.71: the named options are also removed from the
+            // stored pg_class.reloptions list; a stored-but-unknown
+            // option may be reset (PG19 transformRelOptions).
             let _t = eng
                 .db
                 .find_table(name, ctx.snap, &ctx.all_xids, ctx.session)
                 .ok_or_else(|| {
                     exec_err("42P01", format!("relation \"{}\" does not exist", name))
                 })?;
-            for opt in options {
-                if !opt.eq_ignore_ascii_case("toast_tuple_target")
-                    && !opt.eq_ignore_ascii_case("parallel_workers")
-                    && pg_reloption_kind(opt).is_none()
-                {
-                    return Err(exec_err(
-                        "22023",
-                        format!("unrecognized parameter \"{}\"", opt),
-                    ));
-                }
-            }
+            let key = eng
+                .db
+                .resolve_table_key(name, ctx.snap, &ctx.all_xids)
+                .unwrap_or_else(|| name.to_string());
+            apply_reset_rel_reloptions(&mut eng.db, &key, options)?;
             Ok(ExecResult::Command {
                 tag: "ALTER TABLE".to_string(),
             })
@@ -8146,6 +8430,33 @@ pub(crate) fn alter_rename_to(
             if let Some(ix) = eng.db.indexes.remove(&old_key) {
                 let new_key = eng.db.index_storage_key(&ix.def.table, &ix.def.name);
                 eng.db.indexes.insert(new_key, ix);
+            }
+        }
+    }
+    // v2.71: stored reloptions follow the rename (best-effort:
+    // the old entry may be keyed by the written name or the
+    // resolved storage key; the new entry lands under the new
+    // table's resolved key and its written form).
+    {
+        let old_keys: Vec<String> = eng
+            .db
+            .rel_reloptions
+            .keys()
+            .filter(|k| {
+                k.as_str() == name
+                    || k.rsplit('.').next().unwrap_or(k.as_str())
+                        == name.rsplit('.').next().unwrap_or(name)
+            })
+            .cloned()
+            .collect();
+        for old_key in old_keys {
+            if let Some(opts) = eng.db.rel_reloptions.remove(&old_key) {
+                let new_key = eng
+                    .db
+                    .resolve_table_key(new_name, ctx.snap, &ctx.all_xids)
+                    .unwrap_or_else(|| new_name.to_string());
+                eng.db.rel_reloptions.insert(new_key, opts.clone());
+                eng.db.rel_reloptions.insert(new_name.to_string(), opts);
             }
         }
     }

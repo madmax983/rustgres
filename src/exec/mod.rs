@@ -54,7 +54,7 @@ pub(crate) use crate::storage::{
     AclEntry, ArrayElem, ArrayVal, BigDec, BitString, ColStats, ColType, Database, Engine, FdwDef,
     ForeignServerDef, ForeignTableMeta, MultiVal, Numeric, NumericSpecial, OperDef, PRIV_USAGE,
     RangeElem, RangeVal, RelStats, Row, RowVersion, Sequence, ShellType, Snapshot, Table,
-    TableStats, UserMappingDef, Value, ViewDef, WriteOp, row_visible, toast_consts, toast_storage,
+    TableStats, UserMappingDef, Value, ViewDef, WriteOp, row_visible, toast_storage,
 };
 pub(crate) use std::cell::RefCell;
 pub(crate) use std::cmp::Ordering;
@@ -492,6 +492,9 @@ mod v269_tests;
 #[cfg(test)]
 #[path = "test_mods/v270_tests.rs"]
 mod v270_tests;
+#[cfg(test)]
+#[path = "test_mods/v271_tests.rs"]
+mod v271_tests;
 #[cfg(test)]
 #[path = "test_mods/variance_stress_tests.rs"]
 mod variance_stress_tests;

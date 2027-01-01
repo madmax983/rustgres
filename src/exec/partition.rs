@@ -5779,19 +5779,12 @@ pub(crate) fn expand_like_clauses(
 /// of range). Unrecognized parameters are accepted and ignored — they
 /// have no runtime effect yet.
 pub(crate) fn validate_reloptions(options: &[(String, String)]) -> Result<(), ExecError> {
-    for (name, val) in options {
-        if name == "fillfactor" {
-            let n: i64 = val
-                .parse()
-                .map_err(|_| exec_err("22023", format!("invalid fillfactor value: {}", val)))?;
-            if !(10..=100).contains(&n) {
-                return Err(exec_err(
-                    "22023",
-                    "fillfactor must be between 10 and 100".to_string(),
-                ));
-            }
-        }
-    }
+    // v2.71: full PG19 reloption validation (kinds, ranges,
+    // duplicates, namespaces, bare-name = true) — see
+    // alter::validate_reloption_list. Before v2.71 only fillfactor
+    // was checked and unknown options were silently accepted.
+    // The CREATE path applies the acceptOidsOff filter first.
+    crate::exec::alter::validate_create_reloption_list(options)?;
     Ok(())
 }
 
