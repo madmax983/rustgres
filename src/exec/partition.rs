@@ -1464,8 +1464,7 @@ pub(crate) fn attach_partition(
                     let dt = eng
                         .db
                         .find_table(&dname, ctx.snap, &ctx.all_xids, ctx.session)
-                        .expect("default child resolved above")
-                        .clone();
+                        .expect("default child resolved above");
                     dtables.push((
                         dname.clone(),
                         dt.columns.clone(),
