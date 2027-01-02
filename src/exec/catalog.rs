@@ -8338,10 +8338,19 @@ fn collect_trigger_rows(db: &Database, snap: &Snapshot, own: u64, session: u64) 
             }
         }
     }
+    // v2.72: a temp table shadowing a public table of the same name
+    // appears in BOTH name lists and resolves (temp-first) to the
+    // same table both times — without this dedupe every trigger row
+    // is emitted twice (the alter_table pg_trigger FK probes got 24
+    // rows for 12 in any context where a public namesake exists).
+    let mut seen_oids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for name in &names {
         let Some(t) = db.find_table(name, snap, &[own], session) else {
             continue;
         };
+        if !seen_oids.insert(t.oid) {
+            continue;
+        }
         for tr in &t.triggers {
             out.push((name.to_string(), t.clone(), tr.clone(), None));
         }
@@ -8536,11 +8545,28 @@ pub(crate) fn pg_trigger_scan(
     // referenced table as PG does.
     {
         // PG19 pg_proc OIDs of the RI trigger functions.
-        fn ri_fnoid(action: crate::sql::FkAction, is_update: bool) -> i64 {
+        fn ri_fnoid(action: crate::sql::FkAction, is_update: bool, no_action: bool) -> i64 {
             use crate::sql::FkAction::*;
             match (action, is_update) {
-                (Restrict, false) => 1654, // noaction_del (RESTRICT uses its own pair in PG; suites do not read tgfoid)
-                (Restrict, true) => 1655,
+                // v2.72: FkAction::Restrict conflates explicit RESTRICT
+                // with NO ACTION (the parser default); FkDef records
+                // which one was written (on_*_no_action), and PG gives
+                // them different RI functions (restrict 1648/1649,
+                // noaction 1654/1655).
+                (Restrict, false) => {
+                    if no_action {
+                        1654
+                    } else {
+                        1648
+                    }
+                }
+                (Restrict, true) => {
+                    if no_action {
+                        1655
+                    } else {
+                        1649
+                    }
+                }
                 (Cascade, false) => 1646,
                 (Cascade, true) => 1647,
                 (SetNull, false) => 1650,
@@ -8560,10 +8586,15 @@ pub(crate) fn pg_trigger_scan(
         // (child table, conname, side+tgtype) -> oid, for tgparentid.
         let mut ri_oid_of: std::collections::HashMap<(String, String, i64), i64> =
             std::collections::HashMap::new();
+        // v2.72: same temp-shadowing dedupe as collect_trigger_rows.
+        let mut ri_seen_oids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for tname in &tnames {
             let Some(t) = db.find_table(tname, snap, &[own], session) else {
                 continue;
             };
+            if !ri_seen_oids.insert(t.oid) {
+                continue;
+            }
             for fk in &t.fks {
                 if !fk.enforced {
                     continue;
@@ -8628,7 +8659,9 @@ pub(crate) fn pg_trigger_scan(
                      suffix: char,
                      tgtype: i64,
                      tgfoid: i64,
-                     constr_relid: i64| {
+                     constr_relid: i64,
+                     tgdeferrable: bool,
+                     tginitdeferred: bool| {
                         let oid = *next_oid;
                         *next_oid += 1;
                         let tgparentid = if is_clone && suffix == 'c' {
@@ -8659,8 +8692,8 @@ pub(crate) fn pg_trigger_scan(
                                 Value::Int(constr_relid),
                                 Value::Int(0),
                                 Value::Int(con_oid),
-                                Value::Bool(fk.deferrable),
-                                Value::Bool(fk.initially_deferred),
+                                Value::Bool(tgdeferrable),
+                                Value::Bool(tginitdeferred),
                                 Value::Int(0),
                                 int_array(Vec::new()),
                                 Value::Null,
@@ -8671,7 +8704,9 @@ pub(crate) fn pg_trigger_scan(
                             prov: Vec::new(),
                         });
                     };
-                // Child side: check_ins (5), check_upd (17).
+                // Child side: check_ins (5), check_upd (17). PG19
+                // createForeignKeyCheckTriggers: the check triggers
+                // inherit the constraint's deferrability verbatim.
                 emit(
                     &mut rows,
                     &mut next_oid,
@@ -8682,6 +8717,8 @@ pub(crate) fn pg_trigger_scan(
                     5,
                     1644,
                     rt.oid as i64,
+                    fk.deferrable,
+                    fk.initially_deferred,
                 );
                 emit(
                     &mut rows,
@@ -8693,6 +8730,8 @@ pub(crate) fn pg_trigger_scan(
                     17,
                     1645,
                     rt.oid as i64,
+                    fk.deferrable,
+                    fk.initially_deferred,
                 );
                 // Parent side on each referenced table/leaf.
                 // v2.48: only the LOCAL (root) FK row owns the
@@ -8704,6 +8743,21 @@ pub(crate) fn pg_trigger_scan(
                         break;
                     }
                     let _ = pname;
+                    // v2.72: PG19 createForeignKeyActionTriggers —
+                    // only a NO ACTION action trigger inherits the
+                    // constraint's deferrability; RESTRICT / CASCADE /
+                    // SET NULL / SET DEFAULT action triggers are
+                    // created deferrable=false, initdeferred=false.
+                    let (del_def, del_init) = if fk.on_delete_no_action {
+                        (fk.deferrable, fk.initially_deferred)
+                    } else {
+                        (false, false)
+                    };
+                    let (upd_def, upd_init) = if fk.on_update_no_action {
+                        (fk.deferrable, fk.initially_deferred)
+                    } else {
+                        (false, false)
+                    };
                     emit(
                         &mut rows,
                         &mut next_oid,
@@ -8712,8 +8766,10 @@ pub(crate) fn pg_trigger_scan(
                         pname,
                         'a',
                         9,
-                        ri_fnoid(fk.on_delete, false),
+                        ri_fnoid(fk.on_delete, false, fk.on_delete_no_action),
                         t.oid as i64,
+                        del_def,
+                        del_init,
                     );
                     emit(
                         &mut rows,
@@ -8723,8 +8779,10 @@ pub(crate) fn pg_trigger_scan(
                         pname,
                         'a',
                         17,
-                        ri_fnoid(fk.on_update, true),
+                        ri_fnoid(fk.on_update, true, fk.on_update_no_action),
                         t.oid as i64,
+                        upd_def,
+                        upd_init,
                     );
                 }
             }

@@ -1505,7 +1505,62 @@ pub(crate) fn subst_expr(e: &mut Expr, params: &[Option<Value>]) -> Result<(), E
         // of these forms would survive to eval and 42P02. Purely
         // additive: these positions previously fell through to `_`,
         // leaving the Param unsubstituted (always an eval error).
-        Expr::FieldAccess { expr, .. } | Expr::NamedArg { expr, .. } => subst_expr(expr, params)?,
+        Expr::FieldAccess { .. } => {
+            // v2.72: a field-access chain rooted at a Record-valued
+            // parameter — `(NEW.k).v` in a trigger body, `$1.v` /
+            // `(k).v` in an SQL function body, a nested plpgsql
+            // record read — resolves against the parameter VALUE
+            // here. `param_literal` cannot carry a Record (it
+            // degrades to NULL), so substituting the base parameter
+            // first silently NULLed every such access. Resolve the
+            // whole chain (innermost field first) through the
+            // Record values; a non-Record intermediate or a missing
+            // root parameter falls back to the plain recursion.
+            let resolved: Option<Value> = {
+                let mut chain: Vec<&str> = Vec::new();
+                let mut cur: &Expr = e;
+                let root: Option<u32> = loop {
+                    match cur {
+                        Expr::FieldAccess { expr, field } => {
+                            chain.push(field.as_str());
+                            cur = expr;
+                        }
+                        Expr::Param(n) => break Some(*n),
+                        _ => break None,
+                    }
+                };
+                root.and_then(|n| match params.get((n - 1) as usize) {
+                    Some(Some(Value::Record(rec))) => {
+                        let mut val = Value::Record(rec.clone());
+                        for f in chain.iter().rev() {
+                            match &val {
+                                Value::Record(fs) => {
+                                    val = fs
+                                        .iter()
+                                        .find(|(nm, _)| nm.eq_ignore_ascii_case(f))
+                                        .map(|(_, v)| v.clone())
+                                        .unwrap_or(Value::Null);
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Some(val)
+                    }
+                    _ => None,
+                })
+            };
+            match resolved {
+                Some(val) => {
+                    *e = super::agg::value_literal_expr(&val);
+                }
+                None => {
+                    if let Expr::FieldAccess { expr, .. } = e {
+                        subst_expr(expr, params)?;
+                    }
+                }
+            }
+        }
+        Expr::NamedArg { expr, .. } => subst_expr(expr, params)?,
         Expr::Case {
             operand,
             whens,

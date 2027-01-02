@@ -1995,6 +1995,239 @@ pub(crate) fn fk_key_eq(a: &Value, b: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// v2.72: the type name an RI comparison sees for one column of a
+/// TableMeta: its named type when it has one (enum / domain /
+/// composite), else the builtin pg type name. (Same rule as the
+/// v2.48 privilege walk in this file, lifted to TableMeta.)
+fn fk_meta_type_name(meta: &TableMeta, pos: usize) -> String {
+    for slot in [&meta.enum_types, &meta.domain_types, &meta.composite_types] {
+        if let Some(Some(n)) = slot.get(pos) {
+            return n.rsplit('.').next().unwrap_or(n).to_ascii_lowercase();
+        }
+    }
+    meta.columns[pos].1.pg_typname().to_string()
+}
+
+/// v2.72: coerce one FK key value from the child column's type to the
+/// referenced column's type, PG19 ri_triggers.c style: the RI query
+/// compares through the PK opfamily equality, which applies the
+/// IMPLICIT cast between the two types — invoking the cast function
+/// (whose side effects are real: the foreign_key fast-path sections
+/// have cast functions that INSERT). A binary cast leaves the value;
+/// with no user cast, the builtin eval_cast is tried and failure
+/// keeps the raw value (the check then fails exactly as before).
+/// The cast runs as the referenced table's owner (PG19
+/// SetUserIdAndSecContext to pk_rel->relowner for RI checks).
+#[allow(clippy::too_many_arguments)]
+fn coerce_fk_key_value(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    owner: &str,
+    value: &Value,
+    src_name: &str,
+    dst_name: &str,
+    dst_ty: &ColType,
+    write: &mut Option<QWrite<'_>>,
+) -> Result<Value, ExecError> {
+    if matches!(value, Value::Null) {
+        return Ok(value.clone());
+    }
+    // Find the registered IMPLICIT cast (src -> dst), mirroring the
+    // v2.48 finder below in this file.
+    let mut func: Option<Option<String>> = None;
+    for ((s, d), cdef) in eng.db.casts.iter() {
+        if cdef.context != crate::sql::CastContext::Implicit {
+            continue;
+        }
+        let s_bare = s.rsplit('.').next().unwrap_or(s).to_ascii_lowercase();
+        let d_match = d
+            .rsplit('.')
+            .next()
+            .unwrap_or(d)
+            .eq_ignore_ascii_case(dst_name)
+            || crate::sql::coltype_by_name(d).ok().as_ref() == Some(dst_ty);
+        if s_bare == src_name && d_match {
+            func = Some(cdef.function.clone());
+            break;
+        }
+    }
+    match func {
+        Some(Some(fname)) => {
+            let bare = fname.rsplit('.').next().unwrap_or(&fname).to_string();
+            let defs = eng
+                .db
+                .functions
+                .get(&fname)
+                .or_else(|| eng.db.functions.get(&bare));
+            let Some(fdef) = defs.and_then(|v| {
+                v.iter()
+                    .find(|d| {
+                        d.arg_types.len() == 1
+                            && d.arg_types[0]
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&d.arg_types[0])
+                                .eq_ignore_ascii_case(src_name)
+                    })
+                    .or_else(|| v.iter().find(|d| d.arg_types.len() == 1))
+            }) else {
+                return Ok(value.clone());
+            };
+            let fdef = fdef.clone();
+            let mut lock_ids = Vec::new();
+            let mut q = Q {
+                eng,
+                snap,
+                own,
+                all_xids: vec![own],
+                session,
+                role: owner,
+                read_only: false,
+                depth: 0,
+                lock_ids: &mut lock_ids,
+                ctes: Vec::new(),
+                wctx: None,
+                srf_vals: Vec::new(),
+                grouping_union: None,
+                grouping_frame: Vec::new(),
+                priv_scopes: Vec::new(),
+                priv_role_override: None,
+                hashed_exists: std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::HashMap::new(),
+                )),
+                immutable_fn_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::HashMap::new(),
+                )),
+                plan_fold_memo: std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::HashMap::new(),
+                )),
+                hashed_in: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                pending_updates: None,
+                write: write.as_mut().map(QWrite::reborrow),
+            };
+            call_user_function(&mut q, &[], &fdef, &[value.clone()], &[None], &[])
+        }
+        Some(None) => Ok(value.clone()),
+        None => Ok(eval_cast(value, *dst_ty).unwrap_or_else(|_| value.clone())),
+    }
+}
+
+/// v2.72: coerce every cross-type key cell of one FK in `values`
+/// (a child row image) to the referenced columns' types. Returns
+/// the coerced row copy; cells whose types already agree (the vast
+/// majority) are untouched and no cast function runs for them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coerce_fk_row_for_fk(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    child_meta: &TableMeta,
+    fk: &FkDef,
+    values: &[Value],
+    write: &mut Option<QWrite<'_>>,
+) -> Result<Vec<Value>, ExecError> {
+    let mut out = values.to_vec();
+    if !fk.enforced {
+        return Ok(out);
+    }
+    let Some(parent) = eng.db.find_table(&fk.ref_table, snap, &[own], session) else {
+        return Ok(out);
+    };
+    let parent_meta = TableMeta::of(parent);
+    let owner = parent.owner.clone();
+    let ref_cols = fk_ref_cols(&parent_meta, fk)?;
+    for (ci, cc) in fk.cols.iter().enumerate() {
+        let (Some(child_pos), Some(parent_pos)) = (
+            child_meta.column_index(cc),
+            parent_meta.column_index(&ref_cols[ci]),
+        ) else {
+            continue;
+        };
+        let src_name = fk_meta_type_name(child_meta, child_pos);
+        let dst_name = fk_meta_type_name(&parent_meta, parent_pos);
+        if src_name == dst_name {
+            continue;
+        }
+        let dst_ty = parent_meta.columns[parent_pos].1;
+        out[child_pos] = coerce_fk_key_value(
+            eng,
+            snap,
+            own,
+            session,
+            &owner,
+            &out[child_pos].clone(),
+            &src_name,
+            &dst_name,
+            &dst_ty,
+            write,
+        )?;
+    }
+    Ok(out)
+}
+
+/// v2.72: `check_fk_child_row` with PG19 cross-type key coercion:
+/// every enforced FK's key cells are first cast to the referenced
+/// columns' types (invoking user cast functions), so a composite- /
+/// domain- / enum-typed FK column can actually match its referenced
+/// key. Used where the caller can supply the statement write
+/// context (INSERT path, deferred flush).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_fk_child_row_coerced(
+    eng: &mut Engine,
+    snap: &Snapshot,
+    own: u64,
+    session: u64,
+    child_meta: &TableMeta,
+    child_table: &str,
+    values: &[Value],
+    self_new: &[Row],
+    ignore_id: Option<u64>,
+    write: &mut Option<QWrite<'_>>,
+) -> Result<(), ExecError> {
+    let mut coerced = values.to_vec();
+    let mut any = false;
+    for fk in &child_meta.fks {
+        let before = coerced.clone();
+        coerced = coerce_fk_row_for_fk(eng, snap, own, session, child_meta, fk, &coerced, write)?;
+        if coerced != before {
+            any = true;
+        }
+    }
+    if !any {
+        return check_fk_child_row(
+            eng,
+            snap,
+            own,
+            session,
+            child_meta,
+            child_table,
+            values,
+            self_new,
+            ignore_id,
+        );
+    }
+    // NOTE: self_new rows are NOT coerced. The self-reference match
+    // reads their REFERENCED columns (parent side), which already
+    // hold referenced-type values as stored; coercing their FK
+    // columns would be a no-op for the comparison but would invoke
+    // the cast function (and its side effects) a second time per
+    // row — PG invokes it once, for the checked row's key.
+    check_fk_child_row(
+        eng,
+        snap,
+        own,
+        session,
+        child_meta,
+        child_table,
+        &coerced,
+        self_new,
+        ignore_id,
+    )
+}
+
 /// check. Violation is SQLSTATE 23503.
 pub(crate) fn check_fk_child_row(
     eng: &Engine,

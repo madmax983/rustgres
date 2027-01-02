@@ -701,7 +701,38 @@ fn fire_child(
         }
         return Ok(());
     }
-    if !parent_has_key(eng, ctx.snap, ctx.own, ctx.session, &fk, key)? {
+    // v2.72: the queued key is the RAW child key; a cross-type FK
+    // (composite/domain/enum column referencing a builtin-typed key)
+    // must be cast to the referenced type before the parent scan —
+    // invoking the cast function here is also what queues any
+    // further deferred checks its DML produces (the fk_defer_main
+    // case: the cast inserts a violating row into fk_defer_t2, whose
+    // own queued check must then fire in the same flush).
+    let mut write = Some(crate::exec::catalog::qwrite_from_ctx(
+        &mut *ctx.writes,
+        ctx.write_xid,
+        ctx.level,
+        ctx.default_toast_compression,
+    ));
+    let mut probe_row: Vec<Value> = t.columns.iter().map(|_| Value::Null).collect();
+    for (&ci, kv) in child_pos.iter().zip(key.iter()) {
+        probe_row[ci] = kv.clone();
+    }
+    let coerced_row = crate::exec::constraint::coerce_fk_row_for_fk(
+        eng,
+        ctx.snap,
+        ctx.own,
+        ctx.session,
+        &meta,
+        &fk,
+        &probe_row,
+        &mut write,
+    )?;
+    let coerced_key: Vec<Value> = child_pos
+        .iter()
+        .map(|&ci| coerced_row[ci].clone())
+        .collect();
+    if !parent_has_key(eng, ctx.snap, ctx.own, ctx.session, &fk, &coerced_key)? {
         return Err(exec_err(
             "23503",
             format!(
@@ -709,6 +740,26 @@ fn fire_child(
                 child, fk.name
             ),
         ));
+    }
+    // v2.72: PG19's check locks the matched referenced row
+    // (ri_LockPKTuple, LockTupleKeyShare), which a read-only
+    // transaction forbids unless the referenced table is temporary
+    // (foreign_key.sql's fp_fk_ro section: the deferred check at
+    // COMMIT fails 25006 for a permanent parent, succeeds for a
+    // temp one). The lock attempt happens only on a found tuple,
+    // so this sits after the existence check.
+    if ctx.read_only {
+        let parent_is_temp = eng
+            .db
+            .temp_tables
+            .get(&ctx.session)
+            .is_some_and(|m| m.contains_key(&fk.ref_table));
+        if !parent_is_temp {
+            return Err(exec_err(
+                "25006",
+                "cannot execute SELECT FOR KEY SHARE in a read-only transaction".to_string(),
+            ));
+        }
     }
     Ok(())
 }

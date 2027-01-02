@@ -5369,6 +5369,34 @@ pub(crate) fn pad_default_values(
     Ok(out)
 }
 
+/// v2.72: PG19 forms a composite-typed function result from the
+/// body result ROW positionally (the fmgr_sql result tuple is the
+/// body's output row), coercing each cell to its field type.
+/// Without this, a one-column body whose value must become a
+/// one-field composite was pushed through the composite's input
+/// function as text ("10" is not valid price_key input — the
+/// rowtypes price_key functions, exposed once $1.id stopped
+/// reading NULL). Returns None when the return type is not
+/// composite, the row width differs from the field count, or the
+/// value already is a record — the caller's ordinary path applies.
+pub(crate) fn composite_result_from_row(
+    q: &mut Q,
+    ret_type: &str,
+    row: &Row,
+) -> Option<Result<Value, ExecError>> {
+    if matches!(row[..].first(), Some(Value::Record(_))) {
+        return None;
+    }
+    let (names, types) = func_rowtype_fields(q, ret_type).ok()?;
+    if row.len() != names.len() {
+        return None;
+    }
+    Some(
+        coerce_from_cells(row[..].to_vec(), &types, &names)
+            .map(|cells| Value::Record(names.into_iter().zip(cells).collect())),
+    )
+}
+
 pub(crate) fn call_user_function(
     q: &mut Q,
     scopes: &[Scope],
@@ -5545,6 +5573,13 @@ pub(crate) fn call_user_function(
             .zip(row.iter().cloned())
             .collect();
         return Ok(Value::Record(fields));
+    }
+    // v2.72: a composite return type is built from the result row
+    // positionally, not by coercing the single cell as text.
+    if out.rows.len() == 1 {
+        if let Some(r) = composite_result_from_row(q, &fdef.ret_type, &out.rows[0]) {
+            return r;
+        }
     }
     if out.rows.len() != 1 || out.columns.len() != 1 {
         return Err(exec_err(
@@ -5733,7 +5768,12 @@ pub(crate) fn call_table_function(
                 ),
             ));
         }
-        let cell = coerce_to_type_name(q, &out.rows[0][0], &fdef.ret_type)?;
+        // v2.72: composite results are built from the row (see
+        // composite_result_from_row) before the text coercion.
+        let cell = match composite_result_from_row(q, &fdef.ret_type, &out.rows[0]) {
+            Some(r) => r?,
+            None => coerce_to_type_name(q, &out.rows[0][0], &fdef.ret_type)?,
+        };
         if let Value::Record(fields) = cell {
             let (names, types) = func_rowtype_fields(q, &fdef.ret_type)?;
             let mut row = Vec::with_capacity(fields.len());

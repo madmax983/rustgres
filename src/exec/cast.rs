@@ -3299,6 +3299,26 @@ pub(crate) fn regproc_display(q: &Q, oid: u32) -> String {
     if oid == 1291 {
         return "suppress_redundant_updates_trigger".to_string();
     }
+    // v2.72: the PG19 RI trigger functions (pg_proc 1644-1655).
+    // regprocout quote_identifiers them (uppercase -> double-quoted),
+    // which is how pg_trigger.tgfoid::regproc renders in the suites.
+    if let Some(name) = match oid {
+        1644 => Some("RI_FKey_check_ins"),
+        1645 => Some("RI_FKey_check_upd"),
+        1646 => Some("RI_FKey_cascade_del"),
+        1647 => Some("RI_FKey_cascade_upd"),
+        1648 => Some("RI_FKey_restrict_del"),
+        1649 => Some("RI_FKey_restrict_upd"),
+        1650 => Some("RI_FKey_setnull_del"),
+        1651 => Some("RI_FKey_setnull_upd"),
+        1652 => Some("RI_FKey_setdefault_del"),
+        1653 => Some("RI_FKey_setdefault_upd"),
+        1654 => Some("RI_FKey_noaction_del"),
+        1655 => Some("RI_FKey_noaction_upd"),
+        _ => None,
+    } {
+        return format!("\"{name}\"");
+    }
     // v2.36: the built-in FDW validator (pg_proc 2316).
     if oid == 2316 {
         return "postgresql_fdw_validator".to_string();

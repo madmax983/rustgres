@@ -4171,18 +4171,28 @@ pub(crate) fn exec_insert_inner(
         // visible to every row's check — including the row itself
         // and rows after it (self-referencing multi-row INSERTs
         // like (0,0),(1,1) satisfy their own FKs).
-        for values in built.iter() {
-            check_fk_child_row(
-                eng,
-                ctx.snap,
-                ctx.own,
-                ctx.session,
-                &meta,
-                table,
-                values,
-                &built,
-                None,
-            )?;
+        // v2.72: for a PLAIN insert the check moves to after the
+        // statement's AFTER INSERT triggers have fired (PG19's RI
+        // check is itself an AFTER ROW trigger: rows provisioned by
+        // earlier-firing AFTER triggers — or by cast functions the
+        // check itself invokes — must be visible to it). The check
+        // runs below, per routed leaf over the stored images. The
+        // upsert path keeps the inline check here; its DO UPDATE
+        // arm re-checks the updated image separately.
+        if upsert.is_some() {
+            for values in built.iter() {
+                check_fk_child_row(
+                    eng,
+                    ctx.snap,
+                    ctx.own,
+                    ctx.session,
+                    &meta,
+                    table,
+                    values,
+                    &built,
+                    None,
+                )?;
+            }
         }
         built
     };
@@ -5172,6 +5182,51 @@ pub(crate) fn exec_insert_inner(
             .map(|(_, r)| (None, Some(r.clone())))
             .collect();
         fire_after_row_triggers(eng, ctx, leaf, &leaf_cols, trig_event::INSERT, &pairs, None)?;
+    }
+    // v2.72: plain-INSERT child-side FK checks, deferred to here —
+    // after every leaf's AFTER INSERT row triggers have fired (see
+    // the row-building site). The checked images are the final
+    // stored rows (post-BEFORE-trigger), per routed leaf with the
+    // leaf's own meta, the leaf batch as self_new (self-referencing
+    // rows are also in storage by now). Cross-type keys are coerced
+    // through their implicit casts inside the check wrapper.
+    if upsert.is_none() {
+        for (leaf, leaf_inserts) in &routed {
+            if leaf_inserts.is_empty() {
+                continue;
+            }
+            let leaf_meta = {
+                let t = eng
+                    .db
+                    .find_table(leaf, ctx.snap, &ctx.all_xids, ctx.session)
+                    .expect("leaf still visible");
+                TableMeta::of(t)
+            };
+            if leaf_meta.fks.is_empty() {
+                continue;
+            }
+            let self_new: Vec<Row> = leaf_inserts.iter().map(|(_, r)| r.clone()).collect();
+            let mut write = Some(qwrite_from_ctx(
+                &mut *ctx.writes,
+                ctx.write_xid,
+                ctx.level,
+                ctx.default_toast_compression,
+            ));
+            for (_, row) in leaf_inserts.iter() {
+                check_fk_child_row_coerced(
+                    eng,
+                    ctx.snap,
+                    ctx.own,
+                    ctx.session,
+                    &leaf_meta,
+                    leaf,
+                    &row[..],
+                    &self_new,
+                    None,
+                    &mut write,
+                )?;
+            }
+        }
     }
     // Apply DO UPDATEs: delete old version + insert new version.
     // Pre-allocate the new row ids (the table borrow below conflicts).
