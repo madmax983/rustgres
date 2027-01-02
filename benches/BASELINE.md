@@ -2,6 +2,96 @@
 
 Measured with `benches/bench.py` (raw-socket wire-protocol driver, stdlib only).
 
+## Bolt: `record_alter_locks`'s FK-constraint arms rebuild `visible_index_defs` twice per statement — fix — 2027-01-02
+
+### Workload
+
+The v2.67 pg_locks bookkeeping (`src/exec/locks.rs`, added 2026-12-28)
+had never been profiled. New harness
+`benches/profile_fk_batch_addconstraint.py` (baseline committed
+separately in `773d944`): N already-loaded child tables, each getting
+its own `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` in one batch
+-- the pg_dump/pg_restore "constraints section" shape (tables created
+and loaded first, FKs added in a final pass), and the shape any
+multi-table schema migration with FKs runs.
+
+Reproduce:
+```bash
+cargo build
+python3 benches/profile_fk_batch_addconstraint.py --tool callgrind --sizes
+python3 benches/profile_fk_batch_addconstraint.py --tool callgrind --tables 200 \
+    --keep-log /tmp/cg.out
+callgrind_annotate --inclusive=yes --auto=no /tmp/cg.out \
+    | grep -E "record_alter_locks|pk_index_oid|visible_index_defs|validate_fk_rows"
+python3 benches/profile_fk_batch_addconstraint.py --tool dhat --tables 200
+```
+
+### Profile
+
+Callgrind (debug build, valgrind 3.22.0, `--collect-jumps=yes
+--cache-sim=yes --branch-sim=yes`), baseline commit, `--sizes`
+(child_rows=20): tables=100 Ir=1,726,983,469; tables=200
+Ir=4,668,949,181; tables=400 Ir=15,222,169,979 -- clearly superlinear
+(2.7x then 3.3x per doubling, not the ~2x a linear cost would give).
+
+`callgrind_annotate --inclusive=yes --auto=no` on the kept tables=200
+baseline log: `src/exec/locks.rs::record_alter_locks` is **32.62%**
+of program totals -- far above the 5% floor -- almost entirely
+`pk_index_oid` (32.56%), itself almost entirely
+`src/exec/catalog.rs::visible_index_defs` (21.25%, a clone of every
+visible `IndexDef` in the whole database) plus `index_oid_map_from`
+(5.67%). For comparison, the FK row-validation scan the statement is
+nominally there to do (`alter::validate_fk_rows`) is only 4.89%.
+
+dhat (tables=200): total_bytes=228,914,574
+total_allocations=2,210,083.
+
+### Hypothesis
+
+`record_alter_locks`'s `AddConstraint{fk}` and `ValidateConstraint`
+arms each resolve two tables' PK-index OIDs (the referenced table's
+and the altered table's) via `pk_index_oid`, called once per table.
+`pk_index_oid` rebuilds `visible_index_defs` (clone + sort every
+visible index in the database) and `index_oid_map_from` from scratch
+on every call, so a single FK-adding statement pays for that
+full-database scan **twice** -- the same "redundant `visible_index_defs`
+fetch" anti-pattern already fixed once for catalog scans (see the
+2026-11-17 `index_oid_map_from` entry below), reintroduced by the new
+pg_locks code.
+
+### Change
+
+Split `pk_index_oid` into `pk_index_oid_from(defs, oids, ...)`, taking
+an already-fetched list/map; both arms now fetch
+`visible_index_defs`/`index_oid_map_from` once per action and share it
+across both PK lookups. Same lock-registry result, same OIDs, half the
+catalog scans per FK action.
+
+### Measurement
+
+Callgrind Ir:
+
+| tables | before | after | delta |
+|---|---|---|---|
+| 100 | 1,726,983,469 | 1,544,154,633 | -10.6% |
+| 200 | 4,668,949,181 | 3,906,524,783 | -16.3% |
+| 400 | 15,222,169,979 | 12,033,114,781 | -20.9% |
+
+`callgrind_annotate --inclusive=yes --auto=no`, tables=200:
+`record_alter_locks` 1,522,640,651 Ir -> 764,668,766 Ir (-49.8% in
+absolute terms -- exactly the "removed one of two redundant scans"
+shape; its *share* of the (smaller) program total drops from 32.62%
+to 19.57%).
+
+dhat, tables=200: total_bytes 228,914,574 -> 169,327,174 (-26.0%);
+total_allocations 2,210,083 -> 1,766,083 (-20.1%).
+
+Both clear the impact floor (>=5% Ir on a >=5%-of-workload target,
+>=10% alloc reduction) with margin. `cargo test --all-features`:
+1781 passed, including
+`exec::v267_tests::fk_add_validate_and_trigger_lock_levels` (exercises
+this exact path, unchanged behavior).
+
 ## Bolt: tsquery `@>`/`<@` re-parses its literal operand and deep-clones its tree on every row — fix — 2026-12-22
 
 ### Workload

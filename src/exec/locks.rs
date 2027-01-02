@@ -133,8 +133,14 @@ pub(crate) fn lock_relation_oid(
 
 /// The OID of the index backing table `table_key`'s PRIMARY KEY, if
 /// it has one (PG19: ADD FOREIGN KEY / VALIDATE take AccessShareLock
-/// on the unique index used for the referenced-column lookup).
-fn pk_index_oid(
+/// on the unique index used for the referenced-column lookup), given
+/// an already-fetched `visible_index_defs` list and its OID map. Both
+/// call sites resolve two tables' PKs per action, so the list/map is
+/// fetched once by the caller and shared, instead of each lookup
+/// rebuilding (clone + sort the whole database's index list) its own.
+fn pk_index_oid_from(
+    defs: &[IndexDef],
+    oids: &std::collections::HashMap<String, i64>,
     db: &Database,
     snap: &Snapshot,
     own: u64,
@@ -143,9 +149,7 @@ fn pk_index_oid(
 ) -> Option<u32> {
     let t = db.find_table(table_key, snap, &[own], session)?;
     let pk = t.pkey.as_ref()?;
-    let defs = visible_index_defs(db, snap, own, session);
-    let oids = index_oid_map_from(db, &defs);
-    for d in &defs {
+    for d in defs {
         if d.table == table_key && d.name == pk.name {
             return oids.get(&d.name).copied().map(|v| v as u32);
         }
@@ -206,12 +210,19 @@ pub(crate) fn record_alter_locks(eng: &Engine, ctx: &StmtCtx, name: &str, action
             // The referenced table's unique index is opened for the
             // constraint check (AccessShareLock) in both the VALID
             // and NOT VALID forms; a validating ADD also scans the
-            // referencing table through its own PK index.
-            if let Some(oid) = pk_index_oid(db, snap, ctx.own, session, &fk.ref_table) {
+            // referencing table through its own PK index. Both PK
+            // lookups share one visible_index_defs/oid-map fetch
+            // instead of each rebuilding it from scratch.
+            let defs = visible_index_defs(db, snap, ctx.own, session);
+            let oids = index_oid_map_from(db, &defs);
+            if let Some(oid) =
+                pk_index_oid_from(&defs, &oids, db, snap, ctx.own, session, &fk.ref_table)
+            {
                 record_relation_lock(session, xid, oid, LOCK_ACCESS_SHARE);
             }
             if !fk.not_valid {
-                if let Some(oid) = pk_index_oid(db, snap, ctx.own, session, name) {
+                if let Some(oid) = pk_index_oid_from(&defs, &oids, db, snap, ctx.own, session, name)
+                {
                     record_relation_lock(session, xid, oid, LOCK_ACCESS_SHARE);
                 }
             }
@@ -226,10 +237,15 @@ pub(crate) fn record_alter_locks(eng: &Engine, ctx: &StmtCtx, name: &str, action
                 .and_then(|t| t.fks.iter().find(|f| &f.name == con).cloned());
             if let Some(fk) = fk {
                 rec(&fk.ref_table, LOCK_ROW_SHARE);
-                if let Some(oid) = pk_index_oid(db, snap, ctx.own, session, &fk.ref_table) {
+                let defs = visible_index_defs(db, snap, ctx.own, session);
+                let oids = index_oid_map_from(db, &defs);
+                if let Some(oid) =
+                    pk_index_oid_from(&defs, &oids, db, snap, ctx.own, session, &fk.ref_table)
+                {
                     record_relation_lock(session, xid, oid, LOCK_ACCESS_SHARE);
                 }
-                if let Some(oid) = pk_index_oid(db, snap, ctx.own, session, name) {
+                if let Some(oid) = pk_index_oid_from(&defs, &oids, db, snap, ctx.own, session, name)
+                {
                     record_relation_lock(session, xid, oid, LOCK_ACCESS_SHARE);
                 }
             }
